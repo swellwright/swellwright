@@ -6,6 +6,8 @@ import { after, before, describe, it } from 'node:test';
 
 import {
   type PanelConfigProfileView,
+  type PanelConnectionView,
+  PanelConnectionViewSchema,
   PanelApiTokenListSchema,
   PanelConfigProfileAnswerSchema,
   PanelConfigProfileListSchema,
@@ -31,8 +33,10 @@ import {
   databaseUrl,
   found,
   type Instance,
+  type Reply,
   signInAs,
   start,
+  stepUpAgain,
   stop,
 } from '../test-support.js';
 import { PanelCache } from './panel-cache.js';
@@ -40,9 +44,11 @@ import {
   assertClean,
   connect,
   connection,
+  disconnect,
   errorOf,
   forbiddenTexts,
   makeSecret,
+  NO_ID,
   PANEL_ENV,
   panelEvents,
   PASSPHRASE,
@@ -64,6 +70,7 @@ describe('the connection to a panel', { skip: !databaseUrl }, () => {
   let wrongSecret = '';
   let genericSecret = '';
   let profileUuid = '';
+  let ownerAuthenticator = '';
   /** Every body a route answered during the run, for the scan for secrets at the end. */
   const seen: string[] = [];
 
@@ -77,6 +84,7 @@ describe('the connection to a panel', { skip: !databaseUrl }, () => {
     fake = await FakePanel.start();
     instance = await start({ ...PANEL_ENV });
     const { secret } = await createOwner(instance);
+    ownerAuthenticator = secret;
     owner = await signInAs(instance, 'owner', secret);
     operator = await signInAs(
       instance,
@@ -137,13 +145,25 @@ describe('the connection to a panel', { skip: !databaseUrl }, () => {
         assert.equal(errorOf(reply).code, 'panel_not_connected', path);
       }
       assert.equal((await owner.post('/panel/connection/test')).status, 409);
-      assert.equal((await owner.call('DELETE', '/panel/connection')).status, 404);
+      assert.equal(
+        (await owner.call('DELETE', `/panel/connection?expectedConnectionId=${NO_ID}`)).status,
+        404,
+      );
     });
   });
 
-  describe('refusing to connect', () => {
+  describe('saving a connection that does not work', () => {
     const expectNothingStored = async (): Promise<void> => {
       assert.equal((await connection(owner)).state, 'unconfigured');
+    };
+    /** What a refused test saved, then removed again so that the next test starts from nothing. */
+    const savedThenRemoved = async (reply: Reply): Promise<PanelConnectionView> => {
+      assert.equal(reply.status, 200, JSON.stringify(reply.body));
+      const view = PanelConnectionViewSchema.parse(reply.body);
+      assert.ok(view.connectionId, 'the connection is saved');
+      assert.equal((await disconnect(owner)).status, 204);
+      await expectNothingStored();
+      return view;
     };
 
     it('refuses a secret that is not a panel token, and one that does not exist', async () => {
@@ -155,47 +175,82 @@ describe('the connection to a panel', { skip: !databaseUrl }, () => {
       await expectNothingStored();
     });
 
-    it('refuses a token the panel does not accept, and keeps nothing', async () => {
+    it('saves a token the panel does not accept, and the state says so', async () => {
       const reply = await connect(owner, fake.url, wrongSecret);
-      assert.equal(reply.status, 502);
-      assert.equal(errorOf(reply).code, 'panel_unauthorized');
       assert.ok(!JSON.stringify(reply.body).includes(WRONG_TOKEN));
-      await expectNothingStored();
+      const view = await savedThenRemoved(reply);
+      assert.equal(view.state, 'unauthorized');
+      assert.equal(view.lastError?.code, 'panel_unauthorized');
     });
 
-    it('refuses a panel of another version with its reason', async () => {
+    it('saves a panel of another version, with the reason', async () => {
       fake.setVersion('3.5.2');
       try {
-        const reply = await connect(owner, fake.url, tokenSecret);
-        assert.equal(reply.status, 409);
-        const error = errorOf(reply);
-        assert.equal(error.code, 'panel_unsupported_version');
-        assert.match(error.message, /newer than/u);
-        assert.deepEqual(error.details, { version: '3.5.2', range: '3.4.x' });
+        const view = await savedThenRemoved(await connect(owner, fake.url, tokenSecret));
+        assert.equal(view.state, 'unsupported');
+        assert.match(view.lastError?.message ?? '', /newer than/u);
       } finally {
         fake.setVersion('3.4.11');
       }
-      await expectNothingStored();
     });
 
-    it('refuses a panel that answers in an unknown shape, naming the endpoint and the field', async () => {
+    it('saves a panel that answers in an unknown shape, naming the endpoint and the field', async () => {
       fake.inject('/api/system/metadata', { kind: 'replace', body: { response: { version: 3 } } });
       try {
-        const reply = await connect(owner, fake.url, tokenSecret);
-        assert.equal(reply.status, 502);
-        const error = errorOf(reply);
-        assert.equal(error.code, 'panel_contract_changed');
-        assert.deepEqual(error.details, { endpoint: 'system.metadata', field: 'response.version' });
+        const view = await savedThenRemoved(await connect(owner, fake.url, tokenSecret));
+        assert.equal(view.state, 'unsupported');
+        assert.match(view.lastError?.message ?? '', /response\.version/u);
       } finally {
         fake.clearInjections();
       }
+    });
+
+    it('saves an address nobody answers on, as unreachable', async () => {
+      const view = await savedThenRemoved(await connect(owner, 'http://127.0.0.1:1', tokenSecret));
+      assert.equal(view.state, 'unreachable');
+      assert.equal(view.lastError?.code, 'panel_unreachable');
+    });
+
+    it('saves before anything is sent: a sealed vault leaves it untested, and nothing is read from it until it is tested', async () => {
+      assert.equal((await owner.post('/vault/seal')).status, 200);
+      const asked = fake.countRequests(/./u);
+      const reply = await connect(owner, fake.url, tokenSecret);
+      assert.equal(reply.status, 200, JSON.stringify(reply.body));
+      const view = PanelConnectionViewSchema.parse(reply.body);
+      assert.equal(view.state, 'pending_check');
+      assert.equal(view.bindingSource, 'confirmed');
+      assert.equal(fake.countRequests(/./u), asked, 'the panel was not asked');
+      for (const path of ['/panel/nodes', '/panel/overview']) {
+        const read = await owner.get(path);
+        assert.equal(read.status, 409, path);
+        assert.equal(errorOf(read).code, 'panel_check_required', path);
+      }
+      assert.equal((await owner.post('/panel/connection/test')).status, 423);
+      assert.equal(fake.countRequests(/./u), asked, 'still not asked');
+      assert.equal((await owner.post('/vault/unseal', { passphrase: PASSPHRASE })).status, 200);
+      const tested = PanelTestResultSchema.parse((await owner.post('/panel/connection/test')).body);
+      assert.equal(tested.connection.state, 'connected');
+      assert.equal((await owner.get('/panel/nodes')).status, 200);
+      assert.equal((await disconnect(owner)).status, 204);
       await expectNothingStored();
     });
 
-    it('refuses an address nobody answers on, and a panel that hangs', async () => {
-      const closed = await connect(owner, 'http://127.0.0.1:1', tokenSecret);
-      assert.equal(closed.status, 502);
-      assert.equal(errorOf(closed).code, 'panel_unreachable');
+    it('changes nothing when the connection the person saw is not the saved one', async () => {
+      const first = await connect(owner, fake.url, tokenSecret, { expectedConnectionId: NO_ID });
+      assert.equal(first.status, 409);
+      assert.equal(errorOf(first).code, 'destination_changed');
+      await expectNothingStored();
+      const saved = PanelConnectionViewSchema.parse(
+        (await connect(owner, fake.url, tokenSecret)).body,
+      );
+      const stale = await connect(owner, fake.url, wrongSecret, { expectedConnectionId: null });
+      assert.equal(stale.status, 409);
+      assert.equal(errorOf(stale).code, 'destination_changed');
+      const gone = await owner.call('DELETE', `/panel/connection?expectedConnectionId=${NO_ID}`);
+      assert.equal(gone.status, 409);
+      assert.equal(errorOf(gone).code, 'destination_changed');
+      assert.equal((await connection(owner)).connectionId, saved.connectionId);
+      assert.equal((await disconnect(owner)).status, 204);
       await expectNothingStored();
     });
 
@@ -225,10 +280,16 @@ describe('the connection to a panel', { skip: !databaseUrl }, () => {
       await expectNothingStored();
     });
 
-    it('records each refusal in the audit chain without the token', async () => {
-      const refused = (await panelEvents(instance)).filter((e) => e.action === 'panel.connected');
-      assert.ok(refused.length >= 4);
-      assert.ok(refused.every((e) => (e as { outcome: string }).outcome === 'failure'));
+    it('records each saved connection and the failure of its test, without the token', async () => {
+      const events = await panelEvents(instance);
+      const saved = events.filter((e) => e.action === 'panel.connected');
+      assert.ok(saved.length >= 4);
+      assert.ok(saved.every((e) => (e as { outcome: string }).outcome === 'success'));
+      const tested = events.filter(
+        (e) => e.action === 'panel.tested' && (e as { outcome: string }).outcome === 'failure',
+      );
+      assert.ok(tested.length >= 4);
+      assert.ok(!JSON.stringify(events).includes(WRONG_TOKEN));
     });
   });
 
@@ -286,10 +347,20 @@ describe('the connection to a panel', { skip: !databaseUrl }, () => {
       );
       const details = (connected as { details: Record<string, unknown> }).details;
       assert.equal(details['base_url'], fake.url);
-      assert.equal(details['panel_version'], '3.4.11');
-      assert.equal(details['state'], 'connected');
+      // Saved first, untested (ADR 0051); the test that follows says what the panel is.
+      assert.equal(details['state'], 'pending_check');
       assert.equal(details['secret_id'], tokenSecret);
       assert.equal(details['replaced'], false);
+      const tested = found(
+        events.findLast((e) => e.action === 'panel.tested'),
+        'panel.tested',
+      );
+      assert.equal((tested as { object: { id: string } }).object.id, connected.object?.id);
+      assert.equal(
+        (tested as { details: Record<string, unknown> }).details['panel_version'],
+        '3.4.11',
+      );
+      assert.equal((tested as { details: Record<string, unknown> }).details['state'], 'connected');
       assert.ok(!JSON.stringify(await auditEvents(instance)).includes(fake.token));
     });
 
@@ -370,31 +441,56 @@ describe('the connection to a panel', { skip: !databaseUrl }, () => {
       }
     });
 
-    it('lets only those with panel:write connect, test and disconnect', async () => {
-      const body = { baseUrl: fake.url, tokenSecretId: tokenSecret };
+    it('lets only those with panel:write test, and only those who manage secrets as well save or remove', async () => {
+      const id = (await connection(owner)).connectionId;
+      const body = { baseUrl: fake.url, tokenSecretId: tokenSecret, expectedConnectionId: id };
+      const remove = `/panel/connection?expectedConnectionId=${id ?? NO_ID}`;
       for (const [name, client] of [
         ['observer', observer],
         ['terminal', terminal],
         ['auditor', auditor],
+        // An operator changes the panel connection's state, never where its token goes (ADR 0051).
+        ['operator', operator],
       ] as const) {
         assert.equal((await client.call('PUT', '/panel/connection', body)).status, 403, name);
-        assert.equal((await client.post('/panel/connection/test')).status, 403, name);
-        assert.equal((await client.call('DELETE', '/panel/connection')).status, 403, name);
+        assert.equal((await client.call('DELETE', remove)).status, 403, name);
         assert.equal(
           (
             await client.call('PUT', '/panel/connection/with-token', {
               baseUrl: fake.url,
               token: fake.token,
               secretName: 'x',
+              expectedConnectionId: id,
             })
           ).status,
           403,
           name,
         );
+        if (name !== 'operator') {
+          assert.equal((await client.post('/panel/connection/test')).status, 403, name);
+        }
       }
-      assert.equal((await operator.call('PUT', '/panel/connection', body)).status, 200);
       assert.equal((await operator.post('/panel/connection/test')).status, 200);
       assert.equal((await connection(owner)).state, 'connected');
+      assert.equal((await connection(owner)).connectionId, id, 'nothing was replaced');
+    });
+
+    it('asks the owner for a fresh authenticator code before saving or removing', async () => {
+      await instance.isolated.database.client.session.updateMany({
+        data: { elevatedUntil: new Date(Date.now() - 1000) },
+      });
+      const id = (await connection(owner)).connectionId;
+      const saved = await connect(owner, fake.url, tokenSecret);
+      assert.equal(saved.status, 403);
+      assert.equal(errorOf(saved).code, 'step_up_required');
+      const removed = await owner.call(
+        'DELETE',
+        `/panel/connection?expectedConnectionId=${id ?? NO_ID}`,
+      );
+      assert.equal(removed.status, 403);
+      assert.equal(errorOf(removed).code, 'step_up_required');
+      assert.equal((await connection(owner)).connectionId, id);
+      await stepUpAgain(instance, owner, ownerAuthenticator);
     });
 
     it('keeps the vault permission for putting a token into it: an operator may not, with a code or without', async () => {
@@ -402,19 +498,18 @@ describe('the connection to a panel', { skip: !databaseUrl }, () => {
         baseUrl: fake.url,
         token: fake.token,
         secretName: 'operator token',
+        expectedConnectionId: (await connection(owner)).connectionId,
       });
       assert.equal(reply.status, 403);
       assert.equal(errorOf(reply).code, 'forbidden');
-      assert.match(errorOf(reply).message, /manage secrets/u);
       const list = await owner.get('/secrets');
       assert.ok(!JSON.stringify(list.body).includes('operator token'));
     });
 
     it('records refusals as authz.denied', async () => {
-      const denied = (await auditEvents(instance)).filter(
-        (e) => e.action === 'authz.denied' && e.details['permission'] === 'panel:write',
-      );
-      assert.ok(denied.length >= 1);
+      const denied = (await auditEvents(instance)).filter((e) => e.action === 'authz.denied');
+      assert.ok(denied.some((e) => e.details['permission'] === 'panel:write'));
+      assert.ok(denied.some((e) => e.details['permission'] === 'vault:manage'));
     });
   });
 
@@ -750,7 +845,7 @@ describe('the connection to a panel', { skip: !databaseUrl }, () => {
 
   describe('disconnecting', () => {
     it('forgets the connection, releases the secret and empties the memory', async () => {
-      assert.equal((await owner.call('DELETE', '/panel/connection')).status, 204);
+      assert.equal((await disconnect(owner)).status, 204);
       assert.equal((await connection(owner)).state, 'unconfigured');
       assert.equal((await owner.get('/panel/nodes')).status, 409);
       const last = found(
@@ -766,7 +861,7 @@ describe('the connection to a panel', { skip: !databaseUrl }, () => {
         'another-token-0000000000000000',
       );
       assert.equal((await owner.call('DELETE', `/secrets/${spare}`)).status, 204);
-      assert.equal((await owner.call('DELETE', '/panel/connection')).status, 404);
+      assert.equal((await disconnect(owner)).status, 404);
     });
 
     it('lets the vault delete the secret now that nothing uses it', async () => {

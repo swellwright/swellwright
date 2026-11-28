@@ -64,6 +64,14 @@ export function describeError(
       // The Remnawave panel (ADR 0041). The server's message speaks English; these say it in the console's language.
       case 'panel_not_connected':
         return t('errors:panel.notConnected');
+      case 'panel_confirmation_required':
+        return t('errors:panel.confirmationRequired');
+      case 'panel_check_required':
+        return t('errors:panel.checkRequired');
+      case 'secret_destination_unapproved':
+        return t('errors:secretDestinationUnapproved');
+      case 'destination_changed':
+        return t('errors:destinationChanged');
       case 'panel_unauthorized':
         return t('errors:panel.unauthorized');
       case 'panel_forbidden':

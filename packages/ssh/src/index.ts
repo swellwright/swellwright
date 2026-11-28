@@ -21,6 +21,7 @@ export {
   SshPoolClosedError,
   SshSftpError,
   SshStepError,
+  SshStepLaunchRefusedError,
   SshTimeoutError,
   redact,
 } from './errors.js';

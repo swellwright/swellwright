@@ -22,7 +22,8 @@ export const PERMISSION_INFO = {
   'runs:read': 'See runs, their steps and logs.',
   'runs:execute': 'Start, approve, cancel and roll back runs.',
   'vault:read': 'See the vault status and the list of secrets, never their values.',
-  'vault:manage': 'Create, rotate and delete secrets; seal and unseal the vault.',
+  'vault:manage':
+    'Create, rotate and delete secrets; seal and unseal the vault; approve where a stored secret may be sent (a server, the panel connection).',
   'vault:reveal': 'Show the value of a secret.',
   'terminal:use': 'Open the web terminal to a server.',
   'users:read': 'See the users of this instance.',

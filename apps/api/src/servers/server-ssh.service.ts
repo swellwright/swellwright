@@ -13,10 +13,11 @@ import { AuditService } from '../audit/audit.service.js';
 import { type RequestMeta, requireDatabase } from '../auth/context.js';
 import { WindowLimiter } from '../auth/rate-limit.js';
 import { type AppConfig } from '../config.js';
-import { CodedHttpException, RateLimitedException } from '../http.js';
+import { CodedHttpException, DestinationChangedException, RateLimitedException } from '../http.js';
 import { CONFIG, DATABASE } from '../tokens.js';
 import { type FactsScript, loadFactsScript } from './facts/script.js';
 import { parseFacts } from './facts/parse-facts.js';
+import { SERVERS_LOCK_KEY } from './locks.js';
 import { type Actor, factsView, ServersService } from './servers.service.js';
 import { isLoginFailure, SshService, type SshSession } from './ssh.service.js';
 
@@ -116,6 +117,7 @@ export class ServerSshService {
     return {
       address: info.address,
       port: info.port,
+      sshDestinationRevision: info.revision,
       algorithm: key.algorithm,
       fingerprintSha256: key.fingerprintSha256,
       status,
@@ -171,7 +173,15 @@ export class ServerSshService {
       key: pinned,
       created,
       replaced,
-    } = await this.servers.acceptScannedKey(actor, id, key, request.replace === true, meta);
+    } = await this.servers.acceptScannedKey(
+      actor,
+      id,
+      key,
+      request.replace === true,
+      meta,
+      info.revision,
+      request.expectedRevision,
+    );
     return { key: pinned, replaced, created };
   }
 
@@ -237,7 +247,7 @@ export class ServerSshService {
   /**
    * Tries an access entry. A login that does not work is the answer (`ok: false`), not an error; what stops the
    * attempt before it starts (nothing pinned, the address policy, a sealed vault) and a host key that is not the pinned
-   * one are errors. The outcome is kept on the entry and recorded, in one transaction.
+   * one are errors. The outcome is recorded and kept on the entry only if the tried binding is still current.
    */
   async verify(
     actor: Actor,
@@ -256,9 +266,12 @@ export class ServerSshService {
     let refused: CodedHttpException | null = null;
     try {
       outcome = await this.ssh.withAccess(
-        { address: info.address, port: info.port, hostKeyTypes: info.hostKeyTypes },
-        info.fingerprints,
-        entry,
+        {
+          serverId: id,
+          accessId: entry.id,
+          expectedRevision: info.revision,
+          expectedAccessRevision: entry.bindingRevision,
+        },
         (session) => this.probe(session, started),
       );
     } catch (error) {
@@ -283,9 +296,16 @@ export class ServerSshService {
     const ok = outcome?.ok ?? false;
     // One moment for the answer, the entry and the record.
     const verifiedAt = new Date();
-    await this.db.$transaction(async (tx) => {
-      await tx.serverAccess.updateMany({
-        where: { id: accessId, serverId: id },
+    const current = await this.db.$transaction(async (tx) => {
+      // A result for either an older destination or an older login says nothing about the current binding.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(${SERVERS_LOCK_KEY})`;
+      const stored = await tx.serverAccess.updateMany({
+        where: {
+          id: accessId,
+          serverId: id,
+          bindingRevision: entry.bindingRevision,
+          server: { is: { sshDestinationRevision: info.revision } },
+        },
         data: { lastVerifiedAt: verifiedAt, lastVerifyOk: ok },
       });
       await this.audit.record(
@@ -296,6 +316,9 @@ export class ServerSshService {
           object: { type: 'server', id },
           details: {
             access_id: accessId,
+            binding_revision: entry.bindingRevision,
+            destination_revision: info.revision,
+            current: stored.count === 1,
             ok,
             error_code: refused?.apiCode ?? outcome?.error?.code ?? null,
             remote_user: outcome?.remoteUser ?? null,
@@ -307,7 +330,13 @@ export class ServerSshService {
         },
         tx,
       );
+      return stored.count === 1;
     });
+    if (!current) {
+      throw new DestinationChangedException(
+        'The SSH destination or access binding changed while it was being verified. The result does not describe the current entry.',
+      );
+    }
     if (refused) {
       throw refused;
     }
@@ -350,15 +379,17 @@ export class ServerSshService {
       const started = performance.now();
       try {
         const collected = await this.ssh.withAccess(
-          { address: info.address, port: info.port, hostKeyTypes: info.hostKeyTypes },
-          info.fingerprints,
-          entry,
+          { serverId: id, accessId: entry.id, expectedRevision: info.revision },
           (session) => this.collect(session),
         );
-        return await this.storeFacts(actor, id, entry.id, collected, started, meta);
+        return await this.storeFacts(actor, id, entry.id, collected, started, meta, info.revision);
       } catch (error) {
-        if (error instanceof CodedHttpException && error.apiCode === 'secret_expired') {
-          // The entry names a secret that expired: nothing was sent with it; the next entry may work.
+        if (
+          error instanceof CodedHttpException &&
+          (error.apiCode === 'secret_expired' || error.apiCode === 'secret_destination_unapproved')
+        ) {
+          // The entry names a secret that expired or that is not approved for this server: nothing was sent with it;
+          // the next entry may work.
           expired = error;
           tried.push(`${entry.id}:${error.apiCode}`);
           continue;
@@ -378,8 +409,15 @@ export class ServerSshService {
         throw error;
       }
     }
-    if (expired !== null && tried.every((entry) => entry.endsWith(':secret_expired'))) {
-      // Every entry was refused for an expired secret: nothing was attempted, so there is nothing to record.
+    if (
+      expired !== null &&
+      tried.every(
+        (entry) =>
+          entry.endsWith(':secret_expired') || entry.endsWith(':secret_destination_unapproved'),
+      )
+    ) {
+      // Every entry was refused before anything was sent (an expired or an unapproved secret): nothing was attempted,
+      // so there is nothing to record.
       throw expired;
     }
     await this.recordRefreshFailure(actor, id, null, 'ssh_auth_failed', meta);
@@ -431,10 +469,23 @@ export class ServerSshService {
     collected: Awaited<ReturnType<ServerSshService['collect']>>,
     started: number,
     meta: RequestMeta,
+    revision: number,
   ): Promise<ServerFactsRecord> {
     const collectedAt = new Date();
     try {
       await this.db.$transaction(async (tx) => {
+        // The facts of the old address are not kept as those of a new one (ADR 0051).
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(${SERVERS_LOCK_KEY})`;
+        const server = await tx.server.findUnique({
+          where: { id },
+          select: { sshDestinationRevision: true },
+        });
+        if (server && server.sshDestinationRevision !== revision) {
+          throw new DestinationChangedException(
+            'The address, the SSH port or the pinned host keys of the server changed while its facts were collected, so they were not kept.',
+            { serverId: id, expectedRevision: revision, revision: server.sshDestinationRevision },
+          );
+        }
         const data = {
           facts: collected.facts as Prisma.InputJsonObject,
           collectedAt,

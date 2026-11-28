@@ -3,6 +3,7 @@ import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 
+import { Logger } from '@nestjs/common';
 import {
   CreatedTokenSchema,
   PANEL_SNAPSHOT_OBJECT_KINDS,
@@ -30,7 +31,16 @@ import {
   signInAs,
   stop,
 } from '../../test-support.js';
-import { assertClean, errorOf, panelEvents, PASSPHRASE } from '../panel-test-support.js';
+import {
+  assertClean,
+  connect,
+  disconnect,
+  errorOf,
+  makeSecret,
+  panelEvents,
+  PASSPHRASE,
+} from '../panel-test-support.js';
+import { PanelReaderService } from '../panel-reader.service.js';
 import { PanelSnapshotsService } from './snapshots.service.js';
 import {
   boot,
@@ -51,6 +61,133 @@ const errorCode = (reply: Reply): string => errorOf(reply).code;
 const T0 = Date.parse('2026-06-01T10:00:00.000Z');
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
+
+it(
+  'stamps a manual snapshot with the actual connection that read it',
+  { skip: !databaseUrl },
+  async (t) => {
+    const first = await FakePanel.start();
+    const replacement = await FakePanel.start({ token: first.token });
+    const booted = await boot(first.token);
+    try {
+      await connectTo(booted, first.url);
+      const reader = booted.instance.app.get(PanelReaderService);
+      const state = reader.state.bind(reader);
+      t.mock.method(
+        reader,
+        'state',
+        async (...args: Parameters<typeof state>) => {
+          await connectTo(booted, replacement.url);
+          return state(...args);
+        },
+        { times: 1 },
+      );
+      const snapshot = await takeSnapshot(booted.owner, 'one admitted connection');
+      const db = booted.instance.isolated.database.client;
+      const row = await db.panelSnapshot.findUniqueOrThrow({ where: { id: snapshot.id } });
+      const admitted = await db.panelConnection.findFirstOrThrow({
+        where: { baseUrl: replacement.url },
+      });
+      assert.equal(row.connectionId, admitted.id);
+      assert.equal(row.panelUrl, replacement.url);
+    } finally {
+      await stop(booted.instance);
+      await first.close();
+      await replacement.close();
+    }
+  },
+);
+
+it(
+  'does not treat a historical snapshot as live on a newly confirmed connection at the same URL',
+  { skip: !databaseUrl },
+  async () => {
+    const fake = await FakePanel.start();
+    const booted = await boot(fake.token);
+    try {
+      await connectTo(booted, fake.url);
+      const history = await takeSnapshot(booted.owner);
+      const db = booted.instance.isolated.database.client;
+      await db.panelSnapshot.update({
+        where: { id: history.id },
+        data: { createdAt: new Date(T0 - 30 * DAY) },
+      });
+      const newRef = await makeSecret(booted.owner, 'other panel token', 'panel_token', fake.token);
+      assert.equal((await connect(booted.owner, fake.url, newRef)).status, 200);
+      fake.requests.length = 0;
+      const response = await booted.owner.get(
+        `/panel/snapshots/${history.id}/diff?against=live&refresh=true`,
+      );
+      assert.equal(fake.requests.length, 0);
+      assert.equal(response.status, 409);
+      assert.equal(errorOf(response).code, 'snapshot_other_panel');
+      assert.equal((await booted.owner.get(`/panel/snapshots/${history.id}`)).status, 200);
+      assert.equal((await booted.owner.get(`/panel/snapshots/${history.id}/export`)).status, 200);
+      assert.equal(fake.requests.length, 0);
+
+      const service = booted.instance.app.get(PanelSnapshotsService);
+      assert.equal(
+        await service.runDue(),
+        'created',
+        'the new connection has no snapshot of its own',
+      );
+      const fresh = found((await listSnapshots(booted.owner)).snapshots[0], 'the new snapshot');
+      fake.requests.length = 0;
+      assert.equal(
+        (await booted.owner.get(`/panel/snapshots/${history.id}/diff?against=${fresh.id}`)).status,
+        200,
+      );
+      assert.equal(fake.requests.length, 0, 'comparing stored content does not read the panel');
+      for (let i = 0; i < 4; i += 1) {
+        await takeSnapshot(booted.owner);
+      }
+      const old = PanelSnapshotSummarySchema.parse(
+        (await booted.owner.get(`/panel/snapshots/${history.id}`)).body,
+      );
+      assert.equal(old.checkedAt, history.checkedAt);
+    } finally {
+      await stop(booted.instance);
+      await fake.close();
+    }
+  },
+);
+
+it(
+  'does not switch a scheduled read to a replacement selected after it became due',
+  { skip: !databaseUrl },
+  async (t) => {
+    const fake = await FakePanel.start();
+    const booted = await boot(fake.token);
+    try {
+      await connectTo(booted, fake.url);
+      const newRef = await makeSecret(
+        booted.owner,
+        'new scheduled token',
+        'panel_token',
+        fake.token,
+      );
+      const reader = booted.instance.app.get(PanelReaderService);
+      const state = reader.state.bind(reader);
+      t.mock.method(
+        reader,
+        'state',
+        async (...args: Parameters<typeof state>) => {
+          assert.equal((await connect(booted.owner, fake.url, newRef)).status, 200);
+          fake.requests.length = 0;
+          return state(...args);
+        },
+        { times: 1 },
+      );
+      const service = booted.instance.app.get(PanelSnapshotsService);
+      assert.equal(await service.runDue(), 'unconfigured');
+      assert.equal(fake.requests.length, 0);
+      assert.equal(await booted.instance.isolated.database.client.panelSnapshot.count(), 0);
+    } finally {
+      await stop(booted.instance);
+      await fake.close();
+    }
+  },
+);
 
 describe('snapshots of the panel', { skip: !databaseUrl }, () => {
   let fake: FakePanel;
@@ -136,6 +273,28 @@ describe('snapshots of the panel', { skip: !databaseUrl }, () => {
         (await owner.get(`/panel/snapshots/${missing}/diff?against=tomorrow`)).status,
         400,
       );
+    });
+
+    it('skips a scheduled snapshot of a legacy connection without reading or logging a warning', async (t) => {
+      const db = instance.isolated.database.client;
+      const legacy = await db.panelConnection.create({
+        data: {
+          baseUrl: fake.url,
+          tokenSecretId: booted.tokenSecretId,
+          state: 'connected',
+          bindingSource: 'migration',
+        },
+      });
+      const warn = t.mock.method(Logger.prototype, 'warn', () => undefined);
+      try {
+        const result = await service.runDue();
+        assert.equal(fake.requests.length, 0);
+        assert.equal(await db.panelSnapshot.count(), 0);
+        assert.equal(result, 'unconfigured');
+        assert.equal(warn.mock.callCount(), 0);
+      } finally {
+        await db.panelConnection.delete({ where: { id: legacy.id } });
+      }
     });
   });
 
@@ -636,19 +795,20 @@ describe('snapshots of the panel', { skip: !databaseUrl }, () => {
       assert.ok(total > 0);
       await elevate(instance, owner, booted.ownerSecret);
       // The same panel again (a rotated token would do the same): the snapshots stay.
-      await connectTo(booted, fake.url);
+      await connectTo({ ...booted, owner }, fake.url);
       assert.equal((await listSnapshots(owner)).total, total);
-      assert.equal((await owner.call('DELETE', '/panel/connection')).status, 204);
+      assert.equal((await disconnect(owner)).status, 204);
       assert.equal((await listSnapshots(owner)).total, total);
       assert.equal((await owner.post('/panel/snapshots', {})).status, 409);
-      await connectTo(booted, fake.url);
+      await connectTo({ ...booted, owner }, fake.url);
     });
   });
 
   describe('when the stored content is damaged', () => {
     it('says so, and does not compare or export what it cannot trust', async () => {
       const db = instance.isolated.database.client;
-      const victim = found((await listSnapshots(owner)).snapshots[0], 'a snapshot');
+      // The preceding test reconnected: exercise corrupt content on the exact current connection.
+      const victim = await takeSnapshot(owner, 'damaged fixture');
       const stored = await db.panelSnapshotContent.findUnique({ where: { snapshotId: victim.id } });
       assert.ok(stored, 'the content of the snapshot is stored');
       const damaged = Buffer.from(stored.data);
@@ -683,8 +843,10 @@ describe('snapshots of the panel', { skip: !databaseUrl }, () => {
       const db = instance.isolated.database.client;
       // Start from nothing, with an old anchor that must survive.
       await db.panelSnapshot.deleteMany();
+      const connection = await db.panelConnection.findFirstOrThrow();
       const anchor = await db.panelSnapshot.create({
         data: {
+          connectionId: connection.id,
           panelUrl: fake.url,
           kind: 'before_change',
           createdAt: new Date(T0 - 400 * DAY),

@@ -23,6 +23,8 @@ import { type RequestMeta, requireDatabase } from '../auth/context.js';
 import { WindowLimiter } from '../auth/rate-limit.js';
 import { type AppConfig } from '../config.js';
 import { CodedHttpException, RateLimitedException, VaultSealedException } from '../http.js';
+import { CONFIRMED_SSH_GRANTS } from '../servers/destinations.js';
+import { SERVERS_LOCK_KEY } from '../servers/locks.js';
 import { type Actor } from '../servers/servers.service.js';
 import { CHECKS_CLOCK, CONFIG, DATABASE } from '../tokens.js';
 import { VaultService } from '../vault/vault.service.js';
@@ -32,6 +34,60 @@ import { type ComparableResult, diffResults } from './diff.js';
 
 type RunRow = Prisma.CheckRunGetPayload<object>;
 type ResultRow = Prisma.CheckResultGetPayload<object>;
+
+interface BaselineDestination {
+  readonly id: string;
+  readonly sshDestinationRevision: number;
+}
+
+const SCHEDULED_ACCESS = {
+  id: true,
+  sshDestinationRevision: true,
+  hostKeys: { select: { id: true }, take: 1 },
+  access: {
+    select: {
+      secret: { select: { id: true, expiresAt: true } },
+      sudoSecret: { select: { id: true, expiresAt: true } },
+    },
+  },
+  secretDestinations: {
+    where: CONFIRMED_SSH_GRANTS,
+    select: { secretId: true, approvedRevision: true },
+  },
+} satisfies Prisma.ServerSelect;
+
+function hasScheduledAccess(
+  server: Prisma.ServerGetPayload<{ select: typeof SCHEDULED_ACCESS }>,
+  now: number,
+): boolean {
+  const usable = (secret: { id: string; expiresAt: Date | null } | null): boolean =>
+    secret === null ||
+    ((secret.expiresAt?.getTime() ?? Infinity) > now &&
+      server.secretDestinations.some(
+        (grant) =>
+          grant.secretId === secret.id && grant.approvedRevision === server.sshDestinationRevision,
+      ));
+  return (
+    server.hostKeys.length > 0 &&
+    server.access.some((entry) => usable(entry.secret) && usable(entry.sudoSecret))
+  );
+}
+
+/** Keep the parameter count bounded and never use a server ID alone as a current-run lookup. */
+function destinationFilters(
+  destinations: readonly BaselineDestination[],
+): Prisma.CheckRunWhereInput[] {
+  const batches: Prisma.CheckRunWhereInput[] = [];
+  for (let at = 0; at < destinations.length; at += 500) {
+    batches.push({
+      OR: destinations.slice(at, at + 500).map(({ id, sshDestinationRevision }) => ({
+        serverId: id,
+        sshDestinationRevision,
+      })),
+    });
+  }
+  return batches;
+}
 
 const ScalarRecord = z.record(z.string(), z.union([z.string(), z.number(), z.boolean()]));
 
@@ -112,6 +168,7 @@ const comparable = (row: ResultRow): ComparableResult => ({
 const lockKey = (serverId: string): string => `swb-run:${serverId}`;
 
 interface QueueRequest {
+  readonly scheduled?: ReadonlyMap<string, number>;
   readonly serverIds: readonly string[];
   readonly baselineId: string | undefined;
   readonly trigger: 'manual' | 'scheduled';
@@ -197,13 +254,15 @@ export class CheckRunsService {
     });
   }
 
-  /** When the newest run of each server was queued, in epoch milliseconds (any state, any trigger). */
-  async lastQueued(serverIds: readonly string[]): Promise<Map<string, number>> {
-    const rows = await this.db.checkRun.groupBy({
-      by: ['serverId'],
-      where: { serverId: { in: [...serverIds] } },
-      _max: { queuedAt: true },
-    });
+  /** When the newest run of each selected destination was queued (any state or trigger). */
+  async lastQueued(destinations: readonly BaselineDestination[]): Promise<Map<string, number>> {
+    const rows = (
+      await Promise.all(
+        destinationFilters(destinations).map((where) =>
+          this.db.checkRun.groupBy({ by: ['serverId'], where, _max: { queuedAt: true } }),
+        ),
+      )
+    ).flat();
     const last = new Map<string, number>();
     for (const row of rows) {
       if (row._max.queuedAt) {
@@ -214,9 +273,10 @@ export class CheckRunsService {
   }
 
   /** The runs of the schedule: no person, no rate limit, and the caller has chosen the servers. */
-  startScheduled(serverIds: readonly string[]): Promise<StartBaselineRunsResult> {
+  startScheduled(destinations: readonly BaselineDestination[]): Promise<StartBaselineRunsResult> {
     return this.queue({
-      serverIds,
+      serverIds: destinations.map((server) => server.id),
+      scheduled: new Map(destinations.map((server) => [server.id, server.sshDestinationRevision])),
       baselineId: undefined,
       trigger: 'scheduled',
       actor: null,
@@ -235,9 +295,9 @@ export class CheckRunsService {
     const ids = [...new Set(request.serverIds)].sort();
     const servers = await this.db.server.findMany({
       where: { id: { in: ids } },
-      select: { id: true, name: true, tags: true },
+      select: { id: true, name: true, sshDestinationRevision: true },
     });
-    if (servers.length !== ids.length) {
+    if (request.scheduled === undefined && servers.length !== ids.length) {
       const known = new Set(servers.map((server) => server.id));
       throw new NotFoundException(
         `There is no server ${ids.find((candidate) => !known.has(candidate)) ?? ''}.`,
@@ -277,7 +337,26 @@ export class CheckRunsService {
     const skipped: StartBaselineRunsResult['skipped'] = [];
     const created: RunRow[] = [];
     await this.db.$transaction(async (tx) => {
+      if (request.scheduled) {
+        // Check again at the enqueue decision, under the same lock as grant and revision changes.
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(${SERVERS_LOCK_KEY})`;
+      }
       for (const server of servers) {
+        let revision = server.sshDestinationRevision;
+        if (request.scheduled) {
+          const current = await tx.server.findUnique({
+            where: { id: server.id },
+            select: SCHEDULED_ACCESS,
+          });
+          if (
+            !current ||
+            current.sshDestinationRevision !== request.scheduled.get(server.id) ||
+            !hasScheduledAccess(current, this.now())
+          ) {
+            continue;
+          }
+          revision = current.sshDestinationRevision;
+        }
         const baseline = baselines.get(server.id);
         if (!baseline) {
           skipped.push({ serverId: server.id, serverName: server.name, reason: 'no_baseline' });
@@ -298,6 +377,7 @@ export class CheckRunsService {
             data: {
               serverId: server.id,
               serverName: server.name,
+              sshDestinationRevision: revision,
               profileId: baseline.profile.id,
               baselineName: baseline.profile.name,
               baselineVersion: baseline.version.version,
@@ -395,16 +475,20 @@ export class CheckRunsService {
     }
     let from: (RunRow & { results: ResultRow[] }) | null;
     if (against === undefined || against === 'previous') {
-      from = await this.db.checkRun.findFirst({
-        where: {
-          serverId: to.serverId,
-          state: 'completed',
-          id: { not: to.id },
-          queuedAt: { lt: to.queuedAt },
-        },
-        orderBy: { queuedAt: 'desc' },
-        include: { results: { orderBy: { position: 'asc' } } },
-      });
+      from =
+        to.sshDestinationRevision === null
+          ? null
+          : await this.db.checkRun.findFirst({
+              where: {
+                serverId: to.serverId,
+                sshDestinationRevision: to.sshDestinationRevision,
+                state: 'completed',
+                id: { not: to.id },
+                queuedAt: { lt: to.queuedAt },
+              },
+              orderBy: { queuedAt: 'desc' },
+              include: { results: { orderBy: { position: 'asc' } } },
+            });
     } else {
       from = await this.db.checkRun.findUnique({
         where: { id: against },
@@ -451,25 +535,45 @@ export class CheckRunsService {
 
   /** Every server with the baseline that applies to it and its newest finished run. */
   async fleet(): Promise<BaselineFleet> {
-    const [servers, effective, profiles, finished, going] = await Promise.all([
+    const [servers, effective, profiles] = await Promise.all([
       this.db.server.findMany({
-        select: { id: true, name: true, state: true, country: true, tags: true },
+        select: {
+          id: true,
+          name: true,
+          state: true,
+          country: true,
+          tags: true,
+          sshDestinationRevision: true,
+        },
         orderBy: { name: 'asc' },
       }),
       this.baselines.effective(),
       this.db.baselineProfile.findMany({
         select: { id: true, name: true, currentVersion: true },
       }),
-      this.db.checkRun.findMany({
-        where: { state: { in: ['completed', 'error'] } },
-        orderBy: [{ serverId: 'asc' }, { queuedAt: 'desc' }],
-        distinct: ['serverId'],
-      }),
-      this.db.checkRun.findMany({
-        where: { state: { in: ['queued', 'running'] } },
-        select: { serverId: true },
-      }),
     ]);
+    const scopes = destinationFilters(servers);
+    const [finishedLists, goingLists] = await Promise.all([
+      Promise.all(
+        scopes.map((scope) =>
+          this.db.checkRun.findMany({
+            where: { ...scope, state: { in: ['completed', 'error'] } },
+            orderBy: [{ serverId: 'asc' }, { queuedAt: 'desc' }],
+            distinct: ['serverId'],
+          }),
+        ),
+      ),
+      Promise.all(
+        scopes.map((scope) =>
+          this.db.checkRun.findMany({
+            where: { ...scope, state: { in: ['queued', 'running'] } },
+            select: { serverId: true },
+          }),
+        ),
+      ),
+    ]);
+    const finished = finishedLists.flat();
+    const going = goingLists.flat();
     const profileOf = new Map(profiles.map((profile) => [profile.id, profile]));
     const lastOf = new Map(finished.map((run) => [run.serverId, run]));
     const running = new Set(going.map((run) => run.serverId));
@@ -523,35 +627,17 @@ export class CheckRunsService {
 
   /**
    * The servers the schedule may check: they have a baseline, a pinned host key and an access entry whose secrets have not
-   * expired. A server the schedule could not log in to is left alone (nothing is recorded for it), and a server whose
-   * last check is still going on is left alone as well.
+   * expired and are approved for the server as it is now (ADR 0051). A server the schedule could not log in to is left
+   * alone (nothing is recorded for it), and a server whose last check is still going on is left alone as well.
    */
-  async scheduledCandidates(): Promise<string[]> {
+  async scheduledCandidates(): Promise<BaselineDestination[]> {
     const [servers, effective] = await Promise.all([
-      this.db.server.findMany({
-        select: {
-          id: true,
-          hostKeys: { select: { id: true }, take: 1 },
-          access: {
-            select: {
-              secret: { select: { expiresAt: true } },
-              sudoSecret: { select: { expiresAt: true } },
-            },
-          },
-        },
-      }),
+      this.db.server.findMany({ select: SCHEDULED_ACCESS }),
       this.baselines.effective(),
     ]);
     const now = this.now();
-    const live = (secret: { expiresAt: Date | null } | null): boolean =>
-      (secret?.expiresAt?.getTime() ?? Infinity) > now;
     return servers
-      .filter(
-        (server) =>
-          effective.has(server.id) &&
-          server.hostKeys.length > 0 &&
-          server.access.some((entry) => live(entry.secret) && live(entry.sudoSecret)),
-      )
-      .map((server) => server.id);
+      .filter((server) => effective.has(server.id) && hasScheduledAccess(server, now))
+      .map(({ id, sshDestinationRevision }) => ({ id, sshDestinationRevision }));
   }
 }

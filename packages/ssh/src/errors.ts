@@ -175,6 +175,13 @@ export class SshStepError extends SshError {
   }
 }
 
+/** The launcher explicitly refused this dispatch before it could start a process. */
+export class SshStepLaunchRefusedError extends SshStepError {
+  constructor(message: string) {
+    super('ssh_step_failed', message);
+  }
+}
+
 /** Replaces every occurrence of a secret in `text` with `[redacted]`. Empty and very short secrets are ignored. */
 export function redact(text: string, secrets: readonly (string | undefined)[]): string {
   let out = text;

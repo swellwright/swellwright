@@ -100,6 +100,7 @@ import { PluginsController } from './plugins/plugins.controller.js';
 import { PluginsService } from './plugins/plugins.service.js';
 import { PluginRuntime } from './plugins/runtime.js';
 import { RolesController } from './roles.controller.js';
+import { ServerDestinationsService } from './servers/destinations.js';
 import { ServerSshService } from './servers/server-ssh.service.js';
 import { ServersController } from './servers/servers.controller.js';
 import { ServersService } from './servers/servers.service.js';
@@ -221,6 +222,7 @@ export class AppModule implements OnApplicationShutdown {
         InvitationService,
         UsersService,
         ServersService,
+        ServerDestinationsService,
         SshService,
         ServerSshService,
         ScriptsService,

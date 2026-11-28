@@ -422,6 +422,31 @@ describe('rotating the keys of the vault', { skip: !databaseUrl }, () => {
     assert.equal(await reveal('from-the-other-process'), 'other-value');
   });
 
+  it('refuses a bound use before checking the destination when another process retired its key', async () => {
+    const actor = await ownerActor();
+    const other = secondProcess();
+    try {
+      await other.unseal(actor, { passphrase }, META);
+      const rotated = await owner.post('/vault/rotate-kek', { passphrase });
+      assert.equal(rotated.status, 200, JSON.stringify(rotated.body));
+      recoveryKey = VaultInitializedSchema.parse(rotated.body).recoveryKey;
+      let checked = false;
+      await assert.rejects(
+        other.takeBound({ kind: 'panel', id: 'sample' }, undefined, () => {
+          checked = true;
+          throw new Error('binding must not run with a retired key');
+        }),
+        VaultSealedException,
+      );
+      assert.equal(checked, false);
+      assert.throws(() => {
+        other.requireOpen();
+      }, VaultSealedException);
+    } finally {
+      other.onApplicationShutdown();
+    }
+  });
+
   it('keeps the new key when a rotation was committed but its answer was lost', async () => {
     const actor = await ownerActor();
     const real = instance.app.get<Database>(DATABASE);

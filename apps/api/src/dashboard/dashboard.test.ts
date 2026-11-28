@@ -249,10 +249,12 @@ describe('the dashboard of a system with everything wrong', { skip: !databaseUrl
       name: string,
       patch: { state: 'completed' | 'error'; fail?: number; warn?: number; errorCode?: string },
     ): Promise<void> => {
+      const server = await db().server.findUniqueOrThrow({ where: { id: ids[name] ?? '' } });
       await db().checkRun.create({
         data: {
-          serverId: ids[name] ?? '',
+          serverId: server.id,
           serverName: name,
+          sshDestinationRevision: server.sshDestinationRevision,
           profileId: profile.id,
           baselineName: 'linux-generic',
           baselineVersion: 1,

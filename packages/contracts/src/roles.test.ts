@@ -179,16 +179,18 @@ describe('step-up authentication on routes', () => {
     }
   });
 
-  it('covers user management, the own password change and everything that changes or opens the vault', () => {
+  it('covers user management, password change, vault access and decisions about credential destinations', () => {
     const stepped = routes
       .filter((r) => 'stepUp' in r)
       .map((r) => r.operationId)
       .sort();
     assert.deepEqual(stepped, [
+      'approveServerSecretDestination',
       'cancelCommandRun',
       'changePassword',
       'changeVaultPassphrase',
       'checkPlugin',
+      'connectPanel',
       'connectPanelWithToken',
       'createBaseline',
       'createCommandRun',
@@ -202,6 +204,7 @@ describe('step-up authentication on routes', () => {
       'deleteSecret',
       'deleteUser',
       'disablePlugin',
+      'disconnectPanel',
       'enablePlugin',
       'exportAudit',
       'getPluginSidecar',
@@ -212,6 +215,7 @@ describe('step-up authentication on routes', () => {
       'resetConventionPack',
       'resetCredentials',
       'revealSecret',
+      'revokeServerSecretDestination',
       'revokeSession',
       'revokeToken',
       'revokeUserSessions',

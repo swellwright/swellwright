@@ -15,6 +15,10 @@ export const errors = {
     'The secret "{{name}}" has expired. Renew its expiry or replace it in the vault, then try again.',
   secretExpiredUnnamed:
     'A secret has expired. Renew its expiry or replace it in the vault, then try again.',
+  secretDestinationUnapproved:
+    'A vault manager must approve this secret for the current destination before it can be used.',
+  destinationChanged:
+    'The destination no longer matches. Refresh and review it before trying again.',
   validation: 'Some of the values are not valid.',
   server: 'Something went wrong on the server. Try again.',
   generic: 'Something went wrong. Try again.',
@@ -23,6 +27,8 @@ export const errors = {
   /** The Remnawave panel (ADR 0041): what a read or a connection says when the panel is the problem. */
   panel: {
     notConnected: 'No panel is connected. Connect one on the Connection page.',
+    confirmationRequired: 'Review and save the migrated connection before using its token.',
+    checkRequired: 'Test the confirmed connection before reading from the panel.',
     unauthorized: 'The panel rejected the token: it may be expired, revoked or mistyped.',
     forbidden:
       'The token has no scope for this. Give it the scope in the panel, or connect with a token that has more.',

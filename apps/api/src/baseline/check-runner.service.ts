@@ -23,6 +23,7 @@ import { AuditService } from '../audit/audit.service.js';
 import { requireDatabase } from '../auth/context.js';
 import { type AppConfig } from '../config.js';
 import { CodedHttpException, VaultSealedException } from '../http.js';
+import { SERVERS_LOCK_KEY } from '../servers/locks.js';
 import { ServersService } from '../servers/servers.service.js';
 import { type SshSession, SshService } from '../servers/ssh.service.js';
 import { CONFIG, DATABASE } from '../tokens.js';
@@ -59,7 +60,12 @@ interface Observed {
 }
 
 /** The codes that mean "this access entry does not log in; the next one may". */
-const NEXT_ENTRY = new Set<string>(['ssh_auth_failed', 'ssh_key_invalid', 'secret_expired']);
+const NEXT_ENTRY = new Set<string>([
+  'ssh_auth_failed',
+  'ssh_key_invalid',
+  'secret_expired',
+  'secret_destination_unapproved',
+]);
 
 type RunRow = Prisma.CheckRunGetPayload<object>;
 
@@ -196,9 +202,16 @@ export class CheckRunner implements OnApplicationBootstrap, BeforeApplicationShu
   }
 
   private async observeAndStore(run: RunRow): Promise<void> {
+    const revision = run.sshDestinationRevision;
+    const info = await this.servers.connectionInfo(run.serverId);
+    if (revision === null || revision !== info.revision) {
+      throw new ObserveError(
+        'destination_changed',
+        'The check has no matching SSH destination revision. Nothing was sent.',
+      );
+    }
     const document = await this.documentOf(run);
     const plan = buildPlan(document);
-    const info = await this.servers.connectionInfo(run.serverId);
     if (info.fingerprints.length === 0) {
       throw new ObserveError(
         'host_key_not_pinned',
@@ -215,12 +228,13 @@ export class CheckRunner implements OnApplicationBootstrap, BeforeApplicationShu
     for (const entry of info.access) {
       try {
         const observed = await this.ssh.withAccess(
-          { address: info.address, port: info.port, hostKeyTypes: info.hostKeyTypes },
-          info.fingerprints,
-          entry,
-          (session) => this.observe(session, run, plan),
+          { serverId: info.id, accessId: entry.id, expectedRevision: revision },
+          async (session) => ({
+            observation: await this.observe(session, run, plan),
+            revision: session.revision,
+          }),
         );
-        await this.store(run, document, plan, observed);
+        await this.store(run, document, plan, observed.observation, observed.revision);
         return;
       } catch (error) {
         if (
@@ -302,6 +316,7 @@ export class CheckRunner implements OnApplicationBootstrap, BeforeApplicationShu
     let status: StepStatus;
     try {
       status = await waitForStep(connection, stepId, {
+        expectedScriptSha256: this.script.sha256,
         pollMs: this.config.baseline.pollMs,
         signal: AbortSignal.any([limit.signal, this.abort.signal]),
         onOutput: (chunk) => {
@@ -329,7 +344,7 @@ export class CheckRunner implements OnApplicationBootstrap, BeforeApplicationShu
             )
           : new ObserveError(
               'check_timeout',
-              `The check did not finish within ${String(this.config.baseline.timeoutMs / 1000)} seconds and was stopped.`,
+              `The check did not finish within ${String(this.config.baseline.timeoutMs / 1000)} seconds.`,
             );
       }
       if (error instanceof SshStepError) {
@@ -340,7 +355,10 @@ export class CheckRunner implements OnApplicationBootstrap, BeforeApplicationShu
       clearTimeout(timer);
     }
     try {
-      await removeStep(connection, stepId, sudo === undefined ? {} : { sudo });
+      await removeStep(connection, stepId, {
+        expectedScriptSha256: this.script.sha256,
+        ...(sudo === undefined ? {} : { sudo }),
+      });
     } catch (error) {
       // What is left is a few kilobytes in the step directory of the login; the results are what matters.
       this.logger.warn(
@@ -369,10 +387,12 @@ export class CheckRunner implements OnApplicationBootstrap, BeforeApplicationShu
   ): Promise<void> {
     try {
       await cancelStep(connection, stepId, {
+        expectedScriptSha256: this.script.sha256,
         ...(sudo === undefined ? {} : { sudo }),
         graceMs: 2000,
       });
       await removeStep(connection, stepId, {
+        expectedScriptSha256: this.script.sha256,
         ...(sudo === undefined ? {} : { sudo }),
         force: true,
       });
@@ -388,6 +408,7 @@ export class CheckRunner implements OnApplicationBootstrap, BeforeApplicationShu
     document: BaselineDocument,
     plan: Plan,
     observed: Observed,
+    revision: number,
   ): Promise<void> {
     const parsed = parseObservations(observed.stdout, plan.observations, {
       truncated: observed.truncated,
@@ -436,6 +457,7 @@ export class CheckRunner implements OnApplicationBootstrap, BeforeApplicationShu
     const previous = await this.db.checkRun.findFirst({
       where: {
         serverId: run.serverId,
+        sshDestinationRevision: revision,
         state: 'completed',
         id: { not: run.id },
         queuedAt: { lt: run.queuedAt },
@@ -481,6 +503,19 @@ export class CheckRunner implements OnApplicationBootstrap, BeforeApplicationShu
 
     const finishedAt = new Date();
     await this.db.$transaction(async (tx) => {
+      // What was observed belongs to the server as it was observed (ADR 0051): when its address, port or keys changed
+      // meanwhile, the results are not kept as those of the server it is now.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(${SERVERS_LOCK_KEY})`;
+      const server = await tx.server.findUnique({
+        where: { id: run.serverId },
+        select: { sshDestinationRevision: true },
+      });
+      if (server && server.sshDestinationRevision !== revision) {
+        throw new ObserveError(
+          'destination_changed',
+          'The address, the SSH port or the pinned host keys of the server changed while it was checked, so the results were not kept.',
+        );
+      }
       const closed = await tx.checkRun.updateMany({
         where: { id: run.id, state: 'running' },
         data: {

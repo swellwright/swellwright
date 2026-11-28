@@ -21,22 +21,21 @@ import { type AppConfig } from '../config.js';
 import { CodedHttpException } from '../http.js';
 import { CONFIG } from '../tokens.js';
 import { VaultService, type UseOptions } from '../vault/vault.service.js';
+import { type SshDestinationRef, sshBinding } from './destinations.js';
 
-/** The part of an access entry a connection needs: names of secrets, never their values. */
-export interface SshAccessRef {
-  /** The access entry: what the audit record of a refused expired secret names as the consumer. */
-  readonly id: string;
-  readonly method: 'password' | 'key';
-  readonly username: string;
-  readonly secretId: string;
-  readonly sudoSecretId: string | null;
-}
+export type { SshDestinationRef } from './destinations.js';
 
 /** What a connection gives to the operation that runs on it. */
 export interface SshSession {
   readonly connection: SshConnection;
   /** The stored sudo password, for the calls that need `sudo`; undefined when there is none. */
   readonly sudoPassword: string | undefined;
+  /**
+   * The revision of the server the connection was admitted for (ADR 0051). An operation that writes what it found
+   * writes it only while the server is still at this revision.
+   */
+  readonly revision: number;
+  readonly access: { readonly id: string; readonly bindingRevision: number };
 }
 
 type FailureCode = (typeof SSH_FAILURE_CODES)[number];
@@ -108,8 +107,8 @@ export function sshException(problem: SshProblem): CodedHttpException {
 /**
  * Everything that opens a connection to a server (ADR 0037): the address policy is applied first, the pinned host key
  * is required and checked before a credential leaves, the secrets are read from the vault for the length of the call,
- * and one pool per process shares and bounds the connections. It knows nothing about the inventory: callers say where
- * to connect and which keys are pinned.
+ * and one pool per process shares and bounds the connections. A login goes where the inventory says, read together with
+ * the approvals of the secrets (ADR 0051); only a scan, which sends no credential, takes an address from its caller.
  */
 @Injectable()
 export class SshService implements OnApplicationShutdown {
@@ -183,57 +182,54 @@ export class SshService implements OnApplicationShutdown {
   }
 
   /**
-   * Logs in with an access entry and runs `operation`. Refuses (409) when no host key is pinned: the key is what makes
-   * the connection trustworthy, and a connection that is not trusted never carries a credential. Failures of the SSH
-   * layer come out as `CodedHttpException`; the caller decides which of them are results.
+   * Logs in with an access entry of a server and runs `operation` (ADR 0037, ADR 0051). The vault reads the server,
+   * its pinned keys, the entry and the approvals of its secrets in the same step as the secrets themselves, and the
+   * connection is built from that and nothing else: the caller names the server and the entry, never an address, a port,
+   * a key or a secret. Refuses (409) when no host key is pinned, when a secret of the entry is not approved for the
+   * server as it is now (`secret_destination_unapproved`) and when the server is not at `expectedRevision`
+   * (`destination_changed`); nothing is sent then. Failures of the SSH layer come out as `CodedHttpException`; the
+   * caller decides which of them are results.
    */
   async withAccess<T>(
-    server: {
-      readonly address: string;
-      readonly port: number;
-      /** The key types of the pinned keys (see `scanHostKey`). */
-      readonly hostKeyTypes: readonly string[];
-    },
-    fingerprints: readonly string[],
-    access: SshAccessRef,
+    ref: SshDestinationRef,
     operation: (session: SshSession) => Promise<T>,
     options?: UseOptions,
   ): Promise<T> {
-    if (fingerprints.length === 0) {
-      throw new CodedHttpException(
-        409,
-        'host_key_not_pinned',
-        'No host key is pinned for this server. Scan its host key and confirm the fingerprint first.',
-      );
-    }
-    const host = await this.resolve(server.address);
     // The secrets stay in these variables for the length of the call: nothing logs them, no error carries them.
     // An expired secret is refused by the vault (409 `secret_expired`), before anything is sent (ADR 0042).
-    const consumer = { kind: 'server_access', id: access.id } as const;
-    const secret = await this.vault.readForServer(
-      access.secretId,
-      access.method === 'key' ? 'ssh_key' : 'ssh_password',
-      consumer,
+    const { context: server, values } = await this.vault.takeBound(
+      { kind: 'server_access', id: ref.accessId },
       options,
+      sshBinding(ref),
     );
-    const sudoPassword =
-      access.sudoSecretId === null
-        ? undefined
-        : await this.vault.readForServer(access.sudoSecretId, 'ssh_password', consumer, options);
+    const [secret, sudoPassword] = values;
+    if (secret === undefined || (server.access.sudo && sudoPassword === undefined)) {
+      throw new Error('The vault did not return the secrets of the access entry.');
+    }
+    const host = await this.resolve(server.address);
     const target: SshTarget = {
       host,
       port: server.port,
-      username: access.username,
+      username: server.access.username,
       auth:
-        access.method === 'key'
+        server.access.method === 'key'
           ? { kind: 'key', privateKey: secret }
           : { kind: 'password', password: secret },
-      hostKey: { mode: 'pinned', fingerprints, keyTypes: server.hostKeyTypes },
+      hostKey: {
+        mode: 'pinned',
+        fingerprints: server.fingerprints,
+        keyTypes: server.hostKeyTypes,
+      },
       connectTimeoutMs: this.config.ssh.connectTimeoutMs,
     };
     try {
       return await this.pool.withConnection(target, (connection) =>
-        operation({ connection, sudoPassword }),
+        operation({
+          connection,
+          sudoPassword: server.access.sudo ? sudoPassword : undefined,
+          revision: server.revision,
+          access: { id: server.access.id, bindingRevision: server.access.bindingRevision },
+        }),
       );
     } catch (error) {
       const problem = sshProblem(error);

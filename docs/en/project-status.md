@@ -1,7 +1,7 @@
 # Project status
 
 Baseline: `phase-3-complete`, commit `19cdee2`, 2026-11-22. This is a pre-alpha
-implementation, not a production release. API description version: 0.33.0.
+implementation, not a production release. API description version: 0.34.0.
 
 ## Implemented
 
@@ -20,6 +20,14 @@ application (see below), but the catalogue of workflows is empty: there is still
 workflow system for people.
 CLI, probe agent, web terminal, panel writes and full deploy/rollback workflows remain
 planned. Architecture diagrams describe the target system unless stated otherwise.
+
+The credential destination upgrade and its operator steps are described in
+[draft ADR 0051](../adr/0051-explicit-secret-destinations.md). Carried-over SSH
+references and panel settings need explicit approval before credentials can be
+used. Legacy command and baseline work without a recorded destination revision
+does not start SSH work. Panel live comparisons and scheduling, and current
+baseline fleet results, are scoped to the recorded connection or revision;
+historical records remain readable under existing access controls.
 
 ## Before phase 4
 

@@ -12,9 +12,24 @@ import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'nod
 import { SshConnection } from './connection.js';
 import { SshStepError } from './errors.js';
 import { defineStepScenarios } from './step-scenarios.js';
-import { STATUS_SCRIPT, WRAPPER_SCRIPT } from './step-scripts.js';
+import {
+  CANCEL_SCRIPT,
+  READ_SCRIPT,
+  REMOVE_SCRIPT,
+  SECRETS_REMOVE_SCRIPT,
+  STATUS_SCRIPT,
+  WRAPPER_SCRIPT,
+} from './step-scripts.js';
 import { shellQuote } from './shell.js';
-import { getStepStatus, startDetachedStep, waitForStep } from './steps.js';
+import {
+  cancelStep,
+  getStepStatus,
+  readStepOutput,
+  removeStep,
+  removeStepSecrets,
+  startDetachedStep,
+  waitForStep,
+} from './steps.js';
 import {
   installFakeSudo,
   shExecHandler,
@@ -23,6 +38,7 @@ import {
   type FakeSudo,
 } from './test-support/index.js';
 import { IS_ROOT, NO_POSIX_SHELL, USERS, targetFor, tempDir } from './test-util.js';
+import type { StepOutputChunk, StepState } from './types.js';
 
 const FAKE_SUDO_PASSWORD = 'fake-sudo-pw-7';
 
@@ -84,6 +100,401 @@ const SUDO_SKIP =
     : IS_ROOT
       ? 'running as root: sudo asks root for nothing'
       : false;
+
+it(
+  'does not manufacture a cancel result or sweep an unconfirmed step',
+  { skip: TOOLS_MISSING },
+  () => {
+    const tmp = tempDir('sw-ssh-unknown-cancel-');
+    try {
+      const id = 'fixture-step';
+      const dir = join(tmp.path, id);
+      const secretsDir = join(dir, 'secrets');
+      mkdirSync(secretsDir, { recursive: true });
+      writeFileSync(join(secretsDir, 'EXAMPLE'), 'synthetic fixture');
+      const result = spawnSync('/bin/sh', ['-c', CANCEL_SCRIPT, 'fixture', tmp.path, id, '0'], {
+        encoding: 'utf8',
+      });
+      assert.equal(result.status, 0);
+      assert.equal(result.stdout.trim(), 'SWRESULT denied');
+      assert.throws(() => statSync(join(dir, 'exit')), { code: 'ENOENT' });
+      assert.equal(readFileSync(join(secretsDir, 'EXAMPLE'), 'utf8'), 'synthetic fixture');
+    } finally {
+      tmp.cleanup();
+    }
+  },
+);
+
+it('only reports output sizes or sweeps a matching finished step', { skip: TOOLS_MISSING }, () => {
+  const tmp = tempDir('sw-ssh-step-hash-');
+  try {
+    const id = 'fixture-step';
+    const dir = join(tmp.path, id);
+    const secretsDir = join(dir, 'secrets');
+    mkdirSync(secretsDir, { recursive: true });
+    writeFileSync(join(secretsDir, 'EXAMPLE'), 'synthetic fixture');
+    const expected = 'a'.repeat(64);
+    writeFileSync(join(dir, 'out'), 'fixture output\n');
+    writeFileSync(join(dir, 'exit'), '0\nfinished\n');
+    const status = () =>
+      spawnSync('/bin/sh', ['-c', STATUS_SCRIPT, 'fixture', tmp.path, id, expected], {
+        encoding: 'utf8',
+      }).stdout;
+    assert.equal(status(), 'state=unknown\nsha=\n');
+    const other = 'b'.repeat(64);
+    writeFileSync(join(dir, 'script.sha256'), `${other}\n`);
+    assert.equal(status(), `state=unknown\nsha=${other}\n`);
+    assert.equal(readFileSync(join(secretsDir, 'EXAMPLE'), 'utf8'), 'synthetic fixture');
+    writeFileSync(join(dir, 'script.sha256'), `${expected}\n`);
+    const verified = status();
+    assert.match(verified, /^state=exited$/mu);
+    assert.match(verified, /^out=15$/mu);
+    assert.throws(() => statSync(secretsDir), { code: 'ENOENT' });
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+describe('identity-guarded detached-step scripts', { skip: TOOLS_MISSING }, () => {
+  const expected = 'a'.repeat(64);
+  const operations = [
+    ['read', READ_SCRIPT, ['out', '0', '32'], 'SWO mismatch'],
+    ['cancel', CANCEL_SCRIPT, ['0'], 'SWRESULT mismatch'],
+    ['secret cleanup', SECRETS_REMOVE_SCRIPT, [], 'SWRESULT mismatch'],
+    ['directory cleanup', REMOVE_SCRIPT, ['0'], 'SWRESULT mismatch'],
+  ] as const;
+
+  for (const [operation, script, args, refusal] of operations) {
+    for (const supplied of ['missing', 'mismatch'] as const) {
+      it(`${operation} leaves the record alone with a ${supplied} SHA`, () => {
+        const tmp = tempDir('sw-ssh-step-identity-');
+        try {
+          const id = 'fixture-step';
+          const dir = join(tmp.path, id);
+          const secretsDir = join(dir, 'secrets');
+          mkdirSync(secretsDir, { recursive: true });
+          writeFileSync(join(secretsDir, 'EXAMPLE'), 'synthetic fixture');
+          writeFileSync(join(dir, 'out'), 'fixture output\n');
+          writeFileSync(join(dir, 'exit'), '0\nfinished\n');
+          if (supplied === 'mismatch')
+            writeFileSync(join(dir, 'script.sha256'), `${'b'.repeat(64)}\n`);
+          const result = spawnSync(
+            '/bin/sh',
+            ['-c', script, 'fixture', tmp.path, id, ...args, expected],
+            { encoding: 'utf8' },
+          );
+          assert.equal(result.status, 0);
+          assert.equal(readFileSync(join(secretsDir, 'EXAMPLE'), 'utf8'), 'synthetic fixture');
+          assert.equal(readFileSync(join(dir, 'exit'), 'utf8'), '0\nfinished\n');
+          assert.equal(result.stdout.trim(), refusal);
+        } finally {
+          tmp.cleanup();
+        }
+      });
+    }
+  }
+
+  for (const [initiallyMatches, name] of [
+    [false, 'never signals a running record whose hash does not match'],
+    [true, 'does not escalate or sweep when the hash no longer matches after TERM'],
+  ] as const) {
+    it(name, () => {
+      const tmp = tempDir('sw-ssh-step-identity-');
+      try {
+        const id = 'fixture-step';
+        const dir = join(tmp.path, id);
+        const secretsDir = join(dir, 'secrets');
+        mkdirSync(secretsDir, { recursive: true });
+        writeFileSync(join(secretsDir, 'EXAMPLE'), 'synthetic fixture');
+        writeFileSync(join(dir, 'pid'), '1234\n');
+        const other = 'b'.repeat(64);
+        writeFileSync(join(dir, 'script.sha256'), `${initiallyMatches ? expected : other}\n`);
+        // No real process receives a signal. The synthetic wrapper stays alive after TERM.
+        const script = CANCEL_SCRIPT.replace(
+          'alive() {',
+          `alive() { return 0; }\nkill() { printf '%s\\n' "$2" >> "$D/signals"; printf '%s\\n' '${other}' > "$D/script.sha256"; }\nalive_unused() {`,
+        );
+        const result = spawnSync(
+          '/bin/sh',
+          ['-c', script, 'fixture', tmp.path, id, '0', expected],
+          {
+            encoding: 'utf8',
+          },
+        );
+        assert.equal(result.status, 0);
+        assert.equal(result.stdout.trim(), 'SWRESULT mismatch');
+        const signals = join(dir, 'signals');
+        if (initiallyMatches) assert.equal(readFileSync(signals, 'utf8'), 'TERM\n');
+        else assert.throws(() => statSync(signals), { code: 'ENOENT' });
+        assert.throws(() => statSync(join(dir, 'exit')), { code: 'ENOENT' });
+        assert.equal(readFileSync(join(secretsDir, 'EXAMPLE'), 'utf8'), 'synthetic fixture');
+      } finally {
+        tmp.cleanup();
+      }
+    });
+  }
+
+  it('still reads, observes a finished cancellation, sweeps and removes a matching record', () => {
+    const tmp = tempDir('sw-ssh-step-identity-');
+    try {
+      const id = 'fixture-step';
+      const dir = join(tmp.path, id);
+      const secretsDir = join(dir, 'secrets');
+      mkdirSync(secretsDir, { recursive: true });
+      writeFileSync(join(secretsDir, 'EXAMPLE'), 'synthetic fixture');
+      writeFileSync(join(dir, 'out'), 'yes\n');
+      writeFileSync(join(dir, 'exit'), '0\nfinished\n');
+      writeFileSync(join(dir, 'script.sha256'), `${expected}\n`);
+      const run = (script: string, ...args: string[]) => {
+        const result = spawnSync(
+          '/bin/sh',
+          ['-c', script, 'fixture', tmp.path, id, ...args, expected],
+          { encoding: 'utf8' },
+        );
+        assert.equal(result.status, 0);
+        return result.stdout;
+      };
+      assert.equal(run(READ_SCRIPT, 'out', '0', '8'), 'SWO 1 4 4\nyes\n');
+      assert.equal(run(CANCEL_SCRIPT, '0').trim(), 'SWRESULT finished');
+      assert.throws(() => statSync(secretsDir), { code: 'ENOENT' });
+      mkdirSync(secretsDir);
+      assert.equal(run(SECRETS_REMOVE_SCRIPT).trim(), 'SWRESULT removed');
+      assert.throws(() => statSync(secretsDir), { code: 'ENOENT' });
+      assert.equal(run(REMOVE_SCRIPT, '0').trim(), 'SWRESULT removed');
+      assert.throws(() => statSync(dir), { code: 'ENOENT' });
+    } finally {
+      tmp.cleanup();
+    }
+  });
+});
+
+describe('detached-step identity options', () => {
+  const expectedScriptSha256 = 'a'.repeat(64);
+  const id = 'fixture-step';
+
+  for (const [name, operation] of [
+    ['cancel', cancelStep],
+    ['remove', removeStep],
+    ['rmsecrets', removeStepSecrets],
+  ] as const) {
+    it(`passes the hash and login base directory to ${name} with sudo`, async () => {
+      const commands: string[] = [];
+      const sudo = {};
+      const connection = {
+        username: 'fixture',
+        exec(command: string, options: { sudo?: object }) {
+          commands.push(command);
+          if (commands.length === 1) {
+            assert.equal(command, 'printf %s "$HOME"');
+            assert.equal(options.sudo, undefined);
+            return Promise.resolve({ code: 0, stdout: '/home/fixture', stderr: '' });
+          }
+          assert.equal(options.sudo, sudo);
+          assert.ok(
+            command.includes(` swellwright-${name} '/home/fixture/.swellwright/steps' '${id}'`),
+          );
+          assert.ok(command.endsWith(` '${expectedScriptSha256}'`));
+          return Promise.resolve({ code: 0, stdout: 'SWRESULT mismatch\n', stderr: '' });
+        },
+      } as unknown as SshConnection;
+      await assert.rejects(operation(connection, id, { sudo, expectedScriptSha256 }), {
+        code: 'ssh_step_conflict',
+      });
+      assert.equal(commands.length, 2);
+    });
+  }
+
+  it('rejects malformed hashes instead of sending an unguarded operation', async () => {
+    const connection = {
+      username: 'fixture',
+      exec: () => assert.fail('No remote command should be sent'),
+      execRaw: () => assert.fail('No output read should be sent'),
+    } as unknown as SshConnection;
+    for (const malformed of ['', 'x'.repeat(64), `${expectedScriptSha256.slice(1)}\n`]) {
+      const options = { expectedScriptSha256: malformed, sudo: {} };
+      for (const operation of [cancelStep, removeStep, removeStepSecrets]) {
+        await assert.rejects(operation(connection, id, options), { code: 'ssh_invalid_input' });
+      }
+      await assert.rejects(getStepStatus(connection, id, undefined, malformed), {
+        code: 'ssh_invalid_input',
+      });
+      await assert.rejects(
+        readStepOutput(connection, id, { ...options, stream: 'stdout', fromOffset: 0 }),
+        { code: 'ssh_invalid_input' },
+      );
+    }
+  });
+});
+
+describe('waitForStep identity', () => {
+  const sha = 'a'.repeat(64);
+  const id = 'fixture-step';
+
+  function followFixture(
+    statuses: readonly {
+      state: StepState;
+      hash: string;
+      out?: string;
+      err?: string;
+    }[],
+    expected?: string,
+    onPoll?: () => void,
+  ) {
+    const operations: string[] = [];
+    const output: { stream: string; text: string; offset: number; nextOffset: number }[] = [];
+    let polls = 0;
+    const connection = {
+      username: 'fixture',
+      exec(command: string) {
+        assert.ok(command.includes(' swellwright-status '));
+        if (expected !== undefined) assert.ok(command.endsWith(` '${expected}'`));
+        const status = statuses[polls++];
+        assert.ok(status, 'unexpected status retry');
+        operations.push(`status:${status.state}`);
+        onPoll?.();
+        return Promise.resolve({
+          code: 0,
+          stdout: `state=${status.state}\nsha=${status.hash}\ncode=0\n`,
+          stderr: '',
+        });
+      },
+      execRaw(command: string) {
+        const args = / (out|err) (\d+) \d+(?: '([0-9a-f]+)')?$/u.exec(command);
+        assert.ok(args);
+        const [, file, offset, hash] = args;
+        assert.ok(file && offset);
+        assert.equal(hash, expected);
+        operations.push(`read:${file}:${offset}`);
+        const status = statuses[polls - 1];
+        assert.ok(status);
+        const bytes = Buffer.from((file === 'out' ? status.out : status.err) ?? '');
+        const data = bytes.subarray(Number(offset));
+        const exited = status.state === 'exited' ? '1' : '0';
+        return Promise.resolve({
+          code: 0,
+          stdout: Buffer.concat([
+            Buffer.from(`SWO ${exited} ${String(bytes.length)} ${String(data.length)}\n`),
+            data,
+          ]),
+          stderr: Buffer.alloc(0),
+          stdoutTruncated: false,
+        });
+      },
+    } as unknown as SshConnection;
+    const onOutput = ({ stream, data, offset, nextOffset }: StepOutputChunk): void => {
+      output.push({ stream, text: data.toString('utf8'), offset, nextOffset });
+    };
+    return { connection, onOutput, operations, output, elapsed: () => polls * 5 };
+  }
+
+  it('uses one grace window without reading or delivering output while status stays unknown', async (t) => {
+    const fixture = followFixture(
+      ['', sha, '', sha].map((hash) => ({
+        state: 'unknown',
+        hash,
+        out: 'pending',
+        err: 'pending',
+      })),
+      sha,
+    );
+    t.mock.method(Date, 'now', fixture.elapsed);
+    await assert.rejects(
+      waitForStep(fixture.connection, id, {
+        expectedScriptSha256: sha,
+        unknownGraceMs: 10,
+        pollMs: 0,
+        onOutput: fixture.onOutput,
+      }),
+      { code: 'ssh_step_incomplete' },
+    );
+    assert.deepEqual([fixture.operations, fixture.output], [Array(4).fill('status:unknown'), []]);
+  });
+
+  it('follows only confirmed output and preserves both offsets across polls', async () => {
+    const fixture = followFixture(
+      [
+        { state: 'unknown', hash: '', out: 'xxpending', err: 'yyypending' },
+        { state: 'unknown', hash: sha, out: 'xxpending', err: 'yyypending' },
+        { state: 'running', hash: sha, out: 'xxready', err: 'yyy' },
+        { state: 'exited', hash: sha, out: 'xxready', err: 'yyyend' },
+      ],
+      sha,
+    );
+    const final = await waitForStep(fixture.connection, id, {
+      expectedScriptSha256: sha,
+      fromOffsets: { stdout: 2, stderr: 3 },
+      pollMs: 0,
+      onOutput: fixture.onOutput,
+    });
+    assert.equal(final.state, 'exited');
+    assert.deepEqual(
+      [fixture.operations, fixture.output],
+      [
+        [
+          'status:unknown',
+          'status:unknown',
+          'status:running',
+          'read:out:2',
+          'read:out:7',
+          'read:err:3',
+          'status:exited',
+          'read:out:7',
+          'read:err:3',
+          'read:err:6',
+        ],
+        [
+          { stream: 'stdout', text: 'ready', offset: 2, nextOffset: 7 },
+          { stream: 'stderr', text: 'end', offset: 3, nextOffset: 6 },
+        ],
+      ],
+    );
+  });
+
+  it('refuses a different reported hash immediately, even while status is unknown', async () => {
+    const fixture = followFixture([{ state: 'unknown', hash: 'b'.repeat(64) }], sha);
+    await assert.rejects(
+      waitForStep(fixture.connection, id, {
+        expectedScriptSha256: sha,
+        pollMs: 0,
+        onOutput: fixture.onOutput,
+      }),
+      { code: 'ssh_step_conflict' },
+    );
+    assert.deepEqual([fixture.operations, fixture.output], [['status:unknown'], []]);
+  });
+
+  it('honors cancellation without reading after an unknown poll', async () => {
+    const controller = new AbortController();
+    const fixture = followFixture([{ state: 'unknown', hash: sha, out: 'pending' }], sha, () => {
+      controller.abort();
+    });
+    await assert.rejects(
+      waitForStep(fixture.connection, id, {
+        expectedScriptSha256: sha,
+        signal: controller.signal,
+        onOutput: fixture.onOutput,
+      }),
+      { code: 'ssh_aborted' },
+    );
+    assert.deepEqual([fixture.operations, fixture.output], [['status:unknown'], []]);
+  });
+
+  it('continues to stream unknown steps when the caller supplies no expected hash', async () => {
+    const fixture = followFixture([
+      { state: 'unknown', hash: '', out: 'legacy' },
+      { state: 'exited', hash: sha, out: 'legacy' },
+    ]);
+    const final = await waitForStep(fixture.connection, id, {
+      pollMs: 0,
+      onOutput: fixture.onOutput,
+    });
+    assert.equal(final.state, 'exited');
+    assert.deepEqual(fixture.operations.slice(0, 2), ['status:unknown', 'read:out:0']);
+    assert.deepEqual(fixture.output, [
+      { stream: 'stdout', text: 'legacy', offset: 0, nextOffset: 6 },
+    ]);
+  });
+});
 
 describe('the sudo wrapper', { skip: SUDO_SKIP }, () => {
   const home = tempDir('sw-ssh-sudo-home-');

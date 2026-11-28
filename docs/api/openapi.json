@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Swellwright API",
-    "version": "0.33.0",
+    "version": "0.34.0",
     "description": "Deploy and operate Remnawave fleets. Unofficial community project.",
     "license": {
       "name": "AGPL-3.0-only",
@@ -3505,7 +3505,7 @@
             }
           }
         },
-        "description": "Any field, including the state: the five states may follow one another freely, and the audit record keeps the old and the new one. A taken name answers 409.",
+        "description": "Any field, including the state: the five states may follow one another freely, and the audit record keeps the old and the new one. A taken name answers 409. A new address or SSH port is a new destination (ADR 0051): the pinned host keys are removed, the results of earlier checks and the collected facts are cleared, `sshDestinationRevision` moves forward, and no stored secret is sent to the server until its key is pinned again and a person who manages secrets approves the secrets again. The access entries stay.",
         "parameters": [
           {
             "name": "id",
@@ -3624,7 +3624,7 @@
             }
           }
         },
-        "description": "Pins a fingerprint the person checked (for example from the provider console). Idempotent: pinning the same fingerprint again changes nothing and answers 200 with the key that is there; a new key answers 201.",
+        "description": "Pins a fingerprint the person checked (for example from the provider console). Idempotent: pinning the same fingerprint again changes nothing and answers 200 with the key that is there; a new key answers 201, moves `sshDestinationRevision` forward and asks for the approvals of the stored secrets again (ADR 0051). 409 `destination_changed` when `expectedRevision` is given and is not the current one.",
         "parameters": [
           {
             "name": "id",
@@ -3681,7 +3681,7 @@
             }
           }
         },
-        "description": "For a server that was reinstalled: the old key must stop being trusted. Nothing connects to a server whose keys are all revoked until a new one is pinned.",
+        "description": "For a server that was reinstalled: the old key must stop being trusted. Nothing connects to a server whose keys are all revoked until a new one is pinned. Moves `sshDestinationRevision` forward: the approvals of the stored secrets are asked for again (ADR 0051).",
         "parameters": [
           {
             "name": "id",
@@ -3746,7 +3746,7 @@
             }
           }
         },
-        "description": "The entry names vault secrets and holds no value. A password entry needs a secret of kind `ssh_password`, a key entry one of kind `ssh_key`, and the sudo secret one of kind `ssh_password`; anything else answers 400, as does a secret that does not exist. A server has at most five entries (409 beyond that). A secret in use cannot be deleted from the vault.",
+        "description": "The entry names vault secrets and holds no value. A password entry needs a secret of kind `ssh_password`, a key entry one of kind `ssh_key`, and the sudo secret one of kind `ssh_password`; anything else answers 400, as does a secret that does not exist. A server has at most five entries (409 beyond that). A secret in use cannot be deleted from the vault. Naming a secret does not send it anywhere: a person who manages secrets approves it for the server first (`loginDestinationStatus`, ADR 0051).",
         "parameters": [
           {
             "name": "id",
@@ -3810,7 +3810,7 @@
             }
           }
         },
-        "description": "The same rules as when adding: the result must be consistent.",
+        "description": "The same rules as when adding: the result must be consistent. Changing the username, authentication method, login secret reference or sudo secret reference invalidates bindings to this entry for existing command targets and user artifact copies. Changing only priority does not.",
         "parameters": [
           {
             "name": "id",
@@ -4005,7 +4005,7 @@
             }
           }
         },
-        "description": "Reads the key again and pins it only when it is exactly the fingerprint the person confirmed (otherwise 409 `host_key_mismatch`, nothing stored), with the source `scan`. Pinning a key that is pinned already changes nothing and answers 200. When other keys are pinned, a different key needs `replace: true`, which revokes them in the same step (the operating system was reinstalled); without it: 409 `host_key_replace_required`. Both the pin and the revocations are audit records. Other errors: 404, 409 `address_not_allowed`, 429, 502 `ssh_connect_failed`, 504 `ssh_timeout`.",
+        "description": "Reads the key again and pins it only when it is exactly the fingerprint the person confirmed (otherwise 409 `host_key_mismatch`, nothing stored), with the source `scan`. Pinning a key that is pinned already changes nothing and answers 200. When other keys are pinned, a different key needs `replace: true`, which revokes them in the same step (the operating system was reinstalled); without it: 409 `host_key_replace_required`. Both the pin and the revocations are audit records. A new key moves `sshDestinationRevision` forward and asks for the approvals of the stored secrets again (ADR 0051); 409 `destination_changed` when `expectedRevision` is given and is not the current one (the address, port or keys changed after the scan). Other errors: 404, 409 `address_not_allowed`, 429, 502 `ssh_connect_failed`, 504 `ssh_timeout`.",
         "parameters": [
           {
             "name": "id",
@@ -4069,7 +4069,7 @@
             }
           }
         },
-        "description": "Logs in with that entry (the host key must be pinned and is checked before any credential is sent) and runs read-only probes: `id -un`, `id -u` and a sudo check (with the stored sudo secret on standard input when there is one, otherwise `sudo -n`). A login that does not work is a result: 200 with `ok: false` and the code and message. The time and the outcome are kept on the entry. Errors: 404 (no such server or entry), 409 `host_key_not_pinned` (nothing is pinned yet), `host_key_mismatch` (the server shows another key than the pinned one: `details` has `expected` and `actual`), `address_not_allowed` (the outbound policy refuses the address), `secret_expired` (a secret the access entry names has expired: nothing was sent with it; `details` has `secretId` and `secretName`; renew its expiry or replace the secret), 423 `vault_sealed`, 429 `rate_limited`.",
+        "description": "Logs in with that entry (the host key must be pinned and is checked before any credential is sent) and runs read-only probes: `id -un`, `id -u` and a sudo check (with the stored sudo secret on standard input when there is one, otherwise `sudo -n`). A login that does not work is a result: 200 with `ok: false` and the code and message. The time and outcome are kept only while the SSH destination and access binding still match. A result for a superseded binding is not stored on the entry (409 `destination_changed`). Errors: 404 (no such server or entry), 409 `host_key_not_pinned` (nothing is pinned yet), `host_key_mismatch` (the server shows another key than the pinned one: `details` has `expected` and `actual`), `address_not_allowed` (the outbound policy refuses the address), `secret_expired` (a secret the access entry names has expired: nothing was sent with it; `details` has `secretId` and `secretName`; renew its expiry or replace the secret), `secret_destination_unapproved` (nobody who manages secrets approved sending this secret to the server as it is now: nothing was sent; `details` has `secretId`, `purpose` and `reason`), `destination_changed` (the address, port or pinned keys changed while the operation was prepared: nothing was sent), 423 `vault_sealed`, 429 `rate_limited`.",
         "parameters": [
           {
             "name": "id",
@@ -4134,7 +4134,7 @@
             }
           }
         },
-        "description": "Runs a fixed, read-only script over SSH (as root, or through sudo when the login is not root and sudo works, or as the login), parses its output strictly and stores the result; a malformed part becomes a warning and the rest is kept. Access entries are tried by priority until one logs in. One refresh per server runs at a time: a second request joins it. Errors: 404 (no such server or entry), 409 `host_key_not_pinned` (nothing is pinned yet), `host_key_mismatch` (the server shows another key than the pinned one: `details` has `expected` and `actual`), `address_not_allowed` (the outbound policy refuses the address), `secret_expired` (a secret the access entry names has expired: nothing was sent with it; `details` has `secretId` and `secretName`; renew its expiry or replace the secret), 423 `vault_sealed`, 429 `rate_limited`. Also 409 `no_access_entry`, 502 `ssh_connect_failed`, `ssh_auth_failed`, `ssh_key_invalid`, `ssh_failed`, `facts_unreadable`, 504 `ssh_timeout`.",
+        "description": "Runs a fixed, read-only script over SSH (as root, or through sudo when the login is not root and sudo works, or as the login), parses its output strictly and stores the result; a malformed part becomes a warning and the rest is kept. Access entries are tried by priority until one logs in. One refresh per server runs at a time: a second request joins it. Errors: 404 (no such server or entry), 409 `host_key_not_pinned` (nothing is pinned yet), `host_key_mismatch` (the server shows another key than the pinned one: `details` has `expected` and `actual`), `address_not_allowed` (the outbound policy refuses the address), `secret_expired` (a secret the access entry names has expired: nothing was sent with it; `details` has `secretId` and `secretName`; renew its expiry or replace the secret), `secret_destination_unapproved` (nobody who manages secrets approved sending this secret to the server as it is now: nothing was sent; `details` has `secretId`, `purpose` and `reason`), `destination_changed` (the address, port or pinned keys changed while the operation was prepared: nothing was sent), 423 `vault_sealed`, 429 `rate_limited`. Also 409 `no_access_entry`, 502 `ssh_connect_failed`, `ssh_auth_failed`, `ssh_key_invalid`, `ssh_failed`, `facts_unreadable`, 504 `ssh_timeout`.",
         "parameters": [
           {
             "name": "id",
@@ -4211,6 +4211,223 @@
           }
         ],
         "x-sw-permission": "servers:read"
+      }
+    },
+    "/servers/{id}/secret-destinations": {
+      "get": {
+        "operationId": "listServerSecretDestinations",
+        "tags": [
+          "servers"
+        ],
+        "summary": "Where stored secrets may be sent on this server",
+        "responses": {
+          "200": {
+            "description": "The approvals.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerSecretDestinationList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "description": "The secrets the access entries name, each with whether it may be sent to the server as it is now (ADR 0051), and the approvals that exist, current or stale, with the address, the port, the pinned host keys and the revision they describe. Never a value.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            }
+          }
+        ],
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-sw-permission": "servers:read"
+      }
+    },
+    "/servers/{id}/secret-destinations/{secretId}/{purpose}": {
+      "put": {
+        "operationId": "approveServerSecretDestination",
+        "tags": [
+          "servers"
+        ],
+        "summary": "Approve sending a stored secret to this server",
+        "responses": {
+          "200": {
+            "description": "The approval.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerSecretDestination"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Allows Swellwright to send the secret to the server as it is now: its address, SSH port and pinned host keys, named by `expectedRevision`. The approval ends when any of them changes. Purpose `ssh`: the secret must be of kind `ssh_password` or `ssh_key`. Needs a pinned host key (409 `host_key_not_pinned`). Nothing is decrypted and the vault may be sealed. Approving again for the same revision changes nothing. Recorded as `secret.destination.granted`. Errors: 404 (no such server or secret), 400 (a secret of another kind), 409 `destination_changed`.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            }
+          },
+          {
+            "name": "secretId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "string",
+              "enum": [
+                "ssh"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApproveSecretDestinationRequest"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "x-sw-permission": "vault:manage",
+        "x-sw-step-up": true
+      },
+      "delete": {
+        "operationId": "revokeServerSecretDestination",
+        "tags": [
+          "servers"
+        ],
+        "summary": "Withdraw an approval",
+        "responses": {
+          "204": {
+            "description": "There is no approval now."
+          },
+          "default": {
+            "description": "Error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Withdrawal blocks new admissions; it does not cancel an operation already admitted or stop a detached process. `expectedRevision` names the approval that was shown, current or stale; an approval given meanwhile for another revision is kept (409 `destination_changed`). 204 also when there is no approval. Recorded as `secret.destination.revoked`.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            }
+          },
+          {
+            "name": "secretId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "string",
+              "enum": [
+                "ssh"
+              ]
+            }
+          },
+          {
+            "name": "expectedRevision",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647,
+              "description": "The revision of the approval to remove (as the list shows it). An approval given meanwhile for another revision is kept: 409 `destination_changed`."
+            }
+          }
+        ],
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "x-sw-permission": "vault:manage",
+        "x-sw-step-up": true
       }
     },
     "/scripts": {
@@ -4486,7 +4703,7 @@
             }
           }
         },
-        "description": "Queues a run and returns at once; the servers are worked on in the background, at most `SW_COMMAND_CONCURRENCY` at a time, each as a target of its own with its own state, exit status and output: one server failing never fails another. The script runs on the server as a detached step, so it survives a dropped connection and a restart of this API. Values of parameters reach it only as environment variables. A vault secret is handed over differently: with `secrets` (or a `secret` parameter of the script) the runner writes it to a file below the step directory (mode 0600, never in a command line, the environment, the script or the stored run), points `<NAME>_FILE` at it and removes it when the script ends, whatever the way; where the output holds the value it shows `[secret NAME]` instead (best effort: a script can transform a value). That needs `vault:reveal` as well, because a script can print what it reads. The host key must be pinned and the address policy applies. A run whose level is not `read` must be confirmed (`confirmedLevel`); the engine's approvals come in a later phase. Output can hold secrets: whoever may read servers may read it. Errors: 400 `validation_failed` (the body, or a parameter value that does not fit its definition: `details` names it), 404 (no such script or server), 403 `forbidden` (`secrets` is given and the role lacks `vault:reveal`), 409 `confirmation_required` (the level of the run is not `read` and `confirmedLevel` is missing or different; `details.level` says which), 409 `secret_expired` (a secret in `secrets` has expired: nothing was queued; `details` names it), 423 `vault_sealed` (`secrets` is given and the vault is closed: nothing was queued), 429 `rate_limited`. A server that cannot be used (no pinned host key, no access entry) is not an error of the request: its target is `skipped` with the reason, and the others run.",
+        "description": "Queues a run and returns at once; the servers are worked on in the background, at most `SW_COMMAND_CONCURRENCY` at a time, each as a target of its own with its own state, exit status and output: one server failing never fails another. At enqueue each target selects the first access entry by priority with confirmed approvals and unexpired secrets for the selected SSH revision. Launch, follow-up, cancellation and cleanup never switch entries. When the binding no longer holds the target fails before launch, or is lost after launch. The script runs on the server as a detached step, so it survives a dropped connection and a restart of this API. Values of parameters reach it only as environment variables. A vault secret is handed over differently: with `secrets` (or a `secret` parameter of the script) the runner writes it to a file below the step directory (mode 0600, never in a command line, the environment, the script or the stored run), points `<NAME>_FILE` at it and removes it when its wrapper ends; where the output holds the value it shows `[secret NAME]` instead (best effort: a script can transform a value). That needs `vault:reveal` as well, because a script can print what it reads. The host key must be pinned and the address policy applies. A run whose level is not `read` must be confirmed (`confirmedLevel`); the engine's approvals come in a later phase. Output can hold secrets: whoever may read servers may read it. Errors: 400 `validation_failed` (the body, or a parameter value that does not fit its definition: `details` names it), 404 (no such script or server), 403 `forbidden` (`secrets` is given and the role lacks `vault:reveal`), 409 `confirmation_required` (the level of the run is not `read` and `confirmedLevel` is missing or different; `details.level` says which), 409 `secret_expired` (a secret in `secrets` has expired: nothing was queued; `details` names it), 423 `vault_sealed` (`secrets` is given and the vault is closed: nothing was queued), 429 `rate_limited`. A server with no pinned host key or no approved access entry is `skipped`. If every approved entry needs an expired SSH secret, its target is `failed` with `secret_expired` and no login is attempted. The other targets can still run.",
         "requestBody": {
           "required": true,
           "content": {
@@ -4784,7 +5001,7 @@
             }
           }
         },
-        "description": "Servers that have not started are cancelled at once; on those that run, the script gets TERM and then KILL. Asking twice is harmless (the second answer is the same run). A run that has ended answers 409.",
+        "description": "Targets not yet dispatched are cancelled without a launch. For running scripts Swellwright attempts TERM and then KILL, using only the original SSH binding. A request is not proof that the script stopped: a lost target keeps the run failed or partial. Asking twice is harmless (the second answer is the same run). A run that has ended answers 409.",
         "parameters": [
           {
             "name": "id",
@@ -5202,7 +5419,7 @@
             }
           }
         },
-        "description": "Reads the file of the catalogue and hashes it (a file that is not what its manifest says is never sent), uploads it over SFTP to `<dir>/<name>/<version>/<file>` under a temporary name, hashes what arrived on the server and renames it into place only when it matches, sets the mode (a script 0755, a data file 0644, never writable by others) and hashes it once more in its place. A failure leaves no partial file. `destination: user` (the default) is `~/.swellwright/artifacts` of the login, private to it; `destination: system` is `/var/lib/swellwright/artifacts`, root-owned, written through sudo. When the same file is already there nothing is uploaded and the answer is 200 `unchanged`; a new or replaced copy answers 201 `pushed`. One push per server runs at a time. Access entries are tried by priority until one logs in. Needs `servers:exec` and a fresh second factor: what is pushed is meant to be run on the server. Errors: 404 (no such server or entry), 409 `host_key_not_pinned` (nothing is pinned yet), `host_key_mismatch` (the server shows another key than the pinned one: `details` has `expected` and `actual`), `address_not_allowed` (the outbound policy refuses the address), `secret_expired` (a secret the access entry names has expired: nothing was sent with it; `details` has `secretId` and `secretName`; renew its expiry or replace the secret), 423 `vault_sealed`, 429 `rate_limited`. Also 409 `artifact_broken`, `artifact_busy` (another push or removal is running on this server), `artifact_destination_conflict` (this version is on the server at the other destination: remove it first), `sudo_unavailable` (destination `system` needs root or a working sudo), `no_access_entry`, 502 `artifact_hash_mismatch` (the copy on the server does not hash to the catalogue's value: nothing is left there; `details` has `expected`, `actual`, `stage`), `ssh_connect_failed`, `ssh_auth_failed`, `ssh_key_invalid`, `ssh_failed`, 504 `ssh_timeout`.",
+        "description": "Reads the file of the catalogue and hashes it (a file that is not what its manifest says is never sent), uploads it over SFTP to `<dir>/<name>/<version>/<file>` under a temporary name, hashes what arrived on the server and renames it into place only when it matches, sets the mode (a script 0755, a data file 0644, never writable by others) and hashes it once more in its place. A failure leaves no partial file. `destination: user` (the default) is `~/.swellwright/artifacts` of the login, private to it; `destination: system` is `/var/lib/swellwright/artifacts`, root-owned, written through sudo. When the same file is already there nothing is uploaded and the answer is 200 `unchanged`; a new or replaced copy answers 201 `pushed`. One push per server runs at a time. A new copy may try access entries by priority; an existing version cannot be reused across destination bindings. A recorded copy of an unknown or different SSH revision is history only (409 `destination_changed`, no SSH). A user copy additionally requires the access entry and version admitted at push and the same remote home path. When checking several versions at once, their user copies must share one access binding; otherwise check individual versions. Needs `servers:exec` and a fresh second factor. Errors: 404 (no such server or entry), 409 `host_key_not_pinned` (nothing is pinned yet), `host_key_mismatch` (the server shows another key than the pinned one: `details` has `expected` and `actual`), `address_not_allowed` (the outbound policy refuses the address), `secret_expired` (a secret the access entry names has expired: nothing was sent with it; `details` has `secretId` and `secretName`; renew its expiry or replace the secret), `secret_destination_unapproved` (nobody who manages secrets approved sending this secret to the server as it is now: nothing was sent; `details` has `secretId`, `purpose` and `reason`), `destination_changed` (the address, port or pinned keys changed while the operation was prepared: nothing was sent), 423 `vault_sealed`, 429 `rate_limited`. Also 409 `artifact_broken`, `artifact_busy`, `artifact_destination_conflict` (the recorded copy uses a different layout), `sudo_unavailable`, `no_access_entry`, 502 `artifact_hash_mismatch`, `ssh_connect_failed`, `ssh_auth_failed`, `ssh_key_invalid`, `ssh_failed`, 504 `ssh_timeout`.",
         "parameters": [
           {
             "name": "id",
@@ -5264,7 +5481,7 @@
             }
           }
         },
-        "description": "Hashes each copy on the server (`sha256sum`) and compares it with the catalogue: `ok`, `differs` (somebody or something changed the file) or `missing`. A copy of a version the catalogue no longer has is compared with what was pushed. The time and the result are kept and shown. A copy that differs or is missing is a result (200 with `ok: false`), not an error. Nothing is repaired: push again to replace it. Errors: 404 (no such server or entry), 409 `host_key_not_pinned` (nothing is pinned yet), `host_key_mismatch` (the server shows another key than the pinned one: `details` has `expected` and `actual`), `address_not_allowed` (the outbound policy refuses the address), `secret_expired` (a secret the access entry names has expired: nothing was sent with it; `details` has `secretId` and `secretName`; renew its expiry or replace the secret), 423 `vault_sealed`, 429 `rate_limited`. 404 when no copy of that artifact is on the server.",
+        "description": "Hashes each copy on the server (`sha256sum`) and compares it with the catalogue: `ok`, `differs` or `missing`. A copy of a version the catalogue no longer has is compared with what was pushed. The time and the result are kept and shown. A copy that differs or is missing is a result (200 with `ok: false`), not an error. Nothing is repaired. A recorded copy of an unknown or different SSH revision is history only (409 `destination_changed`, no SSH). A user copy additionally requires the access entry and version admitted at push and the same remote home path. When checking several versions at once, their user copies must share one access binding; otherwise check individual versions. Errors: 404 (no such server or entry), 409 `host_key_not_pinned` (nothing is pinned yet), `host_key_mismatch` (the server shows another key than the pinned one: `details` has `expected` and `actual`), `address_not_allowed` (the outbound policy refuses the address), `secret_expired` (a secret the access entry names has expired: nothing was sent with it; `details` has `secretId` and `secretName`; renew its expiry or replace the secret), `secret_destination_unapproved` (nobody who manages secrets approved sending this secret to the server as it is now: nothing was sent; `details` has `secretId`, `purpose` and `reason`), `destination_changed` (the address, port or pinned keys changed while the operation was prepared: nothing was sent), 423 `vault_sealed`, 429 `rate_limited`. 404 when no copy of that artifact is on the server.",
         "parameters": [
           {
             "name": "id",
@@ -5333,7 +5550,7 @@
             }
           }
         },
-        "description": "Deletes the copy on the server (and the directories left empty) and forgets it. Needs `servers:exec` and a fresh second factor. Nothing is removed that Swellwright did not put there: the path comes from the record of the push and is checked against the layout before anything is deleted. A copy that is already gone is not an error. Errors: 404 (no such server or entry), 409 `host_key_not_pinned` (nothing is pinned yet), `host_key_mismatch` (the server shows another key than the pinned one: `details` has `expected` and `actual`), `address_not_allowed` (the outbound policy refuses the address), `secret_expired` (a secret the access entry names has expired: nothing was sent with it; `details` has `secretId` and `secretName`; renew its expiry or replace the secret), 423 `vault_sealed`, 429 `rate_limited`. Also 409 `artifact_busy`, `sudo_unavailable`.",
+        "description": "Deletes the copy on the server (and the directories left empty) and forgets it. Needs `servers:exec` and a fresh second factor. The recorded path is checked against the layout before deletion. A copy that is already gone is not an error. A recorded copy of an unknown or different SSH revision is history only (409 `destination_changed`, no SSH). A user copy additionally requires the access entry and version admitted at push and the same remote home path. When checking several versions at once, their user copies must share one access binding; otherwise check individual versions. Errors: 404 (no such server or entry), 409 `host_key_not_pinned` (nothing is pinned yet), `host_key_mismatch` (the server shows another key than the pinned one: `details` has `expected` and `actual`), `address_not_allowed` (the outbound policy refuses the address), `secret_expired` (a secret the access entry names has expired: nothing was sent with it; `details` has `secretId` and `secretName`; renew its expiry or replace the secret), `secret_destination_unapproved` (nobody who manages secrets approved sending this secret to the server as it is now: nothing was sent; `details` has `secretId`, `purpose` and `reason`), `destination_changed` (the address, port or pinned keys changed while the operation was prepared: nothing was sent), 423 `vault_sealed`, 429 `rate_limited`. Also 409 `artifact_busy`, `sudo_unavailable`.",
         "parameters": [
           {
             "name": "id",
@@ -5445,7 +5662,7 @@
             }
           }
         },
-        "description": "Validates the address (https; the same address policy as for servers: loopback, link-local and metadata addresses are refused), asks the panel for its version and health with the token, reads each resource once to find what the token can read, and only then saves the connection (one row; a second call replaces it). Nothing is stored when the panel refuses. The token secret cannot be deleted from the vault while a connection uses it. Recorded as `panel.connected`. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed. 409 `address_not_allowed`.",
+        "description": "Validates the address (https; the same address policy as for servers: loopback, link-local and metadata addresses are refused) and saves the connection: the address, the certificate authority and the token belong together, and a change of any of them or confirmation of a migrated connection creates a new `connectionId` (ADR 0051). For a migrated connection, explicitly submit the reviewed address, token secret ID and CA (if any). The token is sent to no address before it is saved with it. The saved connection starts as `pending_check` and is tested at once (version and health, each resource read once); a panel that refuses or does not answer is the state of the saved connection, not an error. Nothing is read from a connection that has not been tested. Saving decides where a stored token goes, so it needs `vault:manage` and a fresh second factor as well as `panel:write`. `expectedConnectionId` must name the saved connection (null when there is none), otherwise 409 `destination_changed`. The token secret cannot be deleted from the vault while a connection uses it. Recorded as `panel.connected` and `panel.tested`. 404 when there is no such secret, 409 when it is not a `panel_token`, 409 `address_not_allowed`. While the vault is sealed the connection is saved and stays `pending_check` until it is tested.",
         "requestBody": {
           "required": true,
           "content": {
@@ -5461,7 +5678,8 @@
             "session": []
           }
         ],
-        "x-sw-permission": "panel:write"
+        "x-sw-permission": "vault:manage",
+        "x-sw-step-up": true
       },
       "delete": {
         "operationId": "disconnectPanel",
@@ -5484,13 +5702,28 @@
             }
           }
         },
-        "description": "Forgets the connection and the short-lived memory of what was read. The token stays in the vault: delete the secret separately. Nothing is changed on the panel. Recorded as `panel.disconnected`. 404 when nothing is connected.",
+        "description": "Forgets the connection and the short-lived memory of what was read. The token stays in the vault: delete the secret separately. Nothing is changed on the panel. Needs `vault:manage` and a fresh second factor as well as `panel:write` (ADR 0051). Recorded as `panel.disconnected`. 404 when nothing is connected, 409 `destination_changed` when `expectedConnectionId` is not the saved connection.",
+        "parameters": [
+          {
+            "name": "expectedConnectionId",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+              "description": "The `connectionId` of the connection to remove. When another one was saved meanwhile, nothing is removed: 409 `destination_changed`."
+            }
+          }
+        ],
         "security": [
           {
             "session": []
           }
         ],
-        "x-sw-permission": "panel:write"
+        "x-sw-permission": "vault:manage",
+        "x-sw-step-up": true
       }
     },
     "/panel/connection/with-token": {
@@ -5522,7 +5755,7 @@
             }
           }
         },
-        "description": "The wizard path: the token is tried against the panel first, and only when the panel accepts it is the token sealed into the vault (kind `panel_token`, the name you give) and the connection saved, in one transaction. Needs `panel:write` and `vault:manage`, and a fresh second factor, as every route that writes a secret does. Recorded as `secret.created` and `panel.connected`. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed. 409 `address_not_allowed`, and 409 when the secret name is taken.",
+        "description": "The wizard path: the token is sealed into the vault (kind `panel_token`, the name you give) and the connection saved with it in one transaction, then the saved connection is tested as with the other path (ADR 0051). A panel that refuses the token is the state of the saved connection; the secret stays. Needs `panel:write` and `vault:manage`, and a fresh second factor. `expectedConnectionId` must name the saved connection (null when there is none), otherwise 409 `destination_changed` and nothing is stored. Recorded as `secret.created`, `panel.connected` and `panel.tested`. 409 `address_not_allowed`, 409 when the secret name is taken, 423 `vault_sealed`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -5538,7 +5771,7 @@
             "session": []
           }
         ],
-        "x-sw-permission": "panel:write",
+        "x-sw-permission": "vault:manage",
         "x-sw-step-up": true
       }
     },
@@ -5571,7 +5804,7 @@
             }
           }
         },
-        "description": "Asks the panel again (version, health, every resource once) and saves what it finds as the state of the connection. A panel that does not answer or refuses the token is a result (200 with `ok: false` and the state), not an error. Recorded as `panel.tested` with the outcome. Rate limited per user.",
+        "description": "Asks the panel of the confirmed connection again (version, health, every resource once) and saves what it finds as the state of the connection; the token goes to the saved address only. This does not confirm a migrated connection (409 `panel_confirmation_required`, no request sent). A panel that does not answer or refuses the token is a result (200 with `ok: false` and the state), not an error. Recorded as `panel.tested` with the outcome. Rate limited per user.",
         "security": [
           {
             "session": []
@@ -5609,7 +5842,7 @@
             }
           }
         },
-        "description": "Version, health, how many nodes, hosts, config profiles, squads, templates, snippets and node plugins there are, how many nodes are online, the users as counts (no personal data), and the days left of the connected token with a warning from 14 days before. A count the token may not read is null. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
+        "description": "Version, health, how many nodes, hosts, config profiles, squads, templates, snippets and node plugins there are, how many nodes are online, the users as counts (no personal data), and the days left of the connected token with a warning from 14 days before. A count the token may not read is null. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_confirmation_required` (an upgraded connection must be explicitly saved before its token can be used), 409 `panel_check_required` (the confirmed connection has not been tested yet), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
         "parameters": [
           {
             "name": "refresh",
@@ -5666,7 +5899,7 @@
             }
           }
         },
-        "description": "Normalised: state, address, port, country, versions of the node and of Xray, the profile and its active inbounds, tags, provider, traffic and consumption fields, flags. Read from a memory of this server that lives 15 seconds (`SW_PANEL_CACHE_TTL_SECONDS`); `refresh=true` asks the panel again and is rate limited per user. Read only: nothing is sent to the panel but GET requests. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
+        "description": "Normalised: state, address, port, country, versions of the node and of Xray, the profile and its active inbounds, tags, provider, traffic and consumption fields, flags. Read from a memory of this server that lives 15 seconds (`SW_PANEL_CACHE_TTL_SECONDS`); `refresh=true` asks the panel again and is rate limited per user. Read only: nothing is sent to the panel but GET requests. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_confirmation_required` (an upgraded connection must be explicitly saved before its token can be used), 409 `panel_check_required` (the confirmed connection has not been tested yet), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
         "parameters": [
           {
             "name": "refresh",
@@ -5723,7 +5956,7 @@
             }
           }
         },
-        "description": "Every field the panel shows for a host. Opaque parts (mux, sockopt, XHTTP extra parameters, final mask, the subscription mappers) are JSON with every secret masked. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
+        "description": "Every field the panel shows for a host. Opaque parts (mux, sockopt, XHTTP extra parameters, final mask, the subscription mappers) are JSON with every secret masked. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_confirmation_required` (an upgraded connection must be explicitly saved before its token can be used), 409 `panel_check_required` (the confirmed connection has not been tested yet), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
         "parameters": [
           {
             "name": "refresh",
@@ -5780,7 +6013,7 @@
             }
           }
         },
-        "description": "Name, tags, inbounds (tag, protocol, network, security, port) and the nodes that run the profile. The Xray configuration itself is not in the list: read one profile for it. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
+        "description": "Name, tags, inbounds (tag, protocol, network, security, port) and the nodes that run the profile. The Xray configuration itself is not in the list: read one profile for it. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_confirmation_required` (an upgraded connection must be explicitly saved before its token can be used), 409 `panel_check_required` (the confirmed connection has not been tested yet), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
         "parameters": [
           {
             "name": "refresh",
@@ -5837,7 +6070,7 @@
             }
           }
         },
-        "description": "The Xray configuration as JSON with every secret masked (REALITY private keys and short ids, passwords, client ids, credentials in URLs, PEM private keys): a mask looks like `[masked:1a2b3c4d]`, where the eight characters are a keyed fingerprint of the value, so a rotated key shows as a change and the value cannot be guessed from it. No route returns an unmasked value. 404 when the panel has no such profile. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
+        "description": "The Xray configuration as JSON with every secret masked (REALITY private keys and short ids, passwords, client ids, credentials in URLs, PEM private keys): a mask looks like `[masked:1a2b3c4d]`, where the eight characters are a keyed fingerprint of the value, so a rotated key shows as a change and the value cannot be guessed from it. No route returns an unmasked value. 404 when the panel has no such profile. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_confirmation_required` (an upgraded connection must be explicitly saved before its token can be used), 409 `panel_check_required` (the confirmed connection has not been tested yet), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
         "parameters": [
           {
             "name": "uuid",
@@ -5905,7 +6138,7 @@
             }
           }
         },
-        "description": "The configuration as the panel computes it for its nodes, masked like the profile. Not cached: it is read when asked. 404 when the panel has no such profile. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
+        "description": "The configuration as the panel computes it for its nodes, masked like the profile. Not cached: it is read when asked. 404 when the panel has no such profile. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_confirmation_required` (an upgraded connection must be explicitly saved before its token can be used), 409 `panel_check_required` (the confirmed connection has not been tested yet), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
         "parameters": [
           {
             "name": "uuid",
@@ -5959,7 +6192,7 @@
             }
           }
         },
-        "description": "Name, tags, members count (a number, no user), inbounds. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
+        "description": "Name, tags, members count (a number, no user), inbounds. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_confirmation_required` (an upgraded connection must be explicitly saved before its token can be used), 409 `panel_check_required` (the confirmed connection has not been tested yet), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
         "parameters": [
           {
             "name": "refresh",
@@ -6016,7 +6249,7 @@
             }
           }
         },
-        "description": "Templates, subscription settings, host overrides, response headers (values that carry credentials are masked), HWID settings, custom remarks. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
+        "description": "Templates, subscription settings, host overrides, response headers (values that carry credentials are masked), HWID settings, custom remarks. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_confirmation_required` (an upgraded connection must be explicitly saved before its token can be used), 409 `panel_check_required` (the confirmed connection has not been tested yet), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
         "parameters": [
           {
             "name": "refresh",
@@ -6073,7 +6306,7 @@
             }
           }
         },
-        "description": "Type, name, tags and the template body (JSON, or YAML decoded and masked). A template for a local proxy often carries its credentials; they are masked. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
+        "description": "Type, name, tags and the template body (JSON, or YAML decoded and masked). A template for a local proxy often carries its credentials; they are masked. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_confirmation_required` (an upgraded connection must be explicitly saved before its token can be used), 409 `panel_check_required` (the confirmed connection has not been tested yet), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
         "parameters": [
           {
             "name": "refresh",
@@ -6130,7 +6363,7 @@
             }
           }
         },
-        "description": "Custom remarks and response headers, the response rules, HWID settings. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
+        "description": "Custom remarks and response headers, the response rules, HWID settings. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_confirmation_required` (an upgraded connection must be explicitly saved before its token can be used), 409 `panel_check_required` (the confirmed connection has not been tested yet), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
         "parameters": [
           {
             "name": "refresh",
@@ -6187,7 +6420,7 @@
             }
           }
         },
-        "description": "Named JSON fragments the panel templates reuse, masked. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
+        "description": "Named JSON fragments the panel templates reuse, masked. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_confirmation_required` (an upgraded connection must be explicitly saved before its token can be used), 409 `panel_check_required` (the confirmed connection has not been tested yet), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
         "parameters": [
           {
             "name": "refresh",
@@ -6244,7 +6477,7 @@
             }
           }
         },
-        "description": "Name, tags and the plugin configuration as masked JSON. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
+        "description": "Name, tags and the plugin configuration as masked JSON. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_confirmation_required` (an upgraded connection must be explicitly saved before its token can be used), 409 `panel_check_required` (the confirmed connection has not been tested yet), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
         "parameters": [
           {
             "name": "refresh",
@@ -6301,7 +6534,7 @@
             }
           }
         },
-        "description": "Providers with their totals, billing nodes with their next billing date, the nodes that are not in billing yet, and the totals. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
+        "description": "Providers with their totals, billing nodes with their next billing date, the nodes that are not in billing yet, and the totals. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_confirmation_required` (an upgraded connection must be explicitly saved before its token can be used), 409 `panel_check_required` (the confirmed connection has not been tested yet), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
         "parameters": [
           {
             "name": "refresh",
@@ -6358,7 +6591,7 @@
             }
           }
         },
-        "description": "Names, scopes and expiry, never the token values. The panel lets only an administrator session list its API tokens, not an API token: with a token the panel answers 403, which is reported as 502 `panel_forbidden`, and the capability `apiTokens` of the connection is `denied`. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
+        "description": "Names, scopes and expiry, never the token values. The panel lets only an administrator session list its API tokens, not an API token: with a token the panel answers 403, which is reported as 502 `panel_forbidden`, and the capability `apiTokens` of the connection is `denied`. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_confirmation_required` (an upgraded connection must be explicitly saved before its token can be used), 409 `panel_check_required` (the confirmed connection has not been tested yet), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.",
         "parameters": [
           {
             "name": "refresh",
@@ -6456,7 +6689,7 @@
             }
           }
         },
-        "description": "Reads the nodes, hosts, config profiles, squads, templates and snippets (through the memory of this server) and runs the active convention pack, or the built-in one when none was saved. Answers the findings (each with the object, the rule, a message and its key for the console, the fields involved and a fix hint that nothing applies), most severe first, with counts. A rule that needs a kind of object the token cannot read is listed under `skipped`; a rule that fails is listed under `failed` and the others still run. Not recorded in the audit log. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed. The checks read the panel (nothing else) through the memory of this server; `refresh=true` asks the panel again.",
+        "description": "Reads the nodes, hosts, config profiles, squads, templates and snippets (through the memory of this server) and runs the active convention pack, or the built-in one when none was saved. Answers the findings (each with the object, the rule, a message and its key for the console, the fields involved and a fix hint that nothing applies), most severe first, with counts. A rule that needs a kind of object the token cannot read is listed under `skipped`; a rule that fails is listed under `failed` and the others still run. Not recorded in the audit log. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_confirmation_required` (an upgraded connection must be explicitly saved before its token can be used), 409 `panel_check_required` (the confirmed connection has not been tested yet), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed. The checks read the panel (nothing else) through the memory of this server; `refresh=true` asks the panel again.",
         "parameters": [
           {
             "name": "refresh",
@@ -6778,7 +7011,7 @@
             }
           }
         },
-        "description": "Compares each host with the node that serves its inbound (address, SNI, port), each node address with DNS (A and AAAA, CNAME chains followed up to a limit; looked up through a resolver of this server, with a timeout, a cap on names per run and a short memory), and each node with the server inventory (by address, by what the names resolve to, and by hostname), and reports drift: rows with the two sides, the status (`ok`, `drift`, `missing`, `extra`, `unknown`), the reason and a fix hint. \"Check only\": nothing is written. The inventory part needs `servers:read` as well; without it that part is left out (`inventory.available` is false). A name that does not resolve in time is a row, not an error. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed. The checks read the panel (nothing else) through the memory of this server; `refresh=true` asks the panel again. Also 429 `rate_limited` when asked again with `refresh=true` too often.",
+        "description": "Compares each host with the node that serves its inbound (address, SNI, port), each node address with DNS (A and AAAA, CNAME chains followed up to a limit; looked up through a resolver of this server, with a timeout, a cap on names per run and a short memory), and each node with the server inventory (by address, by what the names resolve to, and by hostname), and reports drift: rows with the two sides, the status (`ok`, `drift`, `missing`, `extra`, `unknown`), the reason and a fix hint. \"Check only\": nothing is written. The inventory part needs `servers:read` as well; without it that part is left out (`inventory.available` is false). A name that does not resolve in time is a row, not an error. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_confirmation_required` (an upgraded connection must be explicitly saved before its token can be used), 409 `panel_check_required` (the confirmed connection has not been tested yet), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed. The checks read the panel (nothing else) through the memory of this server; `refresh=true` asks the panel again. Also 429 `rate_limited` when asked again with `refresh=true` too often.",
         "parameters": [
           {
             "name": "refresh",
@@ -6876,7 +7109,7 @@
             }
           }
         },
-        "description": "The object as a change to it is written against: for a config profile `{ name, tags, config }`, for an internal squad `{ name, tags, inbounds }`, for a host its fields without `uuid` and `hash`, for a node `{ name, address, port, isDisabled, tags, note, configProfile }`, for a subscription template `{ name, tags, templateJson, templateYaml }`. Every secret in it is masked. 404 when the panel has no such object. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed. The checks read the panel (nothing else) through the memory of this server; `refresh=true` asks the panel again.",
+        "description": "The object as a change to it is written against: for a config profile `{ name, tags, config }`, for an internal squad `{ name, tags, inbounds }`, for a host its fields without `uuid` and `hash`, for a node `{ name, address, port, isDisabled, tags, note, configProfile }`, for a subscription template `{ name, tags, templateJson, templateYaml }`. Every secret in it is masked. 404 when the panel has no such object. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_confirmation_required` (an upgraded connection must be explicitly saved before its token can be used), 409 `panel_check_required` (the confirmed connection has not been tested yet), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed. The checks read the panel (nothing else) through the memory of this server; `refresh=true` asks the panel again.",
         "parameters": [
           {
             "name": "kind",
@@ -6938,7 +7171,7 @@
             }
           }
         },
-        "description": "Computes what a proposed change would do, from what the panel reported, and sends nothing to the panel. `change` is a partial object as the panel API takes it for an update, or a JSON Patch (RFC 6902) applied to the editable form of the object. Editable forms: config profile `{ name, config }` (the configuration as `GET /panel/config-profiles/{uuid}` shows it, masked); internal squad `{ name, tags, inbounds }` (inbounds by uuid or tag); host the fields of `GET /panel/hosts` without `uuid` and `hash`; node `{ name, address, port, isDisabled, tags, note, configProfile: { activeConfigProfileUuid, activeInbounds } }`; subscription template `{ name, tags, templateJson, templateYaml }`. The answer says which nodes restart Xray and by which rule (editing a shared profile restarts all its nodes, even when one inbound changed), the hosts, squads and templates that are affected, the references that would dangle, the users who may notice, a risk level with reasons, a safer way when there is one, and the convention findings the change would introduce or resolve. Secrets are masked: a masked value means \"unchanged\", any other value in its place counts as a change of a secret; no value of the request is repeated in the answer. Not recorded in the audit log. Kinds: configProfile, internalSquad, host, node, subscriptionTemplate. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed. The checks read the panel (nothing else) through the memory of this server; `refresh=true` asks the panel again. Also 404 when the object does not exist, 400 `validation_failed` when the change cannot be applied.",
+        "description": "Computes what a proposed change would do, from what the panel reported, and sends nothing to the panel. `change` is a partial object as the panel API takes it for an update, or a JSON Patch (RFC 6902) applied to the editable form of the object. Editable forms: config profile `{ name, config }` (the configuration as `GET /panel/config-profiles/{uuid}` shows it, masked); internal squad `{ name, tags, inbounds }` (inbounds by uuid or tag); host the fields of `GET /panel/hosts` without `uuid` and `hash`; node `{ name, address, port, isDisabled, tags, note, configProfile: { activeConfigProfileUuid, activeInbounds } }`; subscription template `{ name, tags, templateJson, templateYaml }`. The answer says which nodes restart Xray and by which rule (editing a shared profile restarts all its nodes, even when one inbound changed), the hosts, squads and templates that are affected, the references that would dangle, the users who may notice, a risk level with reasons, a safer way when there is one, and the convention findings the change would introduce or resolve. Secrets are masked: a masked value means \"unchanged\", any other value in its place counts as a change of a secret; no value of the request is repeated in the answer. Not recorded in the audit log. Kinds: configProfile, internalSquad, host, node, subscriptionTemplate. The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_confirmation_required` (an upgraded connection must be explicitly saved before its token can be used), 409 `panel_check_required` (the confirmed connection has not been tested yet), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed. The checks read the panel (nothing else) through the memory of this server; `refresh=true` asks the panel again. Also 404 when the object does not exist, 400 `validation_failed` when the change cannot be applied.",
         "requestBody": {
           "required": true,
           "content": {
@@ -6989,7 +7222,7 @@
             }
           }
         },
-        "description": "Newest first, without their content. `settings` says how often the background job takes one and how many are kept. Reading does not call the panel, and works while no panel is connected (the snapshots of a panel that was disconnected are kept).",
+        "description": "Newest first, without their content. The list groups local history by the configured URL, not by proof of the live connection. `settings` says how often the background job takes one and how many are kept per connection. Reading does not call the panel and lists all history when no connection is configured.",
         "parameters": [
           {
             "name": "limit",
@@ -7054,7 +7287,7 @@
             }
           }
         },
-        "description": "Reads every kind of object the token may read (nodes, hosts, config profiles with their configuration, squads, subscription templates and settings, snippets, node plugins, infrastructure billing) from the panel itself, not from the memory of this server, masks every secret, and keeps the result compressed, with a hash per object and one for the whole. A kind the token cannot read is left out and said so in `coverage`. Counts as one forced read of the panel for the rate limit. Recorded as `panel.snapshot.created` (counts and hashes, never an object). Afterwards the retention policy removes what is beyond `SW_PANEL_SNAPSHOT_KEEP` snapshots, except the newest of each of the last 14 days. 413 `snapshot_too_large` when the content passes the size limit. Reading the live panel can fail with the codes of the panel reads: 409 `panel_not_connected`, 409 `panel_unsupported_version`, 502 `panel_unauthorized`, 502 `panel_forbidden`, 502 `panel_unreachable`, 502 `panel_contract_changed`, 504 `panel_timeout`, 429 `panel_rate_limited`, and 423 `vault_sealed` while the vault that holds the token is sealed.",
+        "description": "Reads every kind of object the token may read (nodes, hosts, config profiles with their configuration, squads, subscription templates and settings, snippets, node plugins, infrastructure billing) from the panel itself, not from the memory of this server, masks every secret, and keeps the result compressed, with a hash per object and one for the whole. A kind the token cannot read is left out and said so in `coverage`. Counts as one forced read of the panel for the rate limit. Recorded as `panel.snapshot.created` (counts and hashes, never an object). Afterwards the retention policy removes what is beyond `SW_PANEL_SNAPSHOT_KEEP` snapshots of the admitted connection, except the newest of each of the last 14 days. 413 `snapshot_too_large` when the content passes the size limit. Reading the live panel can fail with the codes of the panel reads: 409 `panel_not_connected`, 409 `panel_confirmation_required`, 409 `panel_check_required`, 409 `panel_unsupported_version`, 502 `panel_unauthorized`, 502 `panel_forbidden`, 502 `panel_unreachable`, 502 `panel_contract_changed`, 504 `panel_timeout`, 429 `panel_rate_limited`, and 423 `vault_sealed` while the vault that holds the token is sealed.",
         "requestBody": {
           "required": true,
           "content": {
@@ -7199,7 +7432,7 @@
             }
           }
         },
-        "description": "Seen from the snapshot in the path to `against`. Objects are matched by uuid (a snippet by name) and compared field by field; an array of objects is matched by its natural key (`tag`, `uuid`, `name`) where it has one, an array that is a set is compared without regard to order, runtime state and timestamps are left out, and a list of clients is only counted. A secret that was rotated shows as changed with `masked: true`, never as a value. \"No differences\" is a result (`identical: true`). With `against=live` the panel is read through the memory of this server (`refresh=true` asks it again; rate limited per user), and the result is kept on the snapshot as the answer to \"what changed since\". 409 `snapshot_other_panel` when the snapshot is from a panel that is not the connected one. Reading the live panel can fail with the codes of the panel reads: 409 `panel_not_connected`, 409 `panel_unsupported_version`, 502 `panel_unauthorized`, 502 `panel_forbidden`, 502 `panel_unreachable`, 502 `panel_contract_changed`, 504 `panel_timeout`, 429 `panel_rate_limited`, and 423 `vault_sealed` while the vault that holds the token is sealed. 404 when a snapshot does not exist.",
+        "description": "Seen from the snapshot in the path to `against`. Objects are matched by uuid (a snippet by name) and compared field by field; an array of objects is matched by its natural key (`tag`, `uuid`, `name`) where it has one, an array that is a set is compared without regard to order, runtime state and timestamps are left out, and a list of clients is only counted. A secret that was rotated shows as changed with `masked: true`, never as a value. \"No differences\" is a result (`identical: true`). With `against=live` the snapshot must belong to the current confirmed connection ID; a matching URL alone does not authorize a live comparison (409 `snapshot_other_panel`, no request sent). The panel can then be read through the cache (`refresh=true` asks it again; rate limited per user), and the result is kept on that snapshot. A comparison between stored snapshots does not call the panel. Reading the live panel can fail with the codes of the panel reads: 409 `panel_not_connected`, 409 `panel_confirmation_required`, 409 `panel_check_required`, 409 `panel_unsupported_version`, 502 `panel_unauthorized`, 502 `panel_forbidden`, 502 `panel_unreachable`, 502 `panel_contract_changed`, 504 `panel_timeout`, 429 `panel_rate_limited`, and 423 `vault_sealed` while the vault that holds the token is sealed. 404 when a snapshot does not exist.",
         "parameters": [
           {
             "name": "id",
@@ -7775,7 +8008,7 @@
             }
           }
         },
-        "description": "Queues a check and returns at once; poll `GET /baseline-runs/{id}`. The server is reached with its stored access entries (the pinned host key is required), one read-only script is run in one SSH session, and nothing is changed on the server. Errors: 404, 409 `conflict` (`details.reason`: `no_baseline` when nothing is assigned and none is given, `already_running` when a run of this server is queued or going on), 423 `vault_sealed` (nothing was queued), 429 `rate_limited`. A server that cannot be reached (no pinned host key, no access entry, the host key changed, a login refused, an expired secret) is not an error of the request: the run is queued and ends as `error` with `errorCode`, and a fleet request lists the servers it left out in `skipped`.",
+        "description": "Queues a check for the selected SSH destination revision and returns at once; poll `GET /baseline-runs/{id}`. The check does not follow a changed destination. The server is reached with its stored access entries (the pinned host key is required), one read-only script is run in one SSH session, and nothing is changed on the server. Errors: 404, 409 `conflict` (`details.reason`: `no_baseline` when nothing is assigned and none is given, `already_running` when a run of this server is queued or going on), 423 `vault_sealed` (nothing was queued), 429 `rate_limited`. A server that cannot be reached (no pinned host key, no access entry, the host key changed, a login refused, an expired secret) is not an error of the request: the run is queued and ends as `error` with `errorCode`, and a fleet request lists the servers it left out in `skipped`.",
         "parameters": [
           {
             "name": "id",
@@ -7912,7 +8145,7 @@
             }
           }
         },
-        "description": "Queues one run per server and returns at once. The servers are worked on at most `SW_CHECKS_PARALLELISM` at a time, one run per server at a time. With `all`, every server that has a baseline assigned. Errors: 404, 409 `conflict` (`details.reason`: `no_baseline` when nothing is assigned and none is given, `already_running` when a run of this server is queued or going on), 423 `vault_sealed` (nothing was queued), 429 `rate_limited`. A server that cannot be reached (no pinned host key, no access entry, the host key changed, a login refused, an expired secret) is not an error of the request: the run is queued and ends as `error` with `errorCode`, and a fleet request lists the servers it left out in `skipped`.",
+        "description": "Queues one run per server for its selected SSH destination revision and returns at once. The servers are worked on at most `SW_CHECKS_PARALLELISM` at a time, one run per server at a time. With `all`, every server that has a baseline assigned. Errors: 404, 409 `conflict` (`details.reason`: `no_baseline` when nothing is assigned and none is given, `already_running` when a run of this server is queued or going on), 423 `vault_sealed` (nothing was queued), 429 `rate_limited`. A server that cannot be reached (no pinned host key, no access entry, the host key changed, a login refused, an expired secret) is not an error of the request: the run is queued and ends as `error` with `errorCode`, and a fleet request lists the servers it left out in `skipped`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -8015,7 +8248,7 @@
             }
           }
         },
-        "description": "The drift of one server: the checks whose status got worse or better, the checks whose observed text, flag or list changed (a number only while the check is not passing), and the checks that exist in one baseline only. With `against=previous` (the default) the run is compared with the completed run before it, with an id with that run of the same server. \"No differences\" is a result (`identical: true`).",
+        "description": "The drift of one server: the checks whose status got worse or better, the checks whose observed text, flag or list changed (a number only while the check is not passing), and the checks that exist in one baseline only. With `against=previous` (the default), only completed runs of the same known SSH destination revision qualify. An explicit ID compares stored runs of the same server without using SSH. \"No differences\" is a result (`identical: true`).",
         "parameters": [
           {
             "name": "id",
@@ -8080,7 +8313,7 @@
             }
           }
         },
-        "description": "Every server with the baseline that applies to it, the newest finished run and whether it got better or worse, and the totals.",
+        "description": "Every server with the baseline that applies to it, the newest finished run of its current SSH destination revision and whether it got better or worse, and the totals. Runs from older or unknown revisions remain in history, not in current fleet status.",
         "security": [
           {
             "session": []
@@ -8465,6 +8698,8 @@
           "step_up_required",
           "vault_sealed",
           "secret_expired",
+          "secret_destination_unapproved",
+          "destination_changed",
           "not_found",
           "conflict",
           "rate_limited",
@@ -8487,6 +8722,8 @@
           "artifact_hash_mismatch",
           "sudo_unavailable",
           "panel_not_connected",
+          "panel_check_required",
+          "panel_confirmation_required",
           "panel_unauthorized",
           "panel_forbidden",
           "panel_unreachable",
@@ -9133,6 +9370,8 @@
           "secret.revealed",
           "secret.use_refused",
           "secret.used_in_run",
+          "secret.destination.granted",
+          "secret.destination.revoked",
           "authz.denied",
           "audit.chain.verified",
           "audit.exported",
@@ -9157,6 +9396,7 @@
           "server.created",
           "server.updated",
           "server.deleted",
+          "server.destination.changed",
           "server.host_key.pinned",
           "server.host_key.revoked",
           "server.host_key.scanned",
@@ -12621,6 +12861,21 @@
             ],
             "description": "The password used for `sudo`, when there is one."
           },
+          "loginDestinationStatus": {
+            "description": "Whether the login secret may be sent to this server as it is now.",
+            "$ref": "#/components/schemas/DestinationStatus"
+          },
+          "sudoDestinationStatus": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DestinationStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The same for the sudo secret; null when the entry has none."
+          },
           "priority": {
             "type": "integer",
             "minimum": -9007199254740991,
@@ -12664,6 +12919,8 @@
           "username",
           "secret",
           "sudoSecret",
+          "loginDestinationStatus",
+          "sudoDestinationStatus",
           "priority",
           "lastVerifiedAt",
           "lastVerifyOk",
@@ -12728,6 +12985,12 @@
             "format": "date-time",
             "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
           },
+          "sshDestinationRevision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647,
+            "description": "Moves forward whenever the address, the SSH port or the set of pinned host keys changes. An approval to send a secret to the server holds for one revision only (ADR 0051)."
+          },
           "hostKeys": {
             "type": "array",
             "items": {
@@ -12766,6 +13029,7 @@
           "notes",
           "createdAt",
           "updatedAt",
+          "sshDestinationRevision",
           "hostKeys",
           "access",
           "facts"
@@ -12894,6 +13158,12 @@
           "fingerprintSha256": {
             "type": "string",
             "pattern": "^SHA256:[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$"
+          },
+          "expectedRevision": {
+            "description": "The `sshDestinationRevision` the person saw. When given and the server has moved on since (another address, port or key), nothing is pinned: 409 `destination_changed`.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
           }
         },
         "required": [
@@ -12983,6 +13253,12 @@
             "minimum": -9007199254740991,
             "maximum": 9007199254740991
           },
+          "sshDestinationRevision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647,
+            "description": "The revision of the server the scan was made for: pass it as `expectedRevision` when the key is accepted."
+          },
           "algorithm": {
             "type": "string"
           },
@@ -13009,6 +13285,7 @@
         "required": [
           "address",
           "port",
+          "sshDestinationRevision",
           "algorithm",
           "fingerprintSha256",
           "status",
@@ -13027,6 +13304,12 @@
           "replace": {
             "description": "Required when other keys are pinned: they are revoked in the same step (the operating system was reinstalled).",
             "type": "boolean"
+          },
+          "expectedRevision": {
+            "description": "The `sshDestinationRevision` the person saw. When given and the server has moved on since (another address, port or key), nothing is pinned: 409 `destination_changed`.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
           }
         },
         "required": [
@@ -13128,6 +13411,189 @@
           "sudo"
         ],
         "additionalProperties": false
+      },
+      "ServerSecretPurpose": {
+        "type": "string",
+        "enum": [
+          "ssh"
+        ]
+      },
+      "DestinationStatus": {
+        "type": "string",
+        "enum": [
+          "approved",
+          "approval_required"
+        ],
+        "description": "`approved`: a person who manages secrets approved sending this secret to the server as it is now (its address, port and pinned host keys). `approval_required`: there is no such approval, or it was given for an earlier address, port or set of keys; nothing is sent until it is given again."
+      },
+      "ServerSecretDestination": {
+        "type": "object",
+        "properties": {
+          "secret": {
+            "$ref": "#/components/schemas/SecretRef"
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/ServerSecretPurpose"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "approved",
+              "stale",
+              "missing"
+            ],
+            "description": "`approved`: the secret may be sent to the server as it is now. `stale`: it was approved for an earlier address, port or set of host keys. `missing`: no explicit approval exists for this secret and server."
+          },
+          "approvedRevision": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 2147483647
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The revision the approval was given for; null when there is none."
+          },
+          "approvedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "approvedBy": {
+            "description": "The login name of the person who approved it; null when there is no approver or that user no longer exists.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "migration",
+                  "confirmed"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`confirmed`: a person approved it. `migration`: a legacy marker, never an approval. The upgrade itself creates no grant rows. Null when there is no record."
+          },
+          "usedBy": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "accessId": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                },
+                "username": {
+                  "type": "string"
+                },
+                "role": {
+                  "type": "string",
+                  "enum": [
+                    "login",
+                    "sudo"
+                  ]
+                }
+              },
+              "required": [
+                "accessId",
+                "username",
+                "role"
+              ],
+              "additionalProperties": false
+            },
+            "description": "The access entries of this server that name the secret."
+          }
+        },
+        "required": [
+          "secret",
+          "purpose",
+          "state",
+          "approvedRevision",
+          "approvedAt",
+          "approvedBy",
+          "source",
+          "usedBy"
+        ],
+        "additionalProperties": false
+      },
+      "ServerSecretDestinationList": {
+        "type": "object",
+        "properties": {
+          "serverId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "sshDestinationRevision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "address": {
+            "type": "string",
+            "description": "Where a connection goes, as the inventory has it."
+          },
+          "sshPort": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "hostKeys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServerHostKey"
+            },
+            "description": "The pinned keys: what proves that the server is the one that was approved."
+          },
+          "destinations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServerSecretDestination"
+            },
+            "description": "The secrets that the access entries name and the approvals that exist, current or stale, ordered by secret name."
+          }
+        },
+        "required": [
+          "serverId",
+          "sshDestinationRevision",
+          "address",
+          "sshPort",
+          "hostKeys",
+          "destinations"
+        ],
+        "additionalProperties": false
+      },
+      "ApproveSecretDestinationRequest": {
+        "type": "object",
+        "properties": {
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647,
+            "description": "The `sshDestinationRevision` the person checked (the address, the port and the fingerprints of the pinned keys). When the server has moved on since, nothing is approved: 409 `destination_changed`."
+          }
+        },
+        "required": [
+          "expectedRevision"
+        ]
       },
       "DangerLevel": {
         "type": "string",
@@ -14957,13 +15423,15 @@
         "type": "string",
         "enum": [
           "unconfigured",
+          "confirmation_required",
+          "pending_check",
           "connected",
           "degraded",
           "unreachable",
           "unauthorized",
           "unsupported"
         ],
-        "description": "`unconfigured`: no panel connected. `connected`: reachable, the token works, the version is supported and every resource can be read. `degraded`: it works, but the token cannot read some resources or expires soon. `unreachable`: the panel did not answer (network, TLS, timeout, 5xx). `unauthorized`: the panel refused the token (expired, revoked or wrong). `unsupported`: the version is outside the supported window or the panel answers in a shape this release does not know."
+        "description": "`unconfigured`: no panel connected. `confirmation_required`: the old connection was preserved by the upgrade but its token cannot be used until an authorized person explicitly saves the connection. `pending_check`: the connection was confirmed but has not been tested yet; nothing is read from the panel until a test has run. `connected`: reachable, the token works, the version is supported and every resource can be read. `degraded`: it works, but the token cannot read some resources or expires soon. `unreachable`: the panel did not answer (network, TLS, timeout, 5xx). `unauthorized`: the panel refused the token (expired, revoked or wrong). `unsupported`: the version is outside the supported window or the panel answers in a shape this release does not know."
       },
       "PanelResource": {
         "type": "string",
@@ -15150,6 +15618,34 @@
       "PanelConnectionView": {
         "type": "object",
         "properties": {
+          "connectionId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The saved connection: its address, its certificate authority and its token belong together, and changing any of them saves a new one (ADR 0051). Pass it as `expectedConnectionId` to replace or remove it. Null when no panel is connected."
+          },
+          "bindingSource": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "migration",
+                  "confirmed"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`migration`: the configuration was carried over without approval; no probe or read sends its token. `confirmed`: saved by an authorized person. Null when no panel is connected."
+          },
           "state": {
             "$ref": "#/components/schemas/PanelConnectionState"
           },
@@ -15253,6 +15749,8 @@
           }
         },
         "required": [
+          "connectionId",
+          "bindingSource",
           "state",
           "baseUrl",
           "panelVersion",
@@ -15296,13 +15794,27 @@
                 "type": "null"
               }
             ]
+          },
+          "expectedConnectionId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The `connectionId` the person saw: the connection that is to be replaced, or null when no panel is connected. When it is not the saved one any more, nothing changes: 409 `destination_changed`."
           }
         },
         "required": [
           "baseUrl",
-          "tokenSecretId"
+          "tokenSecretId",
+          "expectedConnectionId"
         ],
-        "description": "Connects to the panel with a token that is in the vault already. The panel is asked first; nothing is stored when it refuses."
+        "description": "Saves the connection to the panel with a token that is in the vault already, then tests it: the token is sent only to the address of the saved connection (ADR 0051)."
       },
       "ConnectPanelWithTokenRequest": {
         "type": "object",
@@ -15337,14 +15849,28 @@
                 "type": "null"
               }
             ]
+          },
+          "expectedConnectionId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The `connectionId` the person saw: the connection that is to be replaced, or null when no panel is connected. When it is not the saved one any more, nothing changes: 409 `destination_changed`."
           }
         },
         "required": [
           "baseUrl",
           "token",
-          "secretName"
+          "secretName",
+          "expectedConnectionId"
         ],
-        "description": "The wizard path for a token that is not in the vault yet: the panel is asked with it first, and only when it answers is the token stored (kind `panel_token`) and the connection saved, in one transaction."
+        "description": "The wizard path for a token that is not in the vault yet: the token is stored (kind `panel_token`) and the connection saved in one transaction, then the connection is tested."
       },
       "PanelTestResult": {
         "type": "object",

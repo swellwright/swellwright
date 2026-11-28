@@ -121,6 +121,7 @@ import {
   type PluginView,
   PluginViewSchema,
   type AddAccessRequest,
+  type ApproveSecretDestinationRequest,
   type CommandOutputPage,
   CommandOutputPageSchema,
   type CommandOutputQuery,
@@ -139,6 +140,7 @@ import {
   type PinHostKeyRequest,
   type ReadyResponse,
   ReadyResponseSchema,
+  type RevokeSecretDestinationQuery,
   type ScriptList,
   ScriptListSchema,
   type ScriptView,
@@ -153,6 +155,10 @@ import {
   type ServerList,
   type ServerListQuery,
   ServerListSchema,
+  type ServerSecretDestination,
+  ServerSecretDestinationSchema,
+  type ServerSecretDestinationList,
+  ServerSecretDestinationListSchema,
   type ServerView,
   ServerViewSchema,
   type UpdateAccessRequest,
@@ -592,6 +598,43 @@ export const listServers = (query: ServerListQuery = {}): Promise<ServerList> =>
 export const getServer = (id: string): Promise<ServerView> =>
   send('GET', `/servers/${id}`, undefined, ServerViewSchema);
 
+export async function listServerSecretDestinations(
+  id: string,
+): Promise<ServerSecretDestinationList> {
+  const result = await send(
+    'GET',
+    `/servers/${id}/secret-destinations`,
+    undefined,
+    ServerSecretDestinationListSchema,
+  );
+  if (result.serverId !== id) {
+    throw new Error('The SSH destination response belongs to a different server.');
+  }
+  return result;
+}
+
+const sshSecretDestinationPath = (id: string, secretId: string): string =>
+  `/servers/${id}/secret-destinations/${secretId}/ssh`;
+
+export const approveSshSecretDestination = (
+  id: string,
+  secretId: string,
+  request: ApproveSecretDestinationRequest,
+): Promise<ServerSecretDestination> =>
+  send('PUT', sshSecretDestinationPath(id, secretId), request, ServerSecretDestinationSchema);
+
+export const revokeSshSecretDestination = (
+  id: string,
+  secretId: string,
+  query: RevokeSecretDestinationQuery,
+): Promise<void> =>
+  send(
+    'DELETE',
+    `${sshSecretDestinationPath(id, secretId)}${queryString(query)}`,
+    undefined,
+    undefined,
+  );
+
 export const createServer = (request: CreateServerRequest): Promise<ServerView> =>
   send('POST', '/servers', request, ServerViewSchema);
 
@@ -727,13 +770,13 @@ const refreshQuery = (refresh: boolean): string => (refresh ? '?refresh=true' : 
 export const getPanelConnection = (): Promise<PanelConnectionView> =>
   send('GET', '/panel/connection', undefined, PanelConnectionViewSchema);
 
-/** Connects with a token that is in the vault already (`panel:write`). The panel is asked first. */
+/** Saves the confirmed destination before testing it with a token that is in the vault already. */
 export const connectPanel = (request: ConnectPanelRequest): Promise<PanelConnectionView> =>
   send('PUT', '/panel/connection', request, PanelConnectionViewSchema);
 
 /**
  * Connects with a token that is not in the vault yet (`panel:write` and `vault:manage`, needs a fresh code): the
- * panel accepts it first, then it is sealed into the vault and the connection saved in one step.
+ * token and confirmed destination are saved in one transaction, before testing the connection.
  */
 export const connectPanelWithToken = (
   request: ConnectPanelWithTokenRequest,
@@ -745,8 +788,13 @@ export const testPanel = (): Promise<PanelTestResult> =>
   send('POST', '/panel/connection/test', undefined, PanelTestResultSchema);
 
 /** Forgets the connection. The token stays in the vault; nothing is changed on the panel. */
-export const disconnectPanel = (): Promise<void> =>
-  send('DELETE', '/panel/connection', undefined, undefined);
+export const disconnectPanel = (expectedConnectionId: string): Promise<void> =>
+  send(
+    'DELETE',
+    `/panel/connection?expectedConnectionId=${encodeURIComponent(expectedConnectionId)}`,
+    undefined,
+    undefined,
+  );
 
 export const getPanelOverview = (refresh = false): Promise<PanelOverview> =>
   send('GET', `/panel/overview${refreshQuery(refresh)}`, undefined, PanelOverviewSchema);

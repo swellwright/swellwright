@@ -32,14 +32,15 @@ import { type Database, Prisma } from '@swellwright/db';
 
 import { AuditService } from '../audit/audit.service.js';
 import { type RequestMeta, requireDatabase } from '../auth/context.js';
-import { CodedHttpException } from '../http.js';
+import { CodedHttpException, DestinationChangedException } from '../http.js';
 import { CLOCK, DATABASE } from '../tokens.js';
 import { expiryView } from '../vault/expiry.js';
+import { CONFIRMED_SSH_GRANTS, type GrantRow, grantStatus } from './destinations.js';
 import { unreadableFacts } from './facts/parse-facts.js';
+import { SERVERS_LOCK_KEY } from './locks.js';
 import { SshService } from './ssh.service.js';
 
-/** An arbitrary constant: one transaction at a time changes the inventory, so the limits below hold. */
-export const SERVERS_LOCK_KEY = 7_761_239;
+export { SERVERS_LOCK_KEY };
 
 /** A server shows at most this many pinned host keys; there are only a handful of key types. */
 export const MAX_HOST_KEYS_PER_SERVER = 16;
@@ -66,6 +67,7 @@ const FULL = {
       sudoSecret: { select: SECRET_REF },
     },
   },
+  secretDestinations: true,
   ...WITH_FACT,
 } satisfies Prisma.ServerInclude;
 
@@ -176,13 +178,27 @@ const secretRef = (
   ...expiryView(row.expiresAt, nowMs),
 });
 
-export function toServerAccess(row: AccessRow, nowMs: number): ServerAccess {
+/** The approvals of a server and its revision: what says whether the secrets of an entry may be sent (ADR 0051). */
+export interface DestinationState {
+  readonly grants: readonly GrantRow[];
+  readonly revision: number;
+}
+
+export function toServerAccess(
+  row: AccessRow,
+  nowMs: number,
+  destinations: DestinationState,
+): ServerAccess {
+  const status = (secretId: string) =>
+    grantStatus(destinations.grants, secretId, destinations.revision);
   return {
     id: row.id,
     method: row.method,
     username: row.username,
     secret: secretRef(row.secret, nowMs),
     sudoSecret: row.sudoSecret ? secretRef(row.sudoSecret, nowMs) : null,
+    loginDestinationStatus: status(row.secretId),
+    sudoDestinationStatus: row.sudoSecretId === null ? null : status(row.sudoSecretId),
     priority: row.priority,
     lastVerifiedAt: row.lastVerifiedAt?.toISOString() ?? null,
     lastVerifyOk: row.lastVerifyOk,
@@ -274,10 +290,15 @@ export class ServersService {
             select: { id: true, username: true },
           });
     const names = new Map(users.map((user) => [user.id, user.username]));
+    const destinations = {
+      grants: row.secretDestinations,
+      revision: row.sshDestinationRevision,
+    };
     return {
       ...serverFields(row),
+      sshDestinationRevision: row.sshDestinationRevision,
       hostKeys: row.hostKeys.map((key) => toHostKey(key, names)),
-      access: row.access.map((entry) => toServerAccess(entry, this.now())),
+      access: row.access.map((entry) => toServerAccess(entry, this.now(), destinations)),
       facts: factsView(row.fact),
     };
   }
@@ -327,8 +348,9 @@ export class ServersService {
     body: UpdateServerRequest,
     meta: RequestMeta,
   ): Promise<ServerView> {
+    let endpointChanged: boolean;
     try {
-      await this.db.$transaction(async (tx) => {
+      endpointChanged = await this.db.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(${SERVERS_LOCK_KEY})`;
         const current = await tx.server.findUnique({ where: { id } });
         if (!current) {
@@ -377,7 +399,7 @@ export class ServersService {
           changed.push('notes');
         }
         if (changed.length === 0) {
-          return;
+          return false;
         }
         await tx.server.update({ where: { id }, data });
         await this.audit.record(
@@ -391,6 +413,21 @@ export class ServersService {
           },
           tx,
         );
+        if (data.address !== undefined || data.sshPort !== undefined) {
+          // Another address or port is another machine as far as trust goes (ADR 0051): the keys pinned for the old
+          // one prove nothing about the new one, and the facts and checks described the old one.
+          const removed = await tx.serverHostKey.deleteMany({ where: { serverId: id } });
+          await tx.serverFact.deleteMany({ where: { serverId: id } });
+          await this.advanceDestination(tx, current, 'endpoint', actor, meta, {
+            address_from: current.address.slice(0, 200),
+            address_to: (body.address ?? current.address).slice(0, 200),
+            port_from: current.sshPort,
+            port_to: body.sshPort ?? current.sshPort,
+            host_keys_removed: removed.count,
+          });
+          return true;
+        }
+        return false;
       });
     } catch (error) {
       if (isUniqueViolation(error)) {
@@ -398,7 +435,71 @@ export class ServersService {
       }
       throw error;
     }
+    if (endpointChanged) {
+      // A connection opened to the old address must not be used again.
+      this.ssh.closeConnections();
+    }
     return this.get(id);
+  }
+
+  /**
+   * Moves the SSH destination of a server to its next revision (ADR 0051), inside the transaction of the change: the
+   * approvals given for the earlier revision stop holding, and the results of earlier checks of the access entries are
+   * cleared, since they describe a destination that is not this one. Recorded as `server.destination.changed`.
+   */
+  private async advanceDestination(
+    tx: Prisma.TransactionClient,
+    server: { readonly id: string; readonly sshDestinationRevision: number },
+    reason: 'endpoint' | 'host_keys',
+    actor: Actor,
+    meta: RequestMeta,
+    extra: Record<string, string | number | null>,
+  ): Promise<number> {
+    const from = server.sshDestinationRevision;
+    const to = from + 1;
+    await tx.server.update({ where: { id: server.id }, data: { sshDestinationRevision: to } });
+    await tx.serverAccess.updateMany({
+      where: { serverId: server.id },
+      data: { lastVerifiedAt: null, lastVerifyOk: null },
+    });
+    const stale = await tx.serverSecretDestination.count({
+      where: { ...CONFIRMED_SSH_GRANTS, serverId: server.id, approvedRevision: from },
+    });
+    await this.audit.record(
+      {
+        action: 'server.destination.changed',
+        outcome: 'success',
+        actor,
+        object: { type: 'server', id: server.id },
+        details: {
+          reason,
+          revision_from: from,
+          revision_to: to,
+          approvals_stale: stale,
+          ...extra,
+        },
+        meta,
+      },
+      tx,
+    );
+    return to;
+  }
+
+  /** The revision a person saw, when they named one, must still be the server's (ADR 0051). */
+  private checkRevision(
+    server: { readonly id: string; readonly sshDestinationRevision: number },
+    expected: number | undefined,
+  ): void {
+    if (expected !== undefined && expected !== server.sshDestinationRevision) {
+      throw new DestinationChangedException(
+        'The address, the SSH port or the pinned host keys of the server changed since they were shown. Nothing was pinned; look again.',
+        {
+          serverId: server.id,
+          expectedRevision: expected,
+          revision: server.sshDestinationRevision,
+        },
+      );
+    }
   }
 
   /** Only a server that was never in service or is out of it. Host keys, access entries and facts go with it. */
@@ -438,10 +539,14 @@ export class ServersService {
   ): Promise<{ key: ServerHostKey; created: boolean }> {
     const result = await this.db.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(${SERVERS_LOCK_KEY})`;
-      const server = await tx.server.findUnique({ where: { id }, select: { id: true } });
+      const server = await tx.server.findUnique({
+        where: { id },
+        select: { id: true, sshDestinationRevision: true },
+      });
       if (!server) {
         throw new NotFoundException('There is no such server.');
       }
+      this.checkRevision(server, request.expectedRevision);
       const existing = await tx.serverHostKey.findUnique({
         where: {
           serverId_fingerprintSha256: {
@@ -483,6 +588,9 @@ export class ServersService {
         },
         tx,
       );
+      await this.advanceDestination(tx, server, 'host_keys', actor, meta, {
+        host_keys_added: 1,
+      });
       return { row, created: true };
     });
     return {
@@ -495,11 +603,17 @@ export class ServersService {
   async revokeHostKey(actor: Actor, id: string, keyId: string, meta: RequestMeta): Promise<void> {
     await this.db.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(${SERVERS_LOCK_KEY})`;
-      const key = await tx.serverHostKey.findFirst({ where: { id: keyId, serverId: id } });
+      const key = await tx.serverHostKey.findFirst({
+        where: { id: keyId, serverId: id },
+        include: { server: { select: { id: true, sshDestinationRevision: true } } },
+      });
       if (!key) {
         throw new NotFoundException('There is no such host key on this server.');
       }
       await tx.serverHostKey.delete({ where: { id: keyId } });
+      await this.advanceDestination(tx, key.server, 'host_keys', actor, meta, {
+        host_keys_removed: 1,
+      });
       await this.audit.record(
         {
           action: 'server.host_key.revoked',
@@ -532,12 +646,33 @@ export class ServersService {
     scanned: { algorithm: string; fingerprintSha256: string },
     replace: boolean,
     meta: RequestMeta,
+    /**
+     * The revision the key was read for (ADR 0051): the scan and the confirmation were made against the server as it
+     * was then; when it moved on, nothing is pinned.
+     */
+    scannedRevision: number,
+    /** The revision the person saw, when the request named one. */
+    expectedRevision: number | undefined,
   ): Promise<{ key: ServerHostKey; created: boolean; replaced: number }> {
     const result = await this.db.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(${SERVERS_LOCK_KEY})`;
-      const server = await tx.server.findUnique({ where: { id }, select: { id: true } });
+      const server = await tx.server.findUnique({
+        where: { id },
+        select: { id: true, sshDestinationRevision: true },
+      });
       if (!server) {
         throw new NotFoundException('There is no such server.');
+      }
+      this.checkRevision(server, expectedRevision);
+      if (server.sshDestinationRevision !== scannedRevision) {
+        throw new DestinationChangedException(
+          'The address, the SSH port or the pinned host keys of the server changed while its key was read. Nothing was pinned; scan it again.',
+          {
+            serverId: id,
+            expectedRevision: scannedRevision,
+            revision: server.sshDestinationRevision,
+          },
+        );
       }
       const pinned = await tx.serverHostKey.findMany({
         where: { serverId: id },
@@ -601,6 +736,10 @@ export class ServersService {
         },
         tx,
       );
+      await this.advanceDestination(tx, server, 'host_keys', actor, meta, {
+        host_keys_added: 1,
+        host_keys_removed: pinned.length,
+      });
       return { row, created: true, replaced: pinned.length };
     });
     if (result.replaced > 0) {
@@ -617,6 +756,12 @@ export class ServersService {
   async connectionInfo(id: string): Promise<{
     id: string;
     name: string;
+    /**
+     * The revision of the SSH destination this was read at (ADR 0051). A connection is made only while the server is
+     * still at it: `SshService.withAccess` checks it again with the approvals, and builds the connection from what it
+     * reads then, not from the address and keys here.
+     */
+    revision: number;
     address: string;
     port: number;
     fingerprints: string[];
@@ -628,6 +773,7 @@ export class ServersService {
       username: string;
       secretId: string;
       sudoSecretId: string | null;
+      bindingRevision: number;
       priority: number;
     }[];
   }> {
@@ -644,6 +790,7 @@ export class ServersService {
     return {
       id: row.id,
       name: row.name,
+      revision: row.sshDestinationRevision,
       address: row.address,
       port: row.sshPort,
       fingerprints: row.hostKeys.map((key) => key.fingerprintSha256),
@@ -654,6 +801,7 @@ export class ServersService {
         username: entry.username,
         secretId: entry.secretId,
         sudoSecretId: entry.sudoSecretId,
+        bindingRevision: entry.bindingRevision,
         priority: entry.priority,
       })),
     };
@@ -820,6 +968,11 @@ export class ServersService {
           data.sudoSecretId = sudoSecretId;
           changed.push('sudo_secret');
         }
+        if (changed.length > 0) {
+          data.bindingRevision = { increment: 1 };
+          data.lastVerifiedAt = null;
+          data.lastVerifyOk = null;
+        }
         if (body.priority !== undefined && body.priority !== current.priority) {
           data.priority = body.priority;
           changed.push('priority');
@@ -877,8 +1030,12 @@ export class ServersService {
       include: {
         secret: { select: SECRET_REF },
         sudoSecret: { select: SECRET_REF },
+        server: { select: { sshDestinationRevision: true, secretDestinations: true } },
       },
     });
-    return toServerAccess(row, this.now());
+    return toServerAccess(row, this.now(), {
+      grants: row.server.secretDestinations,
+      revision: row.server.sshDestinationRevision,
+    });
   }
 }

@@ -75,8 +75,9 @@ Parameters are checked against a pattern in the catalogue (a path starts with `/
 - Every saved text is a **new version**; an older one can be shown and never changed. Saving needs a fresh authenticator code. If somebody saved a newer version first, your save is refused (409) and you start from theirs.
 - **Assignment:** a baseline applies to servers named in it and to servers that carry a tag named in it. A baseline named for a server wins over a tag; a tag belongs to one baseline.
 - **Running:** from the Baseline page (one server, or every server that has a baseline), or `POST /servers/{id}/baseline-runs` and `POST /baseline-runs`. Starting a check needs `servers:exec` and a fresh code. At most `SW_CHECKS_PARALLELISM` servers are checked at once and a server has one check at a time.
-- **Schedule:** set `SW_CHECKS_INTERVAL_HOURS` (0 is off). The vault must be open; a server whose access has no secret that is still valid is left alone.
-- **Drift:** every run says how many checks changed since the previous one and whether it got better or worse; `GET /baseline-runs/{id}/diff` lists them. A number that moves while its check passes (the use of a disk) is not drift.
+- **Destination:** each run is queued for the current SSH destination revision. If the address, port or pinned keys change before the check runs, it does not connect to the replacement. The fleet view only uses runs of the current revision; older runs remain readable in history.
+- **Schedule:** set `SW_CHECKS_INTERVAL_HOURS` (0 is off). The vault must be open, host keys must be pinned, and at least one access entry must have unexpired, confirmed grants for the stored secrets it uses.
+- **Drift:** comparison with the previous run and automatic trends use completed runs of the same known SSH revision. `GET /baseline-runs/{id}/diff` can also compare two explicitly selected stored runs of the same server without SSH. A number that moves while its check passes (the use of a disk) is not drift.
 - **Retention:** the newest `SW_CHECKS_KEEP_RUNS` runs of each server are kept.
 
 ## What a check can see

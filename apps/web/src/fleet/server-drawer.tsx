@@ -61,6 +61,9 @@ import { useCountries } from './countries.js';
 import { FactsCard } from './facts-card.js';
 import { HostKeysCard } from './host-keys-card.js';
 import { STATE_COLOR, STATE_ICON } from './server-state.js';
+import { sshReviewOwnsEscape } from './ssh-destination-focus.js';
+import { sshDestinationQueryKey } from './ssh-destination-review.js';
+import { SshDestinationsCard } from './ssh-destinations-card.js';
 
 /** What the drawer shows: a blank form for a new server, or a server by id. */
 export type DrawerTarget = { kind: 'new' } | { kind: 'edit'; id: string } | undefined;
@@ -366,6 +369,7 @@ function updateRequest(values: FormValues): UpdateServerRequest {
 /** The body of the drawer once there is something to show: the form, the cards under it and the footer. */
 function ServerBody({
   server,
+  drawerOpen,
   permissions,
   tagSuggestions,
   onSaved,
@@ -374,6 +378,7 @@ function ServerBody({
 }: {
   /** Absent for a new server. */
   server: ServerView | undefined;
+  drawerOpen: boolean;
   permissions: readonly Permission[];
   tagSuggestions: string[];
   onSaved: () => void;
@@ -398,12 +403,18 @@ function ServerBody({
       void queryClient.invalidateQueries({ queryKey: ['server', server.id] });
     }
   };
+  const refreshAccess = () => {
+    refreshAll();
+    if (server) {
+      void queryClient.invalidateQueries({ queryKey: sshDestinationQueryKey(server.id) });
+    }
+  };
 
   const save = useMutation({
     mutationFn: () =>
       server ? updateServer(server.id, updateRequest(values)) : createServer(createRequest(values)),
     onSuccess: (saved) => {
-      refreshAll();
+      refreshAccess();
       if (server) {
         notifySuccess(t('toast.success'), t('toast.saved', { name: saved.name }));
         onSaved();
@@ -435,6 +446,7 @@ function ServerBody({
       void queryClient.invalidateQueries({ queryKey: ['servers'] });
       // The server is gone: asking for it again would only answer 404.
       queryClient.removeQueries({ queryKey: ['server', server?.id ?? ''] });
+      if (server) queryClient.removeQueries({ queryKey: sshDestinationQueryKey(server.id) });
       onDeleted();
     },
     onError: (error) => {
@@ -500,12 +512,17 @@ function ServerBody({
         </form>
         {server ? (
           <>
-            <HostKeysCard canWrite={canWrite} onChanged={refreshAll} server={server} />
+            <HostKeysCard canWrite={canWrite} onChanged={refreshAccess} server={server} />
             <AccessCard
               canReadVault={canReadVault}
               canWrite={canWrite}
-              onChanged={refreshAll}
+              onChanged={refreshAccess}
               server={server}
+            />
+            <SshDestinationsCard
+              active={drawerOpen}
+              permissions={permissions}
+              serverId={server.id}
             />
             <FactsCard canWrite={canWrite} onChanged={refreshAll} server={server} />
             <BaselineCard canExec={canExec} serverId={server.id} serverName={server.name} />
@@ -560,11 +577,13 @@ function ServerBody({
 
 function EditContent({
   id,
+  drawerOpen,
   permissions,
   tagSuggestions,
   onClose,
 }: {
   id: string;
+  drawerOpen: boolean;
   permissions: readonly Permission[];
   tagSuggestions: string[];
   onClose: () => void;
@@ -594,6 +613,7 @@ function EditContent({
       // A new version of the server (after a pin or a change) must not reset what is typed: the form keeps its own
       // values, and only a different server starts a new form.
       key={query.data.id}
+      drawerOpen={drawerOpen}
       onCreated={() => undefined}
       onDeleted={onClose}
       onSaved={onClose}
@@ -636,7 +656,11 @@ export function ServerDrawer({
         'aria-label': t('common:close'),
         ...(shown?.kind === 'edit' ? { 'data-autofocus': true } : {}),
       }}
-      onClose={close}
+      onClose={() => {
+        // Both Mantine overlays see Escape at window capture. Only the SSH confirmation should
+        // dismiss while it has focus; closing the drawer would also discard the opener.
+        if (!sshReviewOwnsEscape(document)) close();
+      }}
       opened={target !== undefined}
       padding="lg"
       position="right"
@@ -658,6 +682,7 @@ export function ServerDrawer({
     >
       {shown?.kind === 'edit' ? (
         <EditContent
+          drawerOpen={target?.kind === 'edit' && target.id === shown.id}
           id={shown.id}
           key={shown.id}
           onClose={close}
@@ -666,6 +691,7 @@ export function ServerDrawer({
         />
       ) : shown?.kind === 'new' ? (
         <ServerBody
+          drawerOpen={target?.kind === 'new'}
           key="new"
           onCreated={(created) => {
             onChange({ kind: 'edit', id: created.id });

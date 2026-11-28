@@ -10,6 +10,11 @@ export const ERROR_CODES = [
   'vault_sealed',
   // A secret whose expiry has passed is never handed to a consumer (ADR 0042). `details` has `secretId`, `secretName`.
   'secret_expired',
+  // A stored secret goes only to a destination that was approved for it (ADR 0051). `secret_destination_unapproved`:
+  // no current approval (`details` has `secretId`, `purpose` and `reason`: `missing` or `stale`). `destination_changed`:
+  // the server or the panel connection changed after the request or the operation was prepared.
+  'secret_destination_unapproved',
+  'destination_changed',
   'not_found',
   'conflict',
   'rate_limited',
@@ -36,6 +41,9 @@ export const ERROR_CODES = [
   'sudo_unavailable',
   // The Remnawave panel (ADR 0041). `panel_contract_changed` names the endpoint and the field in its details.
   'panel_not_connected',
+  // A saved connection that has not been tested yet: nothing is read from it until a test has run (ADR 0051).
+  'panel_check_required',
+  'panel_confirmation_required',
   'panel_unauthorized',
   'panel_forbidden',
   'panel_unreachable',

@@ -212,31 +212,28 @@ describe('the server routes', () => {
 
   // Putting an artifact on a server and taking it off need the exec permission and a code (ADR 0039, 0038).
   const EXEC = ['pushServerArtifact', 'removeServerArtifact'];
+  const DESTINATIONS = ['approveServerSecretDestination', 'revokeServerSecretDestination'];
 
-  it('declares a permission on every one, and only the exec ones need a step-up', () => {
-    assert.equal(mine.length, 19);
+  it('requires a step-up only for execution and changing secret approvals', () => {
+    assert.equal(mine.length, 22);
     for (const route of mine) {
-      assert.ok(
-        route.permission === 'servers:read' ||
-          route.permission === 'servers:write' ||
-          route.permission === 'servers:exec',
-        route.operationId,
-      );
-      assert.equal(
-        route.stepUp,
-        EXEC.includes(route.operationId) ? true : undefined,
-        route.operationId,
-      );
+      const stepped = EXEC.includes(route.operationId) || DESTINATIONS.includes(route.operationId);
+      assert.equal(route.stepUp, stepped ? true : undefined, route.operationId);
+      if (stepped) {
+        assert.equal(route.auth, 'session', route.operationId);
+      }
     }
   });
 
-  it('lets reading need only the read permission and every change the write permission, but the exec routes', () => {
+  it('separates reading, inventory changes, execution and credential approval permissions', () => {
     for (const route of mine) {
-      const expected = EXEC.includes(route.operationId)
-        ? 'servers:exec'
-        : route.method === 'get'
-          ? 'servers:read'
-          : 'servers:write';
+      const expected = DESTINATIONS.includes(route.operationId)
+        ? 'vault:manage'
+        : EXEC.includes(route.operationId)
+          ? 'servers:exec'
+          : route.method === 'get'
+            ? 'servers:read'
+            : 'servers:write';
       assert.equal(route.permission, expected, route.operationId);
     }
   });

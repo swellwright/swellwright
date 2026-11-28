@@ -12,7 +12,11 @@ import {
   type ServerArtifact,
   type ServerArtifactList,
 } from '@swellwright/contracts';
-import { type Database, type ServerArtifact as ServerArtifactRow } from '@swellwright/db';
+import {
+  type Database,
+  type Prisma,
+  type ServerArtifact as ServerArtifactRow,
+} from '@swellwright/db';
 import {
   type SftpClient,
   type SshConnection,
@@ -25,7 +29,9 @@ import { AuditService } from '../audit/audit.service.js';
 import { type RequestMeta, requireDatabase } from '../auth/context.js';
 import { WindowLimiter } from '../auth/rate-limit.js';
 import { type AppConfig } from '../config.js';
-import { CodedHttpException, RateLimitedException } from '../http.js';
+import { CodedHttpException, DestinationChangedException, RateLimitedException } from '../http.js';
+import { type SshDestinationRef } from '../servers/destinations.js';
+import { SERVERS_LOCK_KEY } from '../servers/locks.js';
 import { type Actor } from '../servers/servers.service.js';
 import { ServersService } from '../servers/servers.service.js';
 import { isLoginFailure, SshService, type SshSession } from '../servers/ssh.service.js';
@@ -40,6 +46,7 @@ import {
   type Identity,
   type RemoteLayout,
   remoteLayout,
+  remoteRoot,
   removeDirCommand,
   removeFileCommand,
 } from './remote.js';
@@ -49,6 +56,11 @@ const QUICK_TIMEOUT_MS = 30_000;
 
 const isForeignKeyViolation = (error: unknown): boolean =>
   typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'P2003';
+
+const isCopyWriteConflict = (error: unknown): boolean =>
+  typeof error === 'object' &&
+  error !== null &&
+  ['P2002', 'P2025'].includes(String((error as { code?: unknown }).code));
 
 /** The failures that mean "the server was asked and did not play along": they are recorded; refusals before that are not. */
 function isRecordedFailure(error: unknown): error is CodedHttpException {
@@ -86,6 +98,8 @@ interface Pushed {
   readonly result: 'pushed' | 'unchanged';
   readonly layout: RemoteLayout;
 }
+
+type ConnectionInfo = Awaited<ReturnType<ServersService['connectionInfo']>>;
 
 /**
  * Putting artifacts on servers and keeping an eye on them (ADR 0039). A push hashes the file of the catalogue (a file
@@ -153,9 +167,13 @@ export class DistributionService {
    * does not accept is skipped; any other failure ends the attempt.
    */
   private async withLogin<T>(
-    info: Awaited<ReturnType<ServersService['connectionInfo']>>,
+    info: ConnectionInfo,
     operation: (session: SshSession) => Promise<T>,
+    binding?: SshDestinationRef,
   ): Promise<T> {
+    if (binding !== undefined) {
+      return this.ssh.withAccess(binding, operation);
+    }
     if (info.access.length === 0) {
       throw new CodedHttpException(
         409,
@@ -168,14 +186,16 @@ export class DistributionService {
     for (const entry of info.access) {
       try {
         return await this.ssh.withAccess(
-          { address: info.address, port: info.port, hostKeyTypes: info.hostKeyTypes },
-          info.fingerprints,
-          entry,
+          { serverId: info.id, accessId: entry.id, expectedRevision: info.revision },
           operation,
         );
       } catch (error) {
-        if (error instanceof CodedHttpException && error.apiCode === 'secret_expired') {
-          // The entry names a secret that expired (nothing was sent with it): the next entry may work (ADR 0042).
+        if (
+          error instanceof CodedHttpException &&
+          (error.apiCode === 'secret_expired' || error.apiCode === 'secret_destination_unapproved')
+        ) {
+          // The entry names a secret that expired or is not approved for this server (nothing was sent with it): the
+          // next entry may work (ADR 0042, ADR 0051).
           expired = error;
           tried.push(`${entry.id}:${error.apiCode}`);
           continue;
@@ -191,7 +211,13 @@ export class DistributionService {
         throw error;
       }
     }
-    if (expired !== null && tried.every((entry) => entry.endsWith(':secret_expired'))) {
+    if (
+      expired !== null &&
+      tried.every(
+        (entry) =>
+          entry.endsWith(':secret_expired') || entry.endsWith(':secret_destination_unapproved'),
+      )
+    ) {
       throw expired;
     }
     throw new CodedHttpException(
@@ -200,6 +226,109 @@ export class DistributionService {
       'The server accepted none of the access entries.',
       { tried },
     );
+  }
+
+  /** Validate the whole selection before opening SSH. A user copy never falls back to another access. */
+  private copyBinding(
+    info: ConnectionInfo,
+    rows: readonly ServerArtifactRow[],
+  ): SshDestinationRef | undefined {
+    let selected: SshDestinationRef | undefined;
+    for (const row of rows) {
+      if (row.sshDestinationRevision !== info.revision) {
+        throw new DestinationChangedException(
+          'This copy does not have the current SSH destination revision. Its record was kept; nothing was sent.',
+        );
+      }
+      if (row.destination === 'system') {
+        continue;
+      }
+      const access = info.access.find((entry) => entry.id === row.accessId);
+      if (access?.bindingRevision !== row.accessBindingRevision) {
+        throw new DestinationChangedException(
+          'The SSH access that placed this user copy is missing or changed. Its record was kept; nothing was sent.',
+        );
+      }
+      if (selected !== undefined && selected.accessId !== access.id) {
+        throw new DestinationChangedException(
+          'The requested copies use different SSH access entries. Check the versions individually.',
+        );
+      }
+      selected = {
+        serverId: info.id,
+        expectedRevision: info.revision,
+        accessId: access.id,
+        expectedAccessRevision: access.bindingRevision,
+      };
+    }
+    return selected;
+  }
+
+  private requireCopyHome(row: ServerArtifactRow, layout: RemoteLayout, home: string): void {
+    if (
+      row.destination === 'user' &&
+      layout.nameDir !== `${remoteRoot('user', home)}/${row.name}`
+    ) {
+      throw new DestinationChangedException(
+        'The current SSH home does not match the recorded user copy. Its file was not touched.',
+      );
+    }
+  }
+
+  /**
+   * Inside the transaction that records what an operation did: the server must still be the destination it was done on
+   * (ADR 0051). When its address, port or keys changed meanwhile, the result describes another machine and is not
+   * recorded as this server's: 409 `destination_changed`.
+   */
+  private async recordResult<T>(
+    action: 'artifact.pushed' | 'artifact.verified' | 'artifact.removed',
+    actor: Actor,
+    serverId: string,
+    info: { readonly name: string; readonly revision: number },
+    meta: RequestMeta,
+    write: (tx: Prisma.TransactionClient) => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await this.db.$transaction(async (tx) => {
+        await this.sameDestination(tx, serverId, info.revision);
+        return write(tx);
+      });
+    } catch (error) {
+      if (error instanceof DestinationChangedException) {
+        // What was done happened on the machine the server was before the change: that is recorded, as a failure.
+        await this.audit.note({
+          action,
+          outcome: 'failure',
+          actor,
+          object: { type: 'server', id: serverId },
+          details: {
+            server_name: info.name.slice(0, 64),
+            error_code: error.apiCode,
+            revision: info.revision,
+          },
+          meta,
+        });
+      }
+      throw error;
+    }
+  }
+
+  private async sameDestination(
+    tx: Prisma.TransactionClient,
+    serverId: string,
+    revision: number,
+  ): Promise<void> {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(${SERVERS_LOCK_KEY})`;
+    const server = await tx.server.findUnique({
+      where: { id: serverId },
+      select: { sshDestinationRevision: true },
+    });
+    if (server && server.sshDestinationRevision !== revision) {
+      throw new DestinationChangedException(
+        'The address, the SSH port or the pinned host keys of the server changed during the operation, so its result was not recorded for this server. Check the server again.',
+        { serverId, expectedRevision: revision, revision: server.sshDestinationRevision },
+      );
+    }
   }
 
   /** Root does not need sudo; anyone else does, and it must work. The login that cannot become root cannot write the system directory. */
@@ -287,25 +416,40 @@ export class DistributionService {
     // The file is read and hashed now, before anything is sent; a file that is not what its manifest says never leaves.
     const verified = await this.catalogue.readVerified(request.name, request.version, actor);
     const { manifest } = verified;
-    const info = await this.servers.connectionInfo(serverId);
-    const existing = await this.db.serverArtifact.findUnique({
-      where: {
-        serverId_name_version: { serverId, name: manifest.name, version: manifest.version },
-      },
-    });
-    if (existing && existing.destination !== destination) {
-      throw new CodedHttpException(
-        409,
-        'artifact_destination_conflict',
-        `${manifest.name} ${manifest.version} is on this server at the "${existing.destination}" destination. Remove that copy first, then push it to "${destination}".`,
-      );
-    }
     const started = performance.now();
     return this.exclusive(serverId, 'push', async () => {
-      let pushed: Pushed;
+      const info = await this.servers.connectionInfo(serverId);
+      const existing = await this.db.serverArtifact.findUnique({
+        where: {
+          serverId_name_version: { serverId, name: manifest.name, version: manifest.version },
+        },
+      });
+      const binding = existing === null ? undefined : this.copyBinding(info, [existing]);
+      if (existing && existing.destination !== destination) {
+        throw new CodedHttpException(
+          409,
+          'artifact_destination_conflict',
+          `${manifest.name} ${manifest.version} has a recorded copy at the "${existing.destination}" destination. Remove that copy before changing the layout.`,
+        );
+      }
+      let admitted: {
+        readonly result: Pushed;
+        readonly stamp: Pick<SshSession, 'revision' | 'access'>;
+      };
       try {
-        pushed = await this.withLogin(info, (session) =>
-          this.pushOnSession(session, destination, manifest, verified.bytes),
+        admitted = await this.withLogin(
+          info,
+          async (session) => ({
+            result: await this.pushOnSession(
+              session,
+              destination,
+              manifest,
+              verified.bytes,
+              existing,
+            ),
+            stamp: { revision: session.revision, access: session.access },
+          }),
+          binding,
         );
       } catch (error) {
         if (isRecordedFailure(error)) {
@@ -322,63 +466,64 @@ export class DistributionService {
         }
         throw error;
       }
+      const { result: pushed, stamp } = admitted;
       const now = new Date();
       try {
-        const row = await this.db.$transaction(async (tx) => {
-          const keep = {
-            verifiedAt: now,
-            verifyState: 'ok' as const,
-            remoteSha256: manifest.sha256,
-          };
-          const saved =
-            pushed.result === 'unchanged' && existing
-              ? await tx.serverArtifact.update({ where: { id: existing.id }, data: keep })
-              : await tx.serverArtifact.upsert({
-                  where: {
-                    serverId_name_version: {
-                      serverId,
-                      name: manifest.name,
-                      version: manifest.version,
-                    },
-                  },
-                  create: {
+        const row = await this.recordResult(
+          'artifact.pushed',
+          actor,
+          serverId,
+          { name: info.name, revision: stamp.revision },
+          meta,
+          async (tx) => {
+            const keep = {
+              verifiedAt: now,
+              verifyState: 'ok' as const,
+              remoteSha256: manifest.sha256,
+            };
+            const placement = {
+              sha256: manifest.sha256,
+              size: manifest.size,
+              remotePath: pushed.layout.path,
+              pushedAt: now,
+              pushedById: actor.id,
+              ...keep,
+            };
+            const saved = existing
+              ? await tx.serverArtifact.update({
+                  where: { id: existing.id, sshDestinationRevision: stamp.revision },
+                  data: pushed.result === 'unchanged' ? keep : placement,
+                })
+              : await tx.serverArtifact.create({
+                  data: {
                     serverId,
                     name: manifest.name,
                     version: manifest.version,
-                    sha256: manifest.sha256,
-                    size: manifest.size,
                     destination,
-                    remotePath: pushed.layout.path,
-                    pushedAt: now,
-                    pushedById: actor.id,
-                    ...keep,
-                  },
-                  update: {
-                    sha256: manifest.sha256,
-                    size: manifest.size,
-                    destination,
-                    remotePath: pushed.layout.path,
-                    pushedAt: now,
-                    pushedById: actor.id,
-                    ...keep,
+                    sshDestinationRevision: stamp.revision,
+                    accessId: destination === 'user' ? stamp.access.id : null,
+                    accessBindingRevision:
+                      destination === 'user' ? stamp.access.bindingRevision : null,
+                    ...placement,
                   },
                 });
-          await this.audit.record(
-            {
-              action: 'artifact.pushed',
-              outcome: 'success',
-              actor,
-              object: { type: 'server', id: serverId },
-              details: this.details(manifest, destination, info.name, {
-                result: pushed.result,
-                remote_path: pushed.layout.path.slice(0, 200),
-              }),
-              meta,
-            },
-            tx,
-          );
-          return saved;
-        });
+            await this.audit.record(
+              {
+                action: 'artifact.pushed',
+                outcome: 'success',
+                actor,
+                object: { type: 'server', id: serverId },
+                details: this.details(manifest, destination, info.name, {
+                  result: pushed.result,
+                  remote_path: pushed.layout.path.slice(0, 200),
+                }),
+                meta,
+              },
+              tx,
+            );
+            return saved;
+          },
+        );
         const [shown] = await this.view([row]);
         if (!shown) {
           throw new Error('A pushed artifact must have a view.');
@@ -394,6 +539,11 @@ export class DistributionService {
       } catch (error) {
         if (isForeignKeyViolation(error)) {
           throw new NotFoundException('The server was deleted while the artifact was pushed.');
+        }
+        if (isCopyWriteConflict(error)) {
+          throw new DestinationChangedException(
+            'The copy record changed while the artifact was pushed. Its metadata was not overwritten.',
+          );
         }
         throw error;
       }
@@ -422,6 +572,7 @@ export class DistributionService {
     destination: ArtifactDestination,
     manifest: ArtifactManifest,
     bytes: Buffer,
+    existing: ServerArtifactRow | null,
   ): Promise<Pushed> {
     const { connection } = session;
     const identity = await identify(connection, this.quickMs);
@@ -432,6 +583,11 @@ export class DistributionService {
       manifest.version,
       manifest.file,
     );
+    if (existing && existing.remotePath !== layout.path) {
+      throw new DestinationChangedException(
+        'The expected path does not match the recorded copy. Its file was not touched.',
+      );
+    }
     const mode = artifactFileMode(manifest.interpreter);
     const root = destination === 'system' ? await this.rootOptions(session, identity) : undefined;
     const sftp = await connection.sftp();
@@ -630,13 +786,14 @@ export class DistributionService {
     meta: RequestMeta,
   ): Promise<ArtifactVerification> {
     this.limit(actor);
-    const rows = await this.copies(serverId, name, version);
-    const places = rows.map((row) => ({ row, layout: this.placeOf(row) }));
-    const info = await this.servers.connectionInfo(serverId);
     return this.exclusive(serverId, 'verify', async () => {
+      const rows = await this.copies(serverId, name, version);
+      const info = await this.servers.connectionInfo(serverId);
+      const binding = this.copyBinding(info, rows);
+      const places = rows.map((row) => ({ row, layout: this.placeOf(row) }));
       let found: { row: ServerArtifactRow; check: ArtifactCheck }[];
       try {
-        found = await this.withLogin(info, (session) => this.checkCopies(session, places));
+        found = await this.withLogin(info, (session) => this.checkCopies(session, places), binding);
       } catch (error) {
         if (isRecordedFailure(error)) {
           await this.audit.note({
@@ -656,10 +813,10 @@ export class DistributionService {
         throw error;
       }
       const verifiedAt = new Date();
-      await this.db.$transaction(async (tx) => {
+      await this.recordResult('artifact.verified', actor, serverId, info, meta, async (tx) => {
         for (const { row, check } of found) {
           await tx.serverArtifact.updateMany({
-            where: { id: row.id },
+            where: { id: row.id, sshDestinationRevision: info.revision },
             data: {
               verifiedAt,
               verifyState: check.state,
@@ -700,6 +857,12 @@ export class DistributionService {
     session: SshSession,
     places: readonly { row: ServerArtifactRow; layout: RemoteLayout }[],
   ): Promise<{ row: ServerArtifactRow; check: ArtifactCheck }[]> {
+    if (places.some(({ row }) => row.destination === 'user')) {
+      const { home } = await identify(session.connection, this.quickMs);
+      for (const { row, layout } of places) {
+        this.requireCopyHome(row, layout, home);
+      }
+    }
     const sftp = await session.connection.sftp();
     // A copy in the system directory is looked at as root: the login may not be able to reach that directory at all
     // (a root-only parent). Without a working sudo the login looks for itself, as it could before.
@@ -766,15 +929,20 @@ export class DistributionService {
     meta: RequestMeta,
   ): Promise<void> {
     this.limit(actor);
-    const [row] = await this.copies(serverId, name, version);
-    if (!row) {
-      throw new NotFoundException('This artifact was not pushed to this server.');
-    }
-    const layout = this.placeOf(row);
-    const info = await this.servers.connectionInfo(serverId);
     await this.exclusive(serverId, 'remove', async () => {
+      const [row] = await this.copies(serverId, name, version);
+      if (!row) {
+        throw new NotFoundException('This artifact was not pushed to this server.');
+      }
+      const info = await this.servers.connectionInfo(serverId);
+      const binding = this.copyBinding(info, [row]);
+      const layout = this.placeOf(row);
       try {
-        await this.withLogin(info, (session) => this.removeOnSession(session, row, layout));
+        await this.withLogin(
+          info,
+          (session) => this.removeOnSession(session, row, layout),
+          binding,
+        );
       } catch (error) {
         if (isRecordedFailure(error)) {
           await this.audit.note({
@@ -794,8 +962,10 @@ export class DistributionService {
         }
         throw error;
       }
-      await this.db.$transaction(async (tx) => {
-        await tx.serverArtifact.deleteMany({ where: { id: row.id } });
+      await this.recordResult('artifact.removed', actor, serverId, info, meta, async (tx) => {
+        await tx.serverArtifact.deleteMany({
+          where: { id: row.id, sshDestinationRevision: info.revision },
+        });
         await this.audit.record(
           {
             action: 'artifact.removed',
@@ -825,6 +995,8 @@ export class DistributionService {
   ): Promise<void> {
     const { connection } = session;
     if (row.destination === 'user') {
+      const { home } = await identify(connection, this.quickMs);
+      this.requireCopyHome(row, layout, home);
       const sftp = await connection.sftp();
       try {
         await sftp.remove(layout.path, { ignoreMissing: true });

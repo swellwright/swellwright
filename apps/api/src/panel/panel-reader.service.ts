@@ -30,11 +30,16 @@ import { WindowLimiter } from '../auth/rate-limit.js';
 import { type AppConfig } from '../config.js';
 import { CodedHttpException, RateLimitedException } from '../http.js';
 import { CONFIG } from '../tokens.js';
-import { type Actor, VaultService } from '../vault/vault.service.js';
+import { type Actor } from '../vault/vault.service.js';
 import { PanelClients } from './clients.js';
 import { type ConnectionRow, tokenInfo, viewOf, warningsOf } from './connection-view.js';
 import { cacheKeyOf, PanelCache } from './panel-cache.js';
-import { panelException } from './panel-errors.js';
+import {
+  panelCheckRequired,
+  panelConfirmationRequired,
+  panelConnectionChanged,
+  panelException,
+} from './panel-errors.js';
 import { PanelService } from './panel.service.js';
 
 /** What a read answers with: the objects, when they were read, and whether this server's memory had them. */
@@ -42,7 +47,13 @@ export interface Read<T> {
   readonly value: T;
   readonly fetchedAt: string;
   readonly cached: boolean;
+  /** The actual admitted connection, or the identity this cache entry was keyed by. */
+  readonly connection: ReadConnection;
 }
+
+type ReadConnection = Pick<ConnectionRow, 'id' | 'baseUrl'>;
+
+const identityOf = ({ id, baseUrl }: ReadConnection): ReadConnection => ({ id, baseUrl });
 
 /** What the checks read (ADR 0044): the kinds they look at, the ones the token could not read, and how fresh it all is. */
 export interface ChecksRead {
@@ -92,7 +103,6 @@ export class PanelReaderService {
   constructor(
     @Inject(CONFIG) private readonly config: AppConfig,
     @Inject(PanelService) private readonly panel: PanelService,
-    @Inject(VaultService) private readonly vault: VaultService,
     @Inject(PanelClients) private readonly clients: PanelClients,
     @Inject(PanelCache) private readonly cache: PanelCache,
   ) {
@@ -121,6 +131,12 @@ export class PanelReaderService {
 
   private async usable(): Promise<ConnectionRow> {
     const row = await this.panel.requireRow();
+    if (row.bindingSource !== 'confirmed') {
+      throw panelConfirmationRequired();
+    }
+    if (row.state === 'pending_check') {
+      throw panelCheckRequired();
+    }
     if (row.state === 'unsupported') {
       throw new CodedHttpException(
         409,
@@ -129,6 +145,7 @@ export class PanelReaderService {
         { version: row.panelVersion },
       );
     }
+    this.cache.forConnection(row.id);
     return row;
   }
 
@@ -139,35 +156,52 @@ export class PanelReaderService {
     options: Options = {},
   ): Promise<Read<T>> {
     const row = await this.usable();
-    this.cache.forConnection(row.id);
+    return this.loadFrom(row, key, actor, loader, options);
+  }
+
+  /** Every subread uses the selected connection. An admission may refuse it, but cannot select another. */
+  private async loadFrom<T>(
+    row: ReadConnection,
+    key: string,
+    actor: Actor | null,
+    loader: (client: PanelReader) => Promise<T>,
+    options: Options,
+  ): Promise<Read<T>> {
     const ttl = options.cache === false ? 0 : this.config.panel.cacheTtlMs;
     if (options.refresh === true) {
       if (options.counted !== true) {
         this.limitRefresh(actor);
       }
     } else {
-      const hit = this.cache.fresh(key, ttl, Date.now());
+      const hit = this.cache.fresh(row.id, key, ttl, Date.now());
       if (hit) {
         return {
           value: hit.value as T,
           fetchedAt: new Date(hit.fetchedAt).toISOString(),
           cached: true,
+          connection: identityOf(row),
         };
       }
     }
     const fetched = await this.cache.joinOrStart(row.id, key, () =>
       this.fetch(row, key, loader, options),
     );
-    return { value: fetched.value, fetchedAt: new Date(fetched.at).toISOString(), cached: false };
+    return {
+      value: fetched.value,
+      fetchedAt: new Date(fetched.at).toISOString(),
+      cached: false,
+      connection: fetched.connection,
+    };
   }
 
   private async fetch<T>(
-    row: ConnectionRow,
+    current: ReadConnection,
     key: string,
     loader: (client: PanelReader) => Promise<T>,
     options: Options,
-  ): Promise<{ value: T; at: number }> {
-    const token = await this.vault.readForPanel(row.tokenSecretId);
+  ): Promise<{ value: T; at: number; connection: ReadConnection }> {
+    // The token and the address come from the same saved connection, read together (ADR 0051).
+    const { row, token } = await this.panel.admit(current.id, 'read');
     const client = this.clients.create({ baseUrl: row.baseUrl, trustedCa: row.trustedCa }, token);
     let value: T;
     try {
@@ -191,7 +225,14 @@ export class PanelReaderService {
       this.cache.put(row.id, key, value, at);
     }
     await this.panel.noteReadSuccess(row);
-    return { value, at };
+    return { value, at, connection: identityOf(row) };
+  }
+
+  /** Do not return an aggregate as current if the connection changed while it was being assembled. */
+  private async requireCurrent(id: string): Promise<void> {
+    if ((await this.panel.row())?.id !== id) {
+      throw panelConnectionChanged();
+    }
   }
 
   // ---- the kinds ---------------------------------------------------------------------------------------------------
@@ -292,6 +333,11 @@ export class PanelReaderService {
       this.limitRefresh(actor);
     }
     const options: Options = { refresh, counted: true };
+    const load = <T>(
+      key: string,
+      loader: (client: PanelReader) => Promise<T>,
+      extra: Options = {},
+    ): Promise<Read<T>> => this.loadFrom(row, key, actor, loader, { ...options, ...extra });
     const unavailable: PanelResource[] = [];
     const reads: Read<unknown>[] = [];
     const take = async <T>(
@@ -323,47 +369,42 @@ export class PanelReaderService {
     ] = await Promise.all([
       take(
         'nodes',
-        this.load('nodes', actor, (c) => c.nodes(), options),
+        load('nodes', (c) => c.nodes()),
         [],
       ),
       take(
         'hosts',
-        this.load('hosts', actor, (c) => c.hosts(), options),
+        load('hosts', (c) => c.hosts()),
         [],
       ),
       take(
         'configProfiles',
-        this.load('configProfiles', actor, (c) => c.configProfiles(), options),
+        load('configProfiles', (c) => c.configProfiles()),
         [],
       ),
       take(
         'internalSquads',
-        this.load('internalSquads', actor, (c) => c.internalSquads(), options),
+        load('internalSquads', (c) => c.internalSquads()),
         [],
       ),
       take(
         'externalSquads',
-        this.load('externalSquads', actor, (c) => c.externalSquads(), options),
+        load('externalSquads', (c) => c.externalSquads()),
         [],
       ),
       take(
         'subscriptionTemplates',
-        this.load(
-          'subscriptionTemplates',
-          actor,
-          (c) => c.subscriptionTemplatesWithBodies(),
-          options,
-        ),
+        load('subscriptionTemplates', (c) => c.subscriptionTemplatesWithBodies()),
         [],
       ),
       take(
         'snippets',
-        this.load('snippets', actor, (c) => c.snippets(), options),
+        load('snippets', (c) => c.snippets()),
         [],
       ),
       take(
         'nodePlugins',
-        this.load('nodePlugins', actor, (c) => c.nodePluginsWithConfigs(), options),
+        load('nodePlugins', (c) => c.nodePluginsWithConfigs()),
         [],
       ),
     ]);
@@ -372,12 +413,10 @@ export class PanelReaderService {
     const profiles = await Promise.all(
       summaries.map(async (summary) => {
         try {
-          const detail = await this.load(
+          const detail = await load(
             `configProfile:${summary.uuid}`,
-            actor,
             (c) => c.configProfile(summary.uuid),
             {
-              ...options,
               notFoundIsObject: 'config profile',
             },
           );
@@ -391,6 +430,7 @@ export class PanelReaderService {
         }
       }),
     );
+    await this.requireCurrent(row.id);
     const now = new Date();
     const oldest = reads.reduce(
       (least, read) => (read.fetchedAt < least ? read.fetchedAt : least),
@@ -421,13 +461,22 @@ export class PanelReaderService {
    * (a person's forced read counts against the limit of that person; the background job has no actor and no limit);
    * without it the memory of this server may answer, which is what a comparison with "the panel now" uses.
    */
-  state(actor: Actor | null, refresh: boolean): Promise<Read<PanelState>> {
-    return this.load('state', actor, (c) => readPanelState(c), { refresh });
+  async state(
+    actor: Actor | null,
+    refresh: boolean,
+    expectedConnectionId?: string,
+  ): Promise<Read<PanelState> & { readonly maskKeyId: string }> {
+    const row = await this.usable();
+    if (expectedConnectionId !== undefined && row.id !== expectedConnectionId) {
+      throw panelConnectionChanged();
+    }
+    const read = await this.loadFrom(row, 'state', actor, (c) => readPanelState(c), { refresh });
+    return { ...read, maskKeyId: this.clients.maskKeyId };
   }
 
-  /** The row of the connection and the identifier of the key that masks what is read: what a snapshot is stamped with. */
-  async stamp(): Promise<{ readonly connection: ConnectionRow; readonly maskKeyId: string }> {
-    return { connection: await this.usable(), maskKeyId: this.clients.maskKeyId };
+  /** Selects a connection for a local comparison check, before a possible live admission. */
+  async selectConnection(): Promise<ReadConnection> {
+    return identityOf(await this.usable());
   }
 
   // ---- the overview ------------------------------------------------------------------------------------------------
@@ -442,24 +491,21 @@ export class PanelReaderService {
       this.limitRefresh(actor);
     }
     const options: Options = { refresh, counted: true };
+    const load = <T>(key: string, loader: (client: PanelReader) => Promise<T>): Promise<Read<T>> =>
+      this.loadFrom(row, key, actor, loader, options);
     const settled = await Promise.allSettled([
-      this.load<PanelSystemVersion>('version', actor, (c) => c.version(), options),
-      this.load<PanelHealth>('health', actor, (c) => c.health(), options),
-      this.load<PanelUserCounts>('userCounts', actor, (c) => c.userCounts(), options),
-      this.load('nodes', actor, (c) => c.nodes(), options),
-      this.load('hosts', actor, (c) => c.hosts(), options),
-      this.load('configProfiles', actor, (c) => c.configProfiles(), options),
-      this.load('internalSquads', actor, (c) => c.internalSquads(), options),
-      this.load('externalSquads', actor, (c) => c.externalSquads(), options),
+      load<PanelSystemVersion>('version', (c) => c.version()),
+      load<PanelHealth>('health', (c) => c.health()),
+      load<PanelUserCounts>('userCounts', (c) => c.userCounts()),
+      load('nodes', (c) => c.nodes()),
+      load('hosts', (c) => c.hosts()),
+      load('configProfiles', (c) => c.configProfiles()),
+      load('internalSquads', (c) => c.internalSquads()),
+      load('externalSquads', (c) => c.externalSquads()),
       // Only counted here: the list is enough, and the bodies would cost a request each.
-      this.load(
-        cacheKeyOf('subscriptionTemplates', false),
-        actor,
-        (c) => c.subscriptionTemplates(),
-        options,
-      ),
-      this.load('snippets', actor, (c) => c.snippets(), options),
-      this.load(cacheKeyOf('nodePlugins', false), actor, (c) => c.nodePlugins(), options),
+      load(cacheKeyOf('subscriptionTemplates', false), (c) => c.subscriptionTemplates()),
+      load('snippets', (c) => c.snippets()),
+      load(cacheKeyOf('nodePlugins', false), (c) => c.nodePlugins()),
     ]);
     // What a missing scope or a changed shape of one resource costs is that resource; anything else is the panel.
     for (const outcome of settled) {
@@ -467,6 +513,7 @@ export class PanelReaderService {
         throw outcome.reason;
       }
     }
+    await this.requireCurrent(row.id);
     const value = (index: number): unknown => {
       const outcome = settled[index];
       return outcome?.status === 'fulfilled' ? (outcome.value as Read<unknown>).value : null;

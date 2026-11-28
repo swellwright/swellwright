@@ -10,6 +10,8 @@ export const PANEL_SUPPORTED_RANGE = '3.4.x';
 
 export const PANEL_CONNECTION_STATES = [
   'unconfigured',
+  'confirmation_required',
+  'pending_check',
   'connected',
   'degraded',
   'unreachable',
@@ -19,7 +21,7 @@ export const PANEL_CONNECTION_STATES = [
 export const PanelConnectionStateSchema = z.enum(PANEL_CONNECTION_STATES).meta({
   id: 'PanelConnectionState',
   description:
-    '`unconfigured`: no panel connected. `connected`: reachable, the token works, the version is supported and every resource can be read. `degraded`: it works, but the token cannot read some resources or expires soon. `unreachable`: the panel did not answer (network, TLS, timeout, 5xx). `unauthorized`: the panel refused the token (expired, revoked or wrong). `unsupported`: the version is outside the supported window or the panel answers in a shape this release does not know.',
+    '`unconfigured`: no panel connected. `confirmation_required`: the old connection was preserved by the upgrade but its token cannot be used until an authorized person explicitly saves the connection. `pending_check`: the connection was confirmed but has not been tested yet; nothing is read from the panel until a test has run. `connected`: reachable, the token works, the version is supported and every resource can be read. `degraded`: it works, but the token cannot read some resources or expires soon. `unreachable`: the panel did not answer (network, TLS, timeout, 5xx). `unauthorized`: the panel refused the token (expired, revoked or wrong). `unsupported`: the version is outside the supported window or the panel answers in a shape this release does not know.',
 });
 export type PanelConnectionState = z.infer<typeof PanelConnectionStateSchema>;
 
@@ -106,6 +108,18 @@ export type PanelLastError = z.infer<typeof PanelLastErrorSchema>;
 
 export const PanelConnectionViewSchema = z
   .object({
+    connectionId: z
+      .uuid()
+      .nullable()
+      .describe(
+        'The saved connection: its address, its certificate authority and its token belong together, and changing any of them saves a new one (ADR 0051). Pass it as `expectedConnectionId` to replace or remove it. Null when no panel is connected.',
+      ),
+    bindingSource: z
+      .enum(['migration', 'confirmed'])
+      .nullable()
+      .describe(
+        '`migration`: the configuration was carried over without approval; no probe or read sends its token. `confirmed`: saved by an authorized person. Null when no panel is connected.',
+      ),
     state: PanelConnectionStateSchema,
     baseUrl: z.string().nullable(),
     panelVersion: z.string().nullable(),
@@ -148,6 +162,13 @@ const TrustedCa = z
     'PEM text of a certificate authority to trust for this panel (a private CA or a self-signed certificate). Public material, not a secret. `null` removes it. Without it the system trust store is used.',
   );
 
+const ExpectedConnectionId = z
+  .uuid()
+  .nullable()
+  .describe(
+    'The `connectionId` the person saw: the connection that is to be replaced, or null when no panel is connected. When it is not the saved one any more, nothing changes: 409 `destination_changed`.',
+  );
+
 export const ConnectPanelRequestSchema = z
   .object({
     baseUrl: PanelBaseUrl,
@@ -155,11 +176,12 @@ export const ConnectPanelRequestSchema = z
       .uuid()
       .describe('A vault secret of kind `panel_token` with the API token of the panel.'),
     trustedCa: TrustedCa,
+    expectedConnectionId: ExpectedConnectionId,
   })
   .meta({
     id: 'ConnectPanelRequest',
     description:
-      'Connects to the panel with a token that is in the vault already. The panel is asked first; nothing is stored when it refuses.',
+      'Saves the connection to the panel with a token that is in the vault already, then tests it: the token is sent only to the address of the saved connection (ADR 0051).',
   });
 export type ConnectPanelRequest = z.infer<typeof ConnectPanelRequestSchema>;
 
@@ -174,12 +196,22 @@ export const ConnectPanelWithTokenRequestSchema = z
       .describe('The API token as the panel showed it. Stored in the vault, never returned.'),
     secretName: z.string().trim().min(1).max(100).describe('The name of the new vault secret.'),
     trustedCa: TrustedCa,
+    expectedConnectionId: ExpectedConnectionId,
   })
   .meta({
     id: 'ConnectPanelWithTokenRequest',
     description:
-      'The wizard path for a token that is not in the vault yet: the panel is asked with it first, and only when it answers is the token stored (kind `panel_token`) and the connection saved, in one transaction.',
+      'The wizard path for a token that is not in the vault yet: the token is stored (kind `panel_token`) and the connection saved in one transaction, then the connection is tested.',
   });
+
+export const DisconnectPanelQuerySchema = z.object({
+  expectedConnectionId: z
+    .uuid()
+    .describe(
+      'The `connectionId` of the connection to remove. When another one was saved meanwhile, nothing is removed: 409 `destination_changed`.',
+    ),
+});
+export type DisconnectPanelQuery = z.infer<typeof DisconnectPanelQuerySchema>;
 export type ConnectPanelWithTokenRequest = z.infer<typeof ConnectPanelWithTokenRequestSchema>;
 
 export const PanelTestResultSchema = z

@@ -24,7 +24,6 @@ import { WindowLimiter } from '../../auth/rate-limit.js';
 import { type AppConfig } from '../../config.js';
 import { CodedHttpException, RateLimitedException, StepUpRequiredException } from '../../http.js';
 import { CONFIG } from '../../tokens.js';
-import { VaultService } from '../../vault/vault.service.js';
 import { PanelClients } from '../clients.js';
 import { type ConnectionRow } from '../connection-view.js';
 import { panelException } from '../panel-errors.js';
@@ -53,7 +52,6 @@ export class PanelConsoleService {
   constructor(
     @Inject(CONFIG) private readonly config: AppConfig,
     @Inject(PanelService) private readonly panel: PanelService,
-    @Inject(VaultService) private readonly vault: VaultService,
     @Inject(PanelClients) private readonly clients: PanelClients,
     @Inject(AuditService) private readonly audit: AuditService,
   ) {
@@ -105,16 +103,17 @@ export class PanelConsoleService {
         'Too many requests from the console. Try again in a minute.',
       );
     }
-    const row = await this.panel.requireRow();
-    if (row.state === 'unsupported') {
+    const current = await this.panel.requireRow();
+    if (current.state === 'unsupported') {
       throw new CodedHttpException(
         409,
         'panel_unsupported_version',
-        row.lastErrorMessage ?? 'The panel runs a version this release does not support.',
-        { version: row.panelVersion },
+        current.lastErrorMessage ?? 'The panel runs a version this release does not support.',
+        { version: current.panelVersion },
       );
     }
-    const token = await this.vault.readForPanel(row.tokenSecretId, row.id);
+    // The token and the address come from the same saved connection, read together (ADR 0051).
+    const { row, token } = await this.panel.admit(current.id, 'read');
     const client = this.clients.createConsole(
       { baseUrl: row.baseUrl, trustedCa: row.trustedCa },
       token,

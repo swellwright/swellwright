@@ -45,10 +45,14 @@ export class PanelCache {
 
   /** What is kept for a key if it is not older than `ttlMs`. */
   fresh(
+    connectionId: string,
     key: string,
     ttlMs: number,
     now: number,
   ): { value: unknown; fetchedAt: number } | undefined {
+    if (this.connectionId !== connectionId) {
+      return undefined;
+    }
     const entry = this.entries.get(key);
     if (!entry || ttlMs <= 0 || now - entry.fetchedAt >= ttlMs) {
       return undefined;
@@ -64,8 +68,12 @@ export class PanelCache {
   }
 
   joinOrStart<T>(connectionId: string, key: string, start: () => Promise<T>): Promise<T> {
+    if (this.connectionId !== connectionId) {
+      // An old aggregate may still be finishing. Its work cannot replace the new connection's entry.
+      return start();
+    }
     const existing = this.running.get(key);
-    if (existing && this.connectionId === connectionId) {
+    if (existing) {
       return existing as Promise<T>;
     }
     const promise = start().finally(() => {

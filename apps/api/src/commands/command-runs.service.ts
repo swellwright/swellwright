@@ -38,9 +38,12 @@ import { AuditService } from '../audit/audit.service.js';
 import { type RequestMeta, requireDatabase } from '../auth/context.js';
 import { WindowLimiter } from '../auth/rate-limit.js';
 import { type AppConfig } from '../config.js';
-import { CodedHttpException, RateLimitedException } from '../http.js';
+import { CodedHttpException, RateLimitedException, SecretExpiredException } from '../http.js';
+import { CONFIRMED_SSH_GRANTS } from '../servers/destinations.js';
+import { SERVERS_LOCK_KEY } from '../servers/locks.js';
 import { type Actor } from '../servers/servers.service.js';
-import { CONFIG, DATABASE } from '../tokens.js';
+import { CLOCK, CONFIG, DATABASE } from '../tokens.js';
+import { isExpired } from '../vault/expiry.js';
 import { VaultService } from '../vault/vault.service.js';
 import { CommandRunner } from './command-runner.service.js';
 import { displayText, pageOf, startOnBoundary } from './output.js';
@@ -180,6 +183,7 @@ export class CommandRunsService {
     @Inject(ScriptsService) private readonly scripts: ScriptsService,
     @Inject(CommandRunner) private readonly runner: CommandRunner,
     @Inject(VaultService) private readonly vault: VaultService,
+    @Inject(CLOCK) private readonly clock: () => number,
   ) {
     this.limiter = new WindowLimiter(config.commands.rateLimitPerMinute, 60_000);
   }
@@ -279,62 +283,16 @@ export class CommandRunsService {
       );
     }
 
-    // The servers: all must exist; one that cannot be used is a skipped target, not a failed request.
-    const servers = await this.db.server.findMany({
-      where: { id: { in: request.serverIds } },
-      select: { id: true, name: true, _count: { select: { hostKeys: true, access: true } } },
-    });
-    const byId = new Map(servers.map((server) => [server.id, server]));
-    const missing = request.serverIds.filter((id) => !byId.has(id));
-    if (missing.length > 0) {
-      throw new NotFoundException(
-        `${String(missing.length)} of the servers do not exist (any more): ${missing.join(', ')}.`,
-      );
-    }
-
     const now = new Date();
     const runId = randomUUID();
-    const targets = request.serverIds.map((serverId, ordinal) => {
-      const server = byId.get(serverId);
-      if (!server) {
-        throw new Error('The servers were checked above.');
-      }
-      const id = randomUUID();
-      const unusable =
-        server._count.hostKeys === 0
-          ? ({
-              code: 'host_key_not_pinned',
-              message: 'No host key is pinned for this server: scan it and confirm the key first.',
-            } as const)
-          : server._count.access === 0
-            ? ({
-                code: 'no_access_entry',
-                message: 'This server has no way to log in: add an access entry first.',
-              } as const)
-            : null;
-      return {
-        id,
-        runId,
-        ordinal,
-        serverId,
-        serverName: server.name,
-        state: unusable ? ('skipped' as const) : ('pending' as const),
-        stepId: `sw-${id}`,
-        errorCode: unusable?.code ?? null,
-        errorMessage: unusable?.message ?? null,
-        finishedAt: unusable ? now : null,
-        stdoutTail: NO_BYTES(),
-        stderrTail: NO_BYTES(),
-      };
-    });
     const bodySha256 = sha256Hex(body);
-    const skipped = targets.filter((target) => target.state === 'skipped').length;
-
     await this.db.$transaction(async (tx) => {
       if (secrets.length > 0) {
         // Under the lock that replacing and deleting a secret take too: the run is queued with the values it checked.
         await this.vault.recheckForRun(tx, secrets);
       }
+      const targets = await this.prepareTargets(tx, request.serverIds, runId, now);
+      const skipped = targets.filter((target) => target.state === 'skipped').length;
       await tx.commandRun.create({
         data: {
           id: runId,
@@ -368,11 +326,10 @@ export class CommandRunsService {
         });
         // One record for every secret that was handed over, in the same transaction as the run: no run, no record, and
         // no run without its record. It names the secret and the servers, never a value.
-        const serverIds = request.serverIds
-          .filter((id) =>
-            targets.some((target) => target.serverId === id && target.state !== 'skipped'),
-          )
+        const queued = targets.filter((target) => target.state === 'pending');
+        const serverIds = queued
           .slice(0, 5)
+          .map((target) => target.serverId)
           .join(',');
         for (const secret of secrets) {
           await this.audit.record(
@@ -386,7 +343,7 @@ export class CommandRunsService {
                 name: secret.name,
                 secret_name: secret.secretName.slice(0, 100),
                 version: secret.version,
-                servers: targets.length - skipped,
+                servers: queued.length,
                 server_ids: serverIds,
               },
               meta,
@@ -421,6 +378,114 @@ export class CommandRunsService {
 
     this.runner.kick(runId);
     return this.get(runId);
+  }
+
+  /** Select and persist the access under the same inventory guard as grant, access and destination edits. */
+  private async prepareTargets(
+    tx: Prisma.TransactionClient,
+    serverIds: readonly string[],
+    runId: string,
+    now: Date,
+  ): Promise<Prisma.CommandRunTargetCreateManyInput[]> {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(${SERVERS_LOCK_KEY})`;
+    const servers = await tx.server.findMany({
+      where: { id: { in: [...serverIds] } },
+      select: {
+        id: true,
+        name: true,
+        sshDestinationRevision: true,
+        _count: { select: { hostKeys: true } },
+        access: {
+          orderBy: [{ priority: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
+          select: {
+            id: true,
+            bindingRevision: true,
+            secret: { select: { id: true, name: true, expiresAt: true } },
+            sudoSecret: { select: { id: true, name: true, expiresAt: true } },
+          },
+        },
+        secretDestinations: {
+          where: CONFIRMED_SSH_GRANTS,
+          select: { secretId: true, approvedRevision: true },
+        },
+      },
+    });
+    const byId = new Map(servers.map((server) => [server.id, server]));
+    const missing = serverIds.filter((id) => !byId.has(id));
+    if (missing.length > 0) {
+      throw new NotFoundException(
+        `${String(missing.length)} of the servers do not exist (any more): ${missing.join(', ')}.`,
+      );
+    }
+    const expiryAt = this.clock();
+    return serverIds.map((serverId, ordinal) => {
+      const server = byId.get(serverId);
+      if (!server) {
+        throw new Error('The servers were checked above.');
+      }
+      const id = randomUUID();
+      const approved = new Set(
+        server.secretDestinations
+          .filter((grant) => grant.approvedRevision === server.sshDestinationRevision)
+          .map((grant) => grant.secretId),
+      );
+      let expired: SecretExpiredException | undefined;
+      let access: (typeof server.access)[number] | undefined;
+      for (const entry of server.access) {
+        const { secret, sudoSecret } = entry;
+        if (!approved.has(secret.id) || (sudoSecret !== null && !approved.has(sudoSecret.id))) {
+          continue;
+        }
+        const blocked = [secret, sudoSecret].find(
+          (candidate) => candidate !== null && isExpired(candidate.expiresAt, expiryAt),
+        );
+        if (blocked?.expiresAt) {
+          expired ??= new SecretExpiredException({ ...blocked, expiresAt: blocked.expiresAt });
+          continue;
+        }
+        access = entry;
+        break;
+      }
+      const unusable =
+        server._count.hostKeys === 0
+          ? ({
+              code: 'host_key_not_pinned',
+              message: 'No host key is pinned for this server: scan it and confirm the key first.',
+            } as const)
+          : server.access.length === 0
+            ? ({
+                code: 'no_access_entry',
+                message: 'This server has no way to log in: add an access entry first.',
+              } as const)
+            : access === undefined
+              ? expired
+                ? { code: expired.apiCode, message: expired.message }
+                : {
+                    code: 'secret_destination_unapproved',
+                    message:
+                      'No access entry of this server has secrets approved for it as it is now: a person who manages secrets has to approve them first.',
+                  }
+              : null;
+      return {
+        id,
+        runId,
+        ordinal,
+        serverId,
+        serverName: server.name,
+        // The runner connects only while the server is still this destination (ADR 0051): a run that was made for a
+        // server is never carried to another machine that the server was changed to meanwhile.
+        sshDestinationRevision: server.sshDestinationRevision,
+        accessId: unusable ? null : (access?.id ?? null),
+        accessBindingRevision: unusable ? null : (access?.bindingRevision ?? null),
+        state: !unusable ? 'pending' : unusable.code === 'secret_expired' ? 'failed' : 'skipped',
+        stepId: `sw-${id}`,
+        errorCode: unusable?.code ?? null,
+        errorMessage: unusable?.message ?? null,
+        finishedAt: unusable ? now : null,
+        stdoutTail: NO_BYTES(),
+        stderrTail: NO_BYTES(),
+      };
+    });
   }
 
   /**
@@ -604,7 +669,14 @@ export class CommandRunsService {
       }
       const running = await tx.commandRunTarget.count({ where: { runId: id, state: 'running' } });
       const cancelled = await tx.commandRunTarget.updateMany({
-        where: { runId: id, state: 'pending' },
+        where: {
+          runId: id,
+          state: 'pending',
+          launched: false,
+          launchAttemptedAt: null,
+          startedAt: null,
+          lastContactAt: null,
+        },
         data: {
           state: 'cancelled',
           finishedAt: now,

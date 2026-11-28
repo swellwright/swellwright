@@ -17,6 +17,8 @@ import { ConfigSchemaFileSchema } from '@swellwright/plugin-api';
 
 import { ArtifactHost } from '../artifacts/test-host.js';
 import { testCatalogue, type TestCatalogue } from '../artifacts/test-catalogue.js';
+import { AuditService } from '../audit/audit.service.js';
+import { CommandRunner } from '../commands/command-runner.service.js';
 import {
   createGate,
   Harness,
@@ -25,6 +27,7 @@ import {
   standardPrograms,
   targetOf,
 } from '../commands/commands-test-support.js';
+import { VaultSealedException } from '../http.js';
 import { PluginBroker, PluginBrokerError } from '../plugins/broker.js';
 import { FakeHost } from '../servers/ssh-test-support.js';
 import { SshService } from '../servers/ssh.service.js';
@@ -35,6 +38,25 @@ import { VaultService } from './vault.service.js';
 const DAY = 86_400_000;
 const T0 = Date.parse('2031-03-01T12:00:00.000Z');
 const at = (ms: number): string => new Date(ms).toISOString();
+
+it('returns 423 from a sealed vault before it checks a bound destination', async () => {
+  // A sealed vault does not need a database at all.
+  const vault = new VaultService(
+    undefined,
+    new AuditService(undefined),
+    { memoryKib: 32, passes: 1, parallelism: 1 },
+    Date.now,
+  );
+  let checked = false;
+  await assert.rejects(
+    vault.takeBound({ kind: 'server_access', id: 'sample' }, undefined, () => {
+      checked = true;
+      throw new Error('binding must not run while sealed');
+    }),
+    (error: unknown) => error instanceof VaultSealedException && error.getStatus() === 423,
+  );
+  assert.equal(checked, false);
+});
 
 describe('the rule of expiry', () => {
   it('counts the moment of the expiry itself as expired, and nothing before it', () => {
@@ -163,6 +185,7 @@ describe('an expired secret is refused by everything that uses it', { skip: !dat
     });
     heard.push(JSON.stringify(reply.body));
     assert.equal(reply.status, 201, JSON.stringify(reply.body));
+    await h.approve(serverId);
     return ServerAccessSchema.parse(reply.body).id;
   };
 
@@ -396,6 +419,12 @@ describe('an expired secret is refused by everything that uses it', { skip: !dat
       assert.equal(refused.state, 'failed');
       assert.equal(refused.errorCode, 'secret_expired');
       assert.match(refused.errorMessage ?? '', /"run login"/u);
+      assert.equal(refused.startedAt, null);
+      const binding = await h.instance.isolated.database.client.commandRunTarget.findUniqueOrThrow({
+        where: { id: refused.id },
+        select: { accessId: true, accessBindingRevision: true },
+      });
+      assert.deepEqual(binding, { accessId: null, accessBindingRevision: null });
       assert.equal(refused.stdout.storedBytes, 0);
       assert.equal(
         host.launches.created,
@@ -415,6 +444,60 @@ describe('an expired secret is refused by everything that uses it', { skip: !dat
       const done = await h.finished(run.id);
       assert.equal(done.state, 'succeeded');
       assert.equal(targetOf(done).stdout.tail, 'hello\n');
+    });
+
+    it('uses the vault clock and excludes a sudo secret that expires exactly at enqueue', async () => {
+      const host = await h.host(standardPrograms());
+      const id = await h.server(host, { access: false });
+      const sudo = await make('run boundary sudo', 'ssh_password', LOGIN, at(T0));
+      const first = await addAccess(id, 'runner', h.secrets.login, 1);
+      assert.equal(
+        (
+          await owner().call('PATCH', `/servers/${id}/access/${first}`, {
+            sudoSecretId: sudo.id,
+          })
+        ).status,
+        200,
+      );
+      const next = await addAccess(id, 'runner', h.secrets.login, 2);
+      const run = await h.createRun(h.operator, h.inline([id], '# fake:hello\n'));
+      const done = await h.finished(run.id);
+      assert.equal(done.state, 'succeeded');
+      const row = await h.instance.isolated.database.client.commandRunTarget.findUniqueOrThrow({
+        where: { id: targetOf(done).id },
+        select: { accessId: true },
+      });
+      assert.equal(row.accessId, next);
+    });
+
+    it('does not switch accounts when the selected login expires after enqueue but before launch', async (t) => {
+      const host = await h.host(standardPrograms());
+      const id = await h.server(host, { access: false });
+      const soon = await make('queued run login', 'ssh_password', LOGIN, at(T0 + 1));
+      const chosen = await addAccess(id, 'runner', soon.id, 1);
+      await addAccess(id, 'runner', h.secrets.login, 2);
+      const runner = h.instance.app.get(CommandRunner);
+      t.mock.method(runner, 'kick', () => undefined, { times: 1 });
+      const run = await h.createRun(h.operator, h.inline([id], '# fake:hello\n'));
+      try {
+        const pending = targetOf(run);
+        assert.equal(pending.state, 'pending');
+        const row = await h.instance.isolated.database.client.commandRunTarget.findUniqueOrThrow({
+          where: { id: pending.id },
+          select: { accessId: true },
+        });
+        assert.equal(row.accessId, chosen);
+        setClock(T0 + 1);
+        runner.kick(run.id);
+        const target = targetOf(await h.finished(run.id));
+        assert.equal(target.state, 'failed');
+        assert.equal(target.errorCode, 'secret_expired');
+        assert.match(target.errorMessage ?? '', /"queued run login"/u);
+        assert.equal(host.server.connections, 0);
+        assert.equal(host.launches.created, 0);
+      } finally {
+        setClock(T0);
+      }
     });
 
     it('does not stop a script that has started when the secret expires while it runs', async () => {
@@ -475,7 +558,22 @@ describe('an expired secret is refused by everything that uses it', { skip: !dat
         id: '0192a3b4-c5d6-7e8f-9a0b-1c2d3e4f5a6c',
       } as const;
       const refuse = () =>
-        assert.rejects(vault.readForServer(secret.id, 'ssh_password', consumer), /expired/u);
+        assert.rejects(
+          vault.takeBound(consumer, undefined, () =>
+            Promise.resolve({
+              context: null,
+              secrets: [
+                {
+                  id: secret.id,
+                  types: ['ssh_password'] as const,
+                  missing: 'gone',
+                  wrongKind: () => 'wrong kind',
+                },
+              ],
+            }),
+          ),
+          /expired/u,
+        );
 
       for (let n = 0; n < 5; n += 1) {
         await refuse();

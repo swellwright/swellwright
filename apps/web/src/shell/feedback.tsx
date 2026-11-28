@@ -33,22 +33,32 @@ export function confirmAction({
   message,
   confirmLabel,
   cancelLabel,
+  closeLabel,
+  returnFocus,
   danger = true,
   onConfirm,
+  onClose,
 }: {
   title: string;
   message: ReactNode;
   confirmLabel: string;
   cancelLabel: string;
+  closeLabel?: string;
+  /** Opt out only when the caller restores focus to its own action after the dialog closes. */
+  returnFocus?: boolean;
   danger?: boolean;
   onConfirm: () => void;
-}): void {
-  modals.openConfirmModal({
+  onClose?: () => void;
+}): string {
+  return modals.openConfirmModal({
     title,
     // The panel hands the text over as it is, so it is drawn at the body size; wrapping it would shrink it.
     children: message,
     labels: { confirm: confirmLabel, cancel: cancelLabel },
     centered: true,
+    ...(returnFocus === undefined ? {} : { returnFocus }),
+    ...(closeLabel === undefined ? {} : { closeButtonProps: { 'aria-label': closeLabel } }),
+    ...(onClose === undefined ? {} : { onClose }),
     cancelProps: { variant: 'subtle' },
     confirmProps: { color: danger ? 'red' : 'teal', variant: 'soft' },
     // Bound to the session that opened the dialog: confirmed after that session ended, it does nothing.

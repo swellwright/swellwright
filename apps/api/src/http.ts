@@ -162,6 +162,41 @@ export class SecretExpiredException extends CodedHttpException {
   }
 }
 
+/**
+ * 409 `secret_destination_unapproved`: nobody who manages secrets approved sending this secret to this recipient as
+ * it is now, so it is not decrypted (ADR 0051). It names the secret by id, the purpose and why (`missing`, `stale`).
+ */
+export class SecretDestinationUnapprovedException extends CodedHttpException {
+  constructor(
+    readonly refusal: {
+      readonly secretId: string;
+      readonly purpose: string;
+      readonly reason: 'missing' | 'stale';
+      readonly serverId?: string;
+      readonly role?: 'login' | 'sudo';
+    },
+  ) {
+    super(
+      409,
+      'secret_destination_unapproved',
+      refusal.reason === 'stale'
+        ? `The ${refusal.role === 'sudo' ? 'sudo ' : ''}secret was approved for this server before its address, port or host keys changed. A person who manages secrets has to approve it again; nothing was sent.`
+        : `Nobody who manages secrets approved sending this ${refusal.role === 'sudo' ? 'sudo ' : ''}secret to this server. Ask for the approval; nothing was sent.`,
+      refusal,
+    );
+  }
+}
+
+/**
+ * 409 `destination_changed`: the server or the panel connection that a request or an operation was prepared for is not
+ * the one that is there now (ADR 0051). Nothing was sent and nothing was changed.
+ */
+export class DestinationChangedException extends CodedHttpException {
+  constructor(message: string, details?: Record<string, unknown>) {
+    super(409, 'destination_changed', message, details);
+  }
+}
+
 /** 429 with a `Retry-After` header. */
 export class RateLimitedException extends HttpException {
   constructor(

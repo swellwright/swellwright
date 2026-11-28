@@ -7,7 +7,13 @@
 import { createHash } from 'node:crypto';
 
 import type { SshConnection } from './connection.js';
-import { SshAbortError, SshInputError, SshStepError, redact } from './errors.js';
+import {
+  SshAbortError,
+  SshInputError,
+  SshStepError,
+  SshStepLaunchRefusedError,
+  redact,
+} from './errors.js';
 import {
   assertEnvName,
   assertNoNul,
@@ -109,6 +115,26 @@ function resultOf(stdout: string): string | undefined {
   return matches.at(-1)?.[1];
 }
 
+interface StepIdentityOptions {
+  /** If supplied, the remote operation refuses a missing or different script hash. */
+  expectedScriptSha256?: string;
+}
+
+function identityArg(expected: string | undefined): string {
+  if (expected === undefined) return '';
+  if (expected.length !== 64 || /[^0-9a-f]/u.test(expected)) {
+    throw new SshInputError('Expected a SHA-256 script hash.');
+  }
+  return ` ${shellQuote(expected)}`;
+}
+
+function stepConflict(id: string): SshStepError {
+  return new SshStepError(
+    'ssh_step_conflict',
+    `The script identity of step "${id}" could not be confirmed.`,
+  );
+}
+
 function snippet(text: string, secrets: readonly (string | undefined)[]): string {
   const clean = redact(text.trim(), secrets).replace(/\s+/gu, ' ');
   return clean.length > 300 ? `${clean.slice(0, 300)}...` : clean;
@@ -128,6 +154,8 @@ function snippet(text: string, secrets: readonly (string | undefined)[]): string
 export async function startDetachedStep(
   connection: SshConnection,
   spec: DetachedStepSpec,
+  /** Called after local validation and before dispatch; rejection prevents the launch. */
+  beforeDispatch?: () => Promise<void>,
 ): Promise<StepStatus> {
   assertStepId(spec.id);
   if (spec.script.length === 0) throw new SshInputError('A step script must not be empty.');
@@ -186,13 +214,20 @@ export async function startDetachedStep(
     'utf8',
   );
   const command = `sh -c ${shellQuote(LAUNCH_SCRIPT)} swellwright-launch ${baseWord} ${shellQuote(spec.id)} ${shellQuote(scriptSha)} ${spec.sudo === undefined ? '0' : '1'}`;
+  if (beforeDispatch !== undefined) await beforeDispatch();
   const result = await connection.exec(command, {
     stdin: payload,
     timeoutMs: CONTROL_EXEC_TIMEOUT_MS,
   });
 
   const outcome = resultOf(result.stdout);
-  if (result.code !== 0 || outcome === undefined) {
+  if (outcome === 'refused' && result.code !== null && [64, 65, 66, 67, 68].includes(result.code)) {
+    // This token is emitted only on pre-spawn rejection. A nonzero exit on its own proves nothing.
+    throw new SshStepLaunchRefusedError(
+      `The launcher refused step "${spec.id}" before starting a process: ${snippet(result.stderr, [password, ...secretEntries.map(([, value]) => value)])}`,
+    );
+  }
+  if (result.code !== 0 || outcome === undefined || outcome === 'refused') {
     throw new SshStepError(
       'ssh_step_failed',
       `The step "${spec.id}" could not be started (exit ${String(result.code)}): ${snippet(result.stderr, [password])}`,
@@ -210,18 +245,25 @@ export async function startDetachedStep(
       `A step "${spec.id}" exists on the server but was never fully created; remove it (removeStep) or choose another id.`,
     );
   }
-  return getStepStatus(connection, spec.id, baseDir);
+  if (outcome !== 'started' && outcome !== 'attached') {
+    throw new SshStepError('ssh_step_failed', 'The launch acknowledgement was not understood.');
+  }
+  return getStepStatus(connection, spec.id, baseDir, scriptSha);
 }
 
-/** Reports a step. Throws `SshStepError` (`ssh_step_not_found`) when no such step exists in `baseDir`. */
+/**
+ * Reports a step. Throws `ssh_step_not_found` when no such step exists.
+ * With an expected script hash, a missing or different hash reports `unknown` without output sizes or cleanup.
+ */
 export async function getStepStatus(
   connection: SshConnection,
   id: string,
   baseDir?: string,
+  expectedScriptSha?: string,
 ): Promise<StepStatus> {
   assertStepId(id);
   const base = stepBaseDir(connection, baseDir);
-  const command = `sh -c ${shellQuote(STATUS_SCRIPT)} swellwright-status ${remoteDirWord(base)} ${shellQuote(id)}`;
+  const command = `sh -c ${shellQuote(STATUS_SCRIPT)} swellwright-status ${remoteDirWord(base)} ${shellQuote(id)}${identityArg(expectedScriptSha)}`;
   const result = await connection.exec(command, { timeoutMs: CONTROL_EXEC_TIMEOUT_MS });
   if (result.code !== 0) {
     throw new SshStepError(
@@ -261,7 +303,7 @@ function nonEmpty(value: string | undefined): string | null {
   return value === undefined || value.length === 0 ? null : value;
 }
 
-export interface ReadStepOutputOptions {
+export interface ReadStepOutputOptions extends StepIdentityOptions {
   stream: StepStream;
   /** Byte offset to continue from (0 for the beginning). The `nextOffset` of the previous read. */
   fromOffset: number;
@@ -297,7 +339,7 @@ export async function readStepOutput(
   }
   const base = stepBaseDir(connection, options.baseDir);
   const file = options.stream === 'stdout' ? 'out' : 'err';
-  const command = `sh -c ${shellQuote(READ_SCRIPT)} swellwright-read ${remoteDirWord(base)} ${shellQuote(id)} ${file} ${String(options.fromOffset)} ${String(maxBytes)}`;
+  const command = `sh -c ${shellQuote(READ_SCRIPT)} swellwright-read ${remoteDirWord(base)} ${shellQuote(id)} ${file} ${String(options.fromOffset)} ${String(maxBytes)}${identityArg(options.expectedScriptSha256)}`;
   const result = await connection.execRaw(command, {
     timeoutMs: CONTROL_EXEC_TIMEOUT_MS,
     maxOutputBytes: maxBytes + 1024,
@@ -312,6 +354,7 @@ export async function readStepOutput(
   const header = newline < 0 ? '' : result.stdout.toString('latin1', 0, newline);
   if (header === 'SWO notfound')
     throw new SshStepError('ssh_step_not_found', `No step "${id}" in ${base}.`);
+  if (header === 'SWO mismatch') throw stepConflict(id);
   const match = /^SWO ([01]) (\d+) (\d+)$/u.exec(header);
   if (match === null)
     throw new SshStepError('ssh_step_failed', `The output of step "${id}" was not understood.`);
@@ -329,7 +372,7 @@ export async function readStepOutput(
   return { data, nextOffset, eof: finished && nextOffset >= size };
 }
 
-export interface WaitForStepOptions {
+export interface WaitForStepOptions extends StepIdentityOptions {
   /** Pause between polls. Default 1000. */
   pollMs?: number;
   /** Called with every chunk of output, in order per stream. Return a promise to apply backpressure. */
@@ -370,6 +413,7 @@ function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
  * status (`exited`, or `lost` when the process vanished without an exit marker). All output written before the
  * step was seen finished has been delivered when it returns. If the connection drops it rejects; connect again and
  * call it again with `fromOffsets` set from the last chunk to continue without repeats.
+ * With an expected script hash, an `unknown` step is only polled, never read.
  */
 export async function waitForStep(
   connection: SshConnection,
@@ -391,6 +435,9 @@ export async function waitForStep(
         fromOffset: offsets[stream],
         ...(options.chunkBytes === undefined ? {} : { maxBytes: options.chunkBytes }),
         ...(options.baseDir === undefined ? {} : { baseDir: options.baseDir }),
+        ...(options.expectedScriptSha256 === undefined
+          ? {}
+          : { expectedScriptSha256: options.expectedScriptSha256 }),
       });
       if (slice.data.length === 0) return;
       const offset = offsets[stream];
@@ -403,10 +450,25 @@ export async function waitForStep(
   for (;;) {
     if (options.signal?.aborted === true) throw new SshAbortError();
     // The status is read first: if the step is over, everything it wrote is already in the files.
-    const status = await getStepStatus(connection, id, options.baseDir);
-    await drain('stdout');
-    await drain('stderr');
-    if (status.state === 'exited' || status.state === 'lost') return status;
+    const status = await getStepStatus(
+      connection,
+      id,
+      options.baseDir,
+      options.expectedScriptSha256,
+    );
+    const expected = options.expectedScriptSha256;
+    if (
+      expected !== undefined &&
+      status.scriptSha256 !== expected &&
+      (status.state !== 'unknown' || status.scriptSha256 !== '')
+    ) {
+      throw stepConflict(id);
+    }
+    if (expected === undefined || status.state !== 'unknown') {
+      await drain('stdout');
+      await drain('stderr');
+      if (status.state === 'exited' || status.state === 'lost') return status;
+    }
     if (status.state === 'unknown') {
       unknownSince ??= Date.now();
       if (Date.now() - unknownSince > unknownGraceMs) {
@@ -419,7 +481,7 @@ export async function waitForStep(
   }
 }
 
-export interface CancelStepOptions {
+export interface CancelStepOptions extends StepIdentityOptions {
   baseDir?: string;
   /** Needed to stop a step that runs as root when the SSH user is not root. */
   sudo?: SudoOptions;
@@ -435,15 +497,16 @@ export async function cancelStep(
   connection: SshConnection,
   id: string,
   options: CancelStepOptions = {},
-): Promise<void> {
+): Promise<'cancelled' | 'finished'> {
   assertStepId(id);
   const base = stepBaseDir(connection, options.baseDir);
   const graceMs = options.graceMs ?? DEFAULT_CANCEL_GRACE_MS;
   if (!Number.isFinite(graceMs) || graceMs < 0)
     throw new SshInputError('graceMs must be a non-negative number.');
   const ticks = Math.ceil(graceMs / 200);
+  const expected = identityArg(options.expectedScriptSha256);
   const baseWord = await sudoBaseWord(connection, base, options.sudo);
-  const command = `sh -c ${shellQuote(CANCEL_SCRIPT)} swellwright-cancel ${baseWord} ${shellQuote(id)} ${String(ticks)}`;
+  const command = `sh -c ${shellQuote(CANCEL_SCRIPT)} swellwright-cancel ${baseWord} ${shellQuote(id)} ${String(ticks)}${expected}`;
   const result = await connection.exec(command, {
     timeoutMs: graceMs + 30_000,
     ...(options.sudo === undefined ? {} : { sudo: options.sudo }),
@@ -457,15 +520,23 @@ export async function cancelStep(
   }
   if (outcome === 'notfound')
     throw new SshStepError('ssh_step_not_found', `No step "${id}" in ${base}.`);
+  if (outcome === 'mismatch') throw stepConflict(id);
   if (outcome === 'denied') {
     throw new SshStepError(
       'ssh_step_failed',
-      `Step "${id}" runs as another user; pass sudo to cancel it.`,
+      `Step "${id}" could not be confirmed stopped; check whether the login or sudo can stop it.`,
     );
   }
+  if (outcome !== 'cancelled' && outcome !== 'finished') {
+    throw new SshStepError(
+      'ssh_step_failed',
+      'The cancellation acknowledgement was not understood.',
+    );
+  }
+  return outcome;
 }
 
-export interface RemoveStepOptions {
+export interface RemoveStepOptions extends StepIdentityOptions {
   baseDir?: string;
   sudo?: SudoOptions;
   /** Remove even if the step is still running (it is not stopped: use `cancelStep` first). */
@@ -480,8 +551,9 @@ export async function removeStep(
 ): Promise<boolean> {
   assertStepId(id);
   const base = stepBaseDir(connection, options.baseDir);
+  const expected = identityArg(options.expectedScriptSha256);
   const baseWord = await sudoBaseWord(connection, base, options.sudo);
-  const command = `sh -c ${shellQuote(REMOVE_SCRIPT)} swellwright-remove ${baseWord} ${shellQuote(id)} ${options.force === true ? '1' : '0'}`;
+  const command = `sh -c ${shellQuote(REMOVE_SCRIPT)} swellwright-remove ${baseWord} ${shellQuote(id)} ${options.force === true ? '1' : '0'}${expected}`;
   const result = await connection.exec(command, {
     timeoutMs: CONTROL_EXEC_TIMEOUT_MS,
     ...(options.sudo === undefined ? {} : { sudo: options.sudo }),
@@ -493,10 +565,11 @@ export async function removeStep(
       `Step "${id}" could not be removed: ${snippet(result.stderr, [options.sudo?.password])}`,
     );
   }
+  if (outcome === 'mismatch') throw stepConflict(id);
   return outcome === 'removed';
 }
 
-export interface RemoveStepSecretsOptions {
+export interface RemoveStepSecretsOptions extends StepIdentityOptions {
   baseDir?: string;
   /** Needed to remove the secrets of a step that runs as root when the SSH user is not root. */
   sudo?: SudoOptions;
@@ -514,8 +587,9 @@ export async function removeStepSecrets(
 ): Promise<boolean> {
   assertStepId(id);
   const base = stepBaseDir(connection, options.baseDir);
+  const expected = identityArg(options.expectedScriptSha256);
   const baseWord = await sudoBaseWord(connection, base, options.sudo);
-  const command = `sh -c ${shellQuote(SECRETS_REMOVE_SCRIPT)} swellwright-rmsecrets ${baseWord} ${shellQuote(id)}`;
+  const command = `sh -c ${shellQuote(SECRETS_REMOVE_SCRIPT)} swellwright-rmsecrets ${baseWord} ${shellQuote(id)}${expected}`;
   const result = await connection.exec(command, {
     timeoutMs: CONTROL_EXEC_TIMEOUT_MS,
     ...(options.sudo === undefined ? {} : { sudo: options.sudo }),
@@ -527,5 +601,6 @@ export async function removeStepSecrets(
       `The secrets of step "${id}" could not be removed: ${snippet(result.stderr, [options.sudo?.password])}`,
     );
   }
+  if (outcome === 'mismatch') throw stepConflict(id);
   return outcome === 'removed';
 }

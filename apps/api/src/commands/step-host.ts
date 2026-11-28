@@ -161,7 +161,13 @@ export class StepHost {
       channel.on('data', (chunk: Buffer) => chunks.push(chunk));
       channel.on('end', () => {
         const stdin = Buffer.concat(chunks);
-        const reply = (text: string | Buffer, code = 0, toStderr = false): void => {
+        const reply = (
+          text: string | Buffer,
+          code = 0,
+          toStderr = false,
+          stderr?: string,
+        ): void => {
+          if (stderr !== undefined) channel.stderr.write(stderr);
           (toStderr ? channel.stderr : channel).write(text);
           channel.exit(code);
           channel.end();
@@ -198,7 +204,7 @@ export class StepHost {
     command: string,
     stdin: Buffer,
     options: StepHostOptions,
-    reply: (text: string | Buffer, code?: number, toStderr?: boolean) => void,
+    reply: (text: string | Buffer, code?: number, toStderr?: boolean, stderr?: string) => void,
   ): Promise<void> {
     this.commands.push(command);
     let inner = command;
@@ -296,7 +302,7 @@ export class StepHost {
     args: string[],
     input: Buffer,
     options: StepHostOptions,
-    reply: (text: string | Buffer, code?: number, toStderr?: boolean) => void,
+    reply: (text: string | Buffer, code?: number, toStderr?: boolean, stderr?: string) => void,
   ): Promise<void> {
     const [base = '', id = '', sha = '', useSudo = '0'] = args;
     const key = `${base}/${id}`;
@@ -306,7 +312,7 @@ export class StepHost {
       this.launchesWaiting -= 1;
     }
     if (options.launchFailure !== undefined) {
-      reply(`swellwright: ${options.launchFailure}\n`, 69, true);
+      reply('SWRESULT refused\n', 67, false, `swellwright: ${options.launchFailure}\n`);
       return;
     }
     const existing = this.steps.get(key);
@@ -434,10 +440,14 @@ export class StepHost {
   }
 
   private status(args: string[], reply: (text: string) => void): void {
-    const [base = '', id = ''] = args;
+    const [base = '', id = '', expected] = args;
     const step = this.steps.get(`${base}/${id}`);
     if (!step) {
       reply('state=notfound\n');
+      return;
+    }
+    if (expected !== undefined && step.sha !== expected) {
+      reply(`state=unknown\nsha=${step.sha}\n`);
       return;
     }
     if (step.lost && !step.root) {
@@ -450,10 +460,14 @@ export class StepHost {
   }
 
   private read(args: string[], reply: (text: string | Buffer) => void): void {
-    const [base = '', id = '', file = 'out', from = '0', max = '0'] = args;
+    const [base = '', id = '', file = 'out', from = '0', max = '0', expected] = args;
     const step = this.steps.get(`${base}/${id}`);
     if (!step) {
       reply('SWO notfound\n');
+      return;
+    }
+    if (expected !== undefined && step.sha !== expected) {
+      reply('SWO mismatch\n');
       return;
     }
     const data = file === 'out' ? step.stdout : step.stderr;
@@ -472,10 +486,14 @@ export class StepHost {
   }
 
   private async cancel(args: string[], reply: (text: string) => void): Promise<void> {
-    const [base = '', id = ''] = args;
+    const [base = '', id = '', , expected] = args;
     const step = this.steps.get(`${base}/${id}`);
     if (!step) {
       reply('SWRESULT notfound\n');
+      return;
+    }
+    if (expected !== undefined && step.sha !== expected) {
+      reply('SWRESULT mismatch\n');
       return;
     }
     if (step.exit !== undefined) {
@@ -495,11 +513,15 @@ export class StepHost {
   }
 
   private remove(args: string[], reply: (text: string) => void): void {
-    const [base = '', id = '', force = '0'] = args;
+    const [base = '', id = '', force = '0', expected] = args;
     const key = `${base}/${id}`;
     const step = this.steps.get(key);
     if (!step) {
       reply('SWRESULT notfound\n');
+      return;
+    }
+    if (expected !== undefined && step.sha !== expected) {
+      reply('SWRESULT mismatch\n');
       return;
     }
     if (step.exit === undefined && force !== '1') {
@@ -523,10 +545,14 @@ export class StepHost {
   }
 
   private sweep(args: string[], reply: (text: string) => void): void {
-    const [base = '', id = ''] = args;
+    const [base = '', id = '', expected] = args;
     const step = this.steps.get(`${base}/${id}`);
     if (!step) {
       reply('SWRESULT notfound\n');
+      return;
+    }
+    if (expected !== undefined && step.sha !== expected) {
+      reply('SWRESULT mismatch\n');
       return;
     }
     step.secrets.clear();

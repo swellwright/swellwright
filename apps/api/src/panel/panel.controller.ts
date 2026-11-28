@@ -4,6 +4,7 @@ import {
   type ConnectPanelWithTokenRequest,
   connectPanelRoute,
   connectPanelWithTokenRoute,
+  DisconnectPanelQuerySchema,
   disconnectPanelRoute,
   getPanelComputedConfigRoute,
   getPanelConfigProfileRoute,
@@ -43,6 +44,18 @@ const actorOf = (req: AuthedRequest): { id: string; name: string } => {
   return { id: user.id, name: user.username };
 };
 
+/**
+ * Saving, replacing and removing the connection decide where the stored token goes, so their routes hold `vault:manage`
+ * with a fresh second factor (ADR 0051); they change the panel connection too, so `panel:write` is needed as well.
+ */
+const requirePanelWrite = (req: AuthedRequest): void => {
+  if (!can(requireAuth(req), 'panel:write')) {
+    throw new ForbiddenException(
+      'Changing the connection to the panel needs the permission to change the panel connection as well.',
+    );
+  }
+};
+
 /** `?refresh=true`: read through the contract, since Express exposes the query read-only. */
 const wantsRefresh = (req: Request): boolean =>
   PanelReadQuerySchema.parse(req.query).refresh === 'true';
@@ -70,6 +83,7 @@ export class PanelController {
     @Body() body: ConnectPanelRequest,
     @Req() req: AuthedRequest,
   ): Promise<PanelConnectionView> {
+    requirePanelWrite(req);
     return this.panel.connect(actorOf(req), body, requestMeta(req));
   }
 
@@ -78,12 +92,7 @@ export class PanelController {
     @Body() body: ConnectPanelWithTokenRequest,
     @Req() req: AuthedRequest,
   ): Promise<PanelConnectionView> {
-    // The route holds panel:write; keeping the token in the vault is a vault permission of its own.
-    if (!can(requireAuth(req), 'vault:manage')) {
-      throw new ForbiddenException(
-        'Keeping the token in the vault needs the permission to manage secrets as well. Ask an owner to create the secret, then connect with it.',
-      );
-    }
+    requirePanelWrite(req);
     return this.panel.connectWithToken(actorOf(req), body, requestMeta(req));
   }
 
@@ -94,7 +103,9 @@ export class PanelController {
 
   @ContractRoute(disconnectPanelRoute)
   async disconnect(@Req() req: AuthedRequest): Promise<void> {
-    await this.panel.disconnect(actorOf(req), requestMeta(req));
+    requirePanelWrite(req);
+    const { expectedConnectionId } = DisconnectPanelQuerySchema.parse(req.query);
+    await this.panel.disconnect(actorOf(req), expectedConnectionId, requestMeta(req));
   }
 
   @ContractRoute(getPanelOverviewRoute)
