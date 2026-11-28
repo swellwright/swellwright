@@ -19,7 +19,12 @@ import { AuditService } from '../audit/audit.service.js';
 import { type RequestMeta, requireDatabase } from '../auth/context.js';
 import { WindowLimiter } from '../auth/rate-limit.js';
 import { type AppConfig } from '../config.js';
-import { CodedHttpException, RateLimitedException } from '../http.js';
+import {
+  CodedHttpException,
+  DestinationChangedException,
+  RateLimitedException,
+  VaultSealedException,
+} from '../http.js';
 import { CONFIG, DATABASE } from '../tokens.js';
 import { type Actor, VaultService } from '../vault/vault.service.js';
 import { PanelClients } from './clients.js';
@@ -32,7 +37,12 @@ import {
   viewOf,
 } from './connection-view.js';
 import { cacheKeyOf, PanelCache } from './panel-cache.js';
-import { lastErrorOf, panelException } from './panel-errors.js';
+import {
+  lastErrorOf,
+  panelCheckRequired,
+  panelConfirmationRequired,
+  panelConnectionChanged,
+} from './panel-errors.js';
 import { tokenExpiry } from './token-expiry.js';
 
 /** An arbitrary constant: one transaction at a time may replace or remove the connection. */
@@ -53,9 +63,10 @@ const BACKGROUND_META: Pick<RequestMeta, 'ip' | 'requestId'> = {
 
 /**
  * The connection to a Remnawave panel (ADR 0041): connecting with a token that is in the vault or one that is not yet,
- * testing it, removing it, and keeping the state current. The panel is asked first and nothing is stored when it
- * refuses. The token is read from the vault for one piece of work, never returned, never logged, never cached. Every
- * change is recorded in the audit chain in the same transaction.
+ * testing it, removing it, and keeping the state current. The saved connection is where its token may go (ADR 0051):
+ * it is saved before the token is sent anywhere, tested next, and every use of the token reads it together with the
+ * saved address. The token is read from the vault for one piece of work, never returned, never logged, never cached.
+ * Every change is recorded in the audit chain in the same transaction.
  */
 @Injectable()
 export class PanelService {
@@ -137,37 +148,46 @@ export class PanelService {
     }
   }
 
-  /** The error a failed probe is reported as; the caller decides whether it is thrown or kept. */
-  private failureOf(probe: PanelProbe): Error {
-    const error = probe.fatal;
-    if (!error) {
-      throw new Error('A probe without a fatal error has no failure.');
-    }
-    return panelException(error);
-  }
-
-  private async recordRefusal(
-    actor: Actor | null,
-    baseUrl: string,
-    probe: PanelProbe,
-    meta: RequestMeta,
-  ): Promise<void> {
-    const error = probe.fatal;
-    await this.audit.note({
-      action: 'panel.connected',
-      outcome: 'failure',
-      actor,
-      object: { type: 'panel', id: 'connection' },
-      details: {
-        base_url: baseUrl.slice(0, 200),
-        error_code: error?.code ?? null,
-        panel_version: probe.version?.version.slice(0, 64) ?? null,
+  /**
+   * The saved connection must be the one the person saw (ADR 0051): `expected` is its id, or null when they saw none.
+   * Takes the lock of the connection before any write or audit lock, and returns what is saved. The vault lock,
+   * when needed (to save a new token), is already held.
+   */
+  private async lockAndCompare(
+    tx: Prisma.TransactionClient,
+    expected: string | null,
+  ): Promise<{
+    id: string;
+    baseUrl: string;
+    trustedCa: string | null;
+    tokenSecretId: string;
+    bindingSource: string;
+  } | null> {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${PANEL_LOCK_KEY})`;
+    const current = await tx.panelConnection.findFirst({
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        baseUrl: true,
+        trustedCa: true,
+        tokenSecretId: true,
+        bindingSource: true,
       },
-      meta,
     });
+    if ((current?.id ?? null) !== expected) {
+      throw new DestinationChangedException(
+        'The connection to the panel was changed meanwhile. Look at it again before you change it.',
+        { expectedConnectionId: expected, connectionId: current?.id ?? null },
+      );
+    }
+    return current;
   }
 
-  /** Connects with a token that is in the vault already. */
+  /**
+   * Saves the connection with a token that is in the vault already (ADR 0051): the address, the authority and the token
+   * are saved together before the token goes anywhere, and the saved connection is then tested. Saving the same
+   * confirmed connection again changes nothing; explicitly saving a migrated connection confirms it.
+   */
   async connect(
     actor: Actor,
     request: ConnectPanelRequest,
@@ -176,34 +196,41 @@ export class PanelService {
     this.limit(actor);
     const baseUrl = this.clients.check(request.baseUrl);
     const trustedCa = this.checkCa(request.trustedCa);
-    const secret = await this.db.secret.findUnique({
-      where: { id: request.tokenSecretId },
-      select: { id: true, type: true, name: true },
+    const saved = await this.db.$transaction(async (tx) => {
+      const current = await this.lockAndCompare(tx, request.expectedConnectionId);
+      const secret = await tx.secret.findUnique({
+        where: { id: request.tokenSecretId },
+        select: { id: true, type: true, name: true },
+      });
+      if (!secret) {
+        throw new NotFoundException('There is no such secret.');
+      }
+      if (secret.type !== 'panel_token') {
+        throw new ConflictException(
+          `The secret "${secret.name}" is not of the kind "panel_token". Choose a secret that holds the API token of the panel.`,
+        );
+      }
+      if (
+        current?.bindingSource === 'confirmed' &&
+        current.baseUrl === baseUrl &&
+        current.trustedCa === trustedCa &&
+        current.tokenSecretId === secret.id
+      ) {
+        return { row: null };
+      }
+      return {
+        row: await this.replace(tx, actor, meta, { baseUrl, trustedCa, secretId: secret.id }),
+      };
     });
-    if (!secret) {
-      throw new NotFoundException('There is no such secret.');
+    if (!saved.row) {
+      return this.get();
     }
-    if (secret.type !== 'panel_token') {
-      throw new ConflictException(
-        `The secret "${secret.name}" is not of the kind "panel_token". Choose a secret that holds the API token of the panel.`,
-      );
-    }
-    const token = await this.vault.readForPanel(secret.id);
-    const probe = await this.ask(baseUrl, token, trustedCa);
-    if (probe.fatal) {
-      await this.recordRefusal(actor, baseUrl, probe, meta);
-      throw this.failureOf(probe);
-    }
-    const row = await this.db.$transaction(async (tx) =>
-      this.replace(tx, actor, meta, { baseUrl, trustedCa, secretId: secret.id, token, probe }),
-    );
-    this.afterConnect(row, probe);
-    return viewOf(row, new Date());
+    return this.afterSave(actor, saved.row, meta);
   }
 
   /**
-   * Connects with a token that is not in the vault yet. The panel is asked with it first; only when it answers is the
-   * token sealed into the vault and the connection saved, in one transaction.
+   * Saves the connection with a token that is not in the vault yet: the token is sealed into the vault and the
+   * connection saved with it in one transaction, then the saved connection is tested (ADR 0051).
    */
   async connectWithToken(
     actor: Actor,
@@ -213,13 +240,6 @@ export class PanelService {
     this.limit(actor);
     const baseUrl = this.clients.check(request.baseUrl);
     const trustedCa = this.checkCa(request.trustedCa);
-    // Better a 423 now than a token that was tried and cannot be kept.
-    this.vault.requireOpen();
-    const probe = await this.ask(baseUrl, request.token, trustedCa);
-    if (probe.fatal) {
-      await this.recordRefusal(actor, baseUrl, probe, meta);
-      throw this.failureOf(probe);
-    }
     const saved: { row?: ConnectionRow } = {};
     await this.vault.createWithin(
       actor,
@@ -230,19 +250,22 @@ export class PanelService {
           baseUrl,
           trustedCa,
           secretId: secret.id,
-          token: request.token,
-          probe,
         });
+      },
+      async (tx) => {
+        await this.lockAndCompare(tx, request.expectedConnectionId);
       },
     );
     if (!saved.row) {
       throw new Error('The connection was not saved.');
     }
-    this.afterConnect(saved.row, probe);
-    return viewOf(saved.row, new Date());
+    return this.afterSave(actor, saved.row, meta);
   }
 
-  /** Replaces the one connection (inside the transaction the caller has) and records it. */
+  /**
+   * Replaces the one connection (inside the transaction the caller has, which holds the lock of the connection) and
+   * records it. The new connection is `pending_check`: nothing was asked of the panel yet.
+   */
   private async replace(
     tx: Prisma.TransactionClient,
     actor: Actor,
@@ -251,29 +274,24 @@ export class PanelService {
       baseUrl: string;
       trustedCa: string | null;
       secretId: string;
-      token: string;
-      probe: PanelProbe;
     },
   ): Promise<ConnectionRow> {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${PANEL_LOCK_KEY})`;
-    const now = new Date();
-    const assessment = assessProbe(input.probe);
-    const capabilities = capabilitiesOf(input.probe, now);
-    const previous = await tx.panelConnection.deleteMany();
+    const previous = await tx.panelConnection.findMany({ select: { id: true } });
+    await tx.panelConnection.deleteMany();
     const row = await tx.panelConnection.create({
       data: {
         baseUrl: input.baseUrl,
         tokenSecretId: input.secretId,
-        state: assessment.state,
-        panelVersion: input.probe.version?.version.slice(0, 64) ?? null,
-        capabilities:
-          capabilities === null ? Prisma.JsonNull : (capabilities as Prisma.InputJsonValue),
+        state: 'pending_check',
+        panelVersion: null,
+        capabilities: Prisma.JsonNull,
         trustedCa: input.trustedCa,
-        tokenExpiresAt: tokenExpiry(input.token),
-        lastCheckedAt: now,
-        lastErrorCode: assessment.lastError?.code ?? null,
-        lastErrorMessage: assessment.lastError?.message ?? null,
+        tokenExpiresAt: null,
+        lastCheckedAt: null,
+        lastErrorCode: null,
+        lastErrorMessage: null,
         createdById: actor.id,
+        bindingSource: 'confirmed',
       },
       include: WITH_SECRET,
     });
@@ -285,10 +303,10 @@ export class PanelService {
         object: { type: 'panel', id: row.id },
         details: {
           base_url: input.baseUrl.slice(0, 200),
-          panel_version: row.panelVersion,
           state: row.state,
           secret_id: input.secretId,
-          replaced: previous.count > 0,
+          replaced: previous.length > 0,
+          replaced_id: previous[0]?.id ?? null,
           own_ca: input.trustedCa !== null,
         },
         meta,
@@ -298,11 +316,96 @@ export class PanelService {
     return row;
   }
 
-  /** What is kept from the first probe, so that the pages that open next do not ask the panel again. */
-  private afterConnect(row: ConnectionRow, probe: PanelProbe): void {
+  /**
+   * After a connection was saved: forget what was read from the one before, and test the saved one at once, so that
+   * a person sees whether it works. A sealed vault leaves it `pending_check`, to be tested when the vault is open.
+   */
+  private async afterSave(
+    actor: Actor,
+    row: ConnectionRow,
+    meta: RequestMeta,
+  ): Promise<PanelConnectionView> {
     this.cache.reset();
-    this.cache.forConnection(row.id);
-    this.seed(row.id, probe);
+    try {
+      const { updated } = await this.probeSaved(row.id, { actor, meta });
+      return viewOf(updated, new Date());
+    } catch (error) {
+      if (error instanceof VaultSealedException) {
+        return viewOf(row, new Date());
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * The token and the saved connection it belongs to, read together (ADR 0051): the caller builds its client from this
+   * row and nothing else, so the token goes only to the address it was saved with. `read` refuses a connection that
+   * has not been tested yet (409 `panel_check_required`); `probe` is the test itself. Neither can use a connection
+   * carried over without approval. A connection replaced or removed meanwhile is 409 `panel_not_connected`.
+   */
+  async admit(
+    connectionId: string,
+    purpose: 'probe' | 'read',
+  ): Promise<{ row: ConnectionRow; token: string }> {
+    const { context, values } = await this.vault.takeBound(
+      { kind: 'panel', id: connectionId },
+      undefined,
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(${PANEL_LOCK_KEY})`;
+        const row = await tx.panelConnection.findUnique({
+          where: { id: connectionId },
+          include: WITH_SECRET,
+        });
+        if (!row) {
+          throw panelConnectionChanged();
+        }
+        if (row.bindingSource !== 'confirmed') {
+          throw panelConfirmationRequired();
+        }
+        if (purpose === 'read' && row.state === 'pending_check') {
+          throw panelCheckRequired();
+        }
+        return {
+          context: row,
+          secrets: [
+            {
+              id: row.tokenSecretId,
+              types: ['panel_token'],
+              missing: 'The secret that holds the token of the panel no longer exists.',
+              wrongKind: (secret) =>
+                `The secret "${secret.name}" is not of the kind "panel_token" that a panel connection needs.`,
+            },
+          ],
+        };
+      },
+    );
+    const [token] = values;
+    if (token === undefined) {
+      throw new Error('The vault did not return the token of the panel.');
+    }
+    return { row: context, token };
+  }
+
+  /** Tests the saved connection with its own token and keeps what the panel says as its state. */
+  private async probeSaved(
+    connectionId: string,
+    audit: { actor: Actor; meta: RequestMeta } | null,
+  ): Promise<{
+    updated: ConnectionRow;
+    probe: PanelProbe;
+    assessment: Assessment;
+    before: ConnectionRow;
+  }> {
+    const { row, token } = await this.admit(connectionId, 'probe');
+    const probe = await this.ask(row.baseUrl, token, row.trustedCa);
+    const assessment = assessProbe(probe);
+    const updated = await this.save(row, probe, assessment, tokenExpiry(token), {
+      audit: audit === null ? null : { ...audit, kind: 'tested' },
+    });
+    if (!probe.fatal) {
+      this.seed(updated.id, probe);
+    }
+    return { updated, probe, assessment, before: row };
   }
 
   private seed(connectionId: string, probe: PanelProbe): void {
@@ -329,15 +432,7 @@ export class PanelService {
   async test(actor: Actor, meta: RequestMeta): Promise<PanelTestResult> {
     this.limit(actor);
     const row = await this.requireRow();
-    const token = await this.vault.readForPanel(row.tokenSecretId);
-    const probe = await this.ask(row.baseUrl, token, row.trustedCa);
-    const assessment = assessProbe(probe);
-    const updated = await this.save(row, probe, assessment, {
-      audit: { actor, meta, kind: 'tested' },
-    });
-    if (!probe.fatal) {
-      this.seed(updated.id, probe);
-    }
+    const { updated, probe, assessment } = await this.probeSaved(row.id, { actor, meta });
     return {
       ok: assessment.state === 'connected' || assessment.state === 'degraded',
       connection: viewOf(updated, new Date()),
@@ -351,23 +446,26 @@ export class PanelService {
    */
   async check(): Promise<void> {
     try {
-      const row = await this.row();
-      if (!row) {
+      const current = await this.row();
+      if (current?.bindingSource !== 'confirmed') {
         return;
       }
-      let token: string;
+      let checked: Awaited<ReturnType<PanelService['probeSaved']>>;
       try {
-        token = await this.vault.readForPanel(row.tokenSecretId);
-      } catch {
-        // Sealed vault or a token that is gone: nothing to check with, and nothing to say about the panel.
-        return;
+        checked = await this.probeSaved(current.id, null);
+      } catch (error) {
+        if (
+          error instanceof VaultSealedException ||
+          error instanceof NotFoundException ||
+          error instanceof ConflictException ||
+          (error instanceof CodedHttpException && error.apiCode === 'secret_expired')
+        ) {
+          // Sealed vault, a token that is gone or expired: nothing to check with, and nothing to say about the panel.
+          return;
+        }
+        throw error;
       }
-      const probe = await this.ask(row.baseUrl, token, row.trustedCa);
-      const assessment = assessProbe(probe);
-      const updated = await this.save(row, probe, assessment, { audit: null });
-      if (!probe.fatal) {
-        this.seed(updated.id, probe);
-      }
+      const { assessment, before: row } = checked;
       if (assessment.state !== row.state) {
         await this.noteStateChange(
           row.id,
@@ -408,6 +506,7 @@ export class PanelService {
     row: ConnectionRow,
     probe: PanelProbe,
     assessment: Assessment,
+    tokenExpiresAt: Date | null,
     options: { audit: { actor: Actor; meta: RequestMeta; kind: 'tested' } | null },
   ): Promise<ConnectionRow> {
     const now = new Date();
@@ -417,6 +516,7 @@ export class PanelService {
         where: { id: row.id },
         data: {
           state: assessment.state,
+          tokenExpiresAt,
           // A probe that could not ask (the panel is down) keeps what was known before.
           ...(probe.version === null ? {} : { panelVersion: probe.version.version.slice(0, 64) }),
           ...(capabilities === null ? {} : { capabilities }),
@@ -515,13 +615,22 @@ export class PanelService {
 
   // ---- disconnecting -----------------------------------------------------------------------------------------------
 
-  async disconnect(actor: Actor, meta: RequestMeta): Promise<void> {
+  async disconnect(actor: Actor, expectedConnectionId: string, meta: RequestMeta): Promise<void> {
     await this.db.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(${PANEL_LOCK_KEY})`;
-      const rows = await tx.panelConnection.findMany({ select: { id: true, baseUrl: true } });
+      const rows = await tx.panelConnection.findMany({
+        select: { id: true, baseUrl: true },
+        orderBy: { createdAt: 'desc' },
+      });
       const first = rows[0];
       if (!first) {
         throw new NotFoundException('No panel is connected.');
+      }
+      if (first.id !== expectedConnectionId) {
+        throw new DestinationChangedException(
+          'The connection to the panel was changed meanwhile. Look at it again before you remove it.',
+          { expectedConnectionId, connectionId: first.id },
+        );
       }
       await tx.panelConnection.deleteMany();
       await this.audit.record(

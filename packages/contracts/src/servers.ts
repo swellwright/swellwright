@@ -365,6 +365,27 @@ export const SecretRefSchema = z
   });
 export type SecretRef = z.infer<typeof SecretRefSchema>;
 
+/**
+ * What a stored secret may be sent to a server for (ADR 0051). `ssh`: the login password, the private key or the sudo
+ * password of an access entry. Later purposes come with a migration.
+ */
+export const SERVER_SECRET_PURPOSES = ['ssh'] as const;
+export const ServerSecretPurposeSchema = z
+  .enum(SERVER_SECRET_PURPOSES)
+  .meta({ id: 'ServerSecretPurpose' });
+export type ServerSecretPurpose = z.infer<typeof ServerSecretPurposeSchema>;
+
+/** A positive PostgreSQL integer: the revision of the SSH destination of a server. */
+export const DestinationRevisionSchema = z.number().int().min(1).max(2_147_483_647);
+
+export const DESTINATION_STATUSES = ['approved', 'approval_required'] as const;
+export const DestinationStatusSchema = z.enum(DESTINATION_STATUSES).meta({
+  id: 'DestinationStatus',
+  description:
+    '`approved`: a person who manages secrets approved sending this secret to the server as it is now (its address, port and pinned host keys). `approval_required`: there is no such approval, or it was given for an earlier address, port or set of keys; nothing is sent until it is given again.',
+});
+export type DestinationStatus = z.infer<typeof DestinationStatusSchema>;
+
 export const ServerAccessSchema = z
   .object({
     id: z.uuid(),
@@ -373,6 +394,12 @@ export const ServerAccessSchema = z
     secret: SecretRefSchema.describe('The password or the private key.'),
     sudoSecret: SecretRefSchema.nullable().describe(
       'The password used for `sudo`, when there is one.',
+    ),
+    loginDestinationStatus: DestinationStatusSchema.describe(
+      'Whether the login secret may be sent to this server as it is now.',
+    ),
+    sudoDestinationStatus: DestinationStatusSchema.nullable().describe(
+      'The same for the sudo secret; null when the entry has none.',
     ),
     priority: z.number().int().describe('Lower first: the order in which the entries are tried.'),
     lastVerifiedAt: z.iso
@@ -392,6 +419,9 @@ export type ServerAccess = z.infer<typeof ServerAccessSchema>;
 export const ServerViewSchema = z
   .object({
     ...ServerFieldsShape,
+    sshDestinationRevision: DestinationRevisionSchema.describe(
+      'Moves forward whenever the address, the SSH port or the set of pinned host keys changes. An approval to send a secret to the server holds for one revision only (ADR 0051).',
+    ),
     hostKeys: z.array(ServerHostKeySchema).describe('Oldest first.'),
     access: z.array(ServerAccessSchema).describe('By priority, then by age.'),
     facts: ServerFactsRecordSchema.nullable().describe('Null until facts are collected.'),
@@ -436,8 +466,16 @@ export const UpdateServerRequestSchema = z
   });
 export type UpdateServerRequest = z.infer<typeof UpdateServerRequestSchema>;
 
+const ExpectedRevision = DestinationRevisionSchema.optional().describe(
+  'The `sshDestinationRevision` the person saw. When given and the server has moved on since (another address, port or key), nothing is pinned: 409 `destination_changed`.',
+);
+
 export const PinHostKeyRequestSchema = z
-  .object({ algorithm: HostKeyAlgorithmSchema, fingerprintSha256: FingerprintSchema })
+  .object({
+    algorithm: HostKeyAlgorithmSchema,
+    fingerprintSha256: FingerprintSchema,
+    expectedRevision: ExpectedRevision,
+  })
   .meta({ id: 'PinHostKeyRequest' });
 export type PinHostKeyRequest = z.infer<typeof PinHostKeyRequestSchema>;
 
@@ -501,6 +539,9 @@ export const HostKeyScanSchema = z
   .object({
     address: z.string().describe('The address that was asked, as the inventory has it.'),
     port: z.number().int(),
+    sshDestinationRevision: DestinationRevisionSchema.describe(
+      'The revision of the server the scan was made for: pass it as `expectedRevision` when the key is accepted.',
+    ),
     algorithm: z.string(),
     fingerprintSha256: z.string(),
     status: z
@@ -524,6 +565,7 @@ export const AcceptHostKeyRequestSchema = z
       .describe(
         'Required when other keys are pinned: they are revoked in the same step (the operating system was reinstalled).',
       ),
+    expectedRevision: ExpectedRevision,
   })
   .meta({ id: 'AcceptHostKeyRequest' });
 export type AcceptHostKeyRequest = z.infer<typeof AcceptHostKeyRequestSchema>;
@@ -535,6 +577,105 @@ export const HostKeyAcceptedSchema = z
   })
   .meta({ id: 'HostKeyAccepted' });
 export type HostKeyAccepted = z.infer<typeof HostKeyAcceptedSchema>;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Where a stored secret may be sent (ADR 0051). An approval names a server, a secret and a purpose, and holds for the
+// revision of the server it was given for: a new address, SSH port or set of pinned host keys asks for it again.
+
+export const SERVER_SECRET_DESTINATION_STATES = ['approved', 'stale', 'missing'] as const;
+
+export const ServerSecretDestinationSchema = z
+  .object({
+    secret: SecretRefSchema,
+    purpose: ServerSecretPurposeSchema,
+    state: z
+      .enum(SERVER_SECRET_DESTINATION_STATES)
+      .describe(
+        '`approved`: the secret may be sent to the server as it is now. `stale`: it was approved for an earlier address, port or set of host keys. `missing`: no explicit approval exists for this secret and server.',
+      ),
+    approvedRevision: DestinationRevisionSchema.nullable().describe(
+      'The revision the approval was given for; null when there is none.',
+    ),
+    approvedAt: z.iso.datetime().nullable(),
+    approvedBy: z
+      .string()
+      .nullable()
+      .describe(
+        'The login name of the person who approved it; null when there is no approver or that user no longer exists.',
+      ),
+    source: z
+      .enum(['migration', 'confirmed'])
+      .nullable()
+      .describe(
+        '`confirmed`: a person approved it. `migration`: a legacy marker, never an approval. The upgrade itself creates no grant rows. Null when there is no record.',
+      ),
+    usedBy: z
+      .array(
+        z.object({
+          accessId: z.uuid(),
+          username: z.string(),
+          role: z.enum(['login', 'sudo']),
+        }),
+      )
+      .describe('The access entries of this server that name the secret.'),
+  })
+  .meta({ id: 'ServerSecretDestination' });
+export type ServerSecretDestination = z.infer<typeof ServerSecretDestinationSchema>;
+
+export const ServerSecretDestinationListSchema = z
+  .object({
+    serverId: z.uuid(),
+    sshDestinationRevision: DestinationRevisionSchema,
+    address: z.string().describe('Where a connection goes, as the inventory has it.'),
+    sshPort: z.number().int(),
+    hostKeys: z
+      .array(ServerHostKeySchema)
+      .describe('The pinned keys: what proves that the server is the one that was approved.'),
+    destinations: z
+      .array(ServerSecretDestinationSchema)
+      .describe(
+        'The secrets that the access entries name and the approvals that exist, current or stale, ordered by secret name.',
+      ),
+  })
+  .meta({ id: 'ServerSecretDestinationList' });
+export type ServerSecretDestinationList = z.infer<typeof ServerSecretDestinationListSchema>;
+
+export const SecretDestinationParamsSchema = z.object({
+  id: z.uuid(),
+  secretId: z.uuid(),
+  purpose: z.enum(SERVER_SECRET_PURPOSES),
+});
+
+export const ApproveSecretDestinationRequestSchema = z
+  .object({
+    expectedRevision: DestinationRevisionSchema.describe(
+      'The `sshDestinationRevision` the person checked (the address, the port and the fingerprints of the pinned keys). When the server has moved on since, nothing is approved: 409 `destination_changed`.',
+    ),
+  })
+  .meta({ id: 'ApproveSecretDestinationRequest' });
+export type ApproveSecretDestinationRequest = z.infer<typeof ApproveSecretDestinationRequestSchema>;
+
+export const RevokeSecretDestinationQuerySchema = z.object({
+  expectedRevision: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(2_147_483_647)
+    .describe(
+      'The revision of the approval to remove (as the list shows it). An approval given meanwhile for another revision is kept: 409 `destination_changed`.',
+    ),
+});
+export type RevokeSecretDestinationQuery = z.infer<typeof RevokeSecretDestinationQuerySchema>;
+
+/** The details of a `secret_destination_unapproved` error. */
+export const SecretDestinationRefusalSchema = z.object({
+  serverId: z.uuid().optional(),
+  secretId: z.uuid(),
+  purpose: z.string(),
+  role: z.enum(['login', 'sudo']).optional(),
+  reason: z.enum(['missing', 'stale']),
+});
+export type SecretDestinationRefusal = z.infer<typeof SecretDestinationRefusalSchema>;
 
 /** The codes a failed check reports as a result (the call itself answers 200). */
 export const SSH_FAILURE_CODES = [

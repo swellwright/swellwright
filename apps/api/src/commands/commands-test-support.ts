@@ -15,6 +15,7 @@ import { type CuttableProxy, startCuttableProxy } from '@swellwright/ssh/test-su
 
 import { type AppOptions } from '../app.module.js';
 import {
+  approveDestinations,
   auditEvents,
   type Client,
   codeFor,
@@ -321,8 +322,17 @@ export class Harness {
       });
       assert.equal(entry.status, 201, JSON.stringify(entry.body));
       ServerAccessSchema.parse(entry.body);
+      if (fingerprint !== null && fingerprint !== undefined) {
+        // The owner approves the secret for the server as it is now (ADR 0051).
+        await this.approve(id);
+      }
     }
     return id;
+  }
+
+  /** The owner approves every secret the access entries of the server name, for the server as it is now (ADR 0051). */
+  async approve(serverId: string): Promise<void> {
+    await approveDestinations(this.owner, serverId, () => this.stepUp(this.owner, 'owner'));
   }
 
   /** The body of an inline run (read level, so that no confirmation is needed). */

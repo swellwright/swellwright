@@ -819,6 +819,84 @@ describe('baseline checks over SSH', { skip: !databaseUrl }, () => {
   });
 });
 
+describe('baseline destination identity', { skip: !databaseUrl }, () => {
+  const h = new Harness();
+
+  before(async () => {
+    await h.open({ SW_CHECKS_POLL_MS: '25' });
+  });
+  after(async () => {
+    await h.close();
+  });
+
+  const host = () =>
+    h.host(
+      { baseline: baselineProgram({ world: () => GOOD_WORLD }) },
+      { programFor: isBaselineScript, uid: 0 },
+    );
+
+  it('does not start a queued check on an approved replacement machine', async (t) => {
+    const initial = await host();
+    const replacement = await host();
+    const serverId = await h.server(initial);
+    const profile = BaselineViewSchema.parse(
+      (await h.owner.post('/baselines', { name: 'revision fixture', source: MINI })).body,
+    );
+    const runner = h.instance.app.get(CheckRunner);
+    const deferred = t.mock.method(runner, 'enqueue', () => undefined, { times: 1 });
+    const queued = CheckRunSummarySchema.parse(
+      (await h.owner.post(`/servers/${serverId}/baseline-runs`, { baselineId: profile.id })).body,
+    );
+    assert.equal(deferred.mock.callCount(), 1);
+    assert.equal(
+      (await h.owner.call('PATCH', `/servers/${serverId}`, { sshPort: replacement.port })).status,
+      200,
+    );
+    assert.equal(
+      (
+        await h.owner.post(`/servers/${serverId}/host-keys`, {
+          algorithm: 'ssh-ed25519',
+          fingerprintSha256: replacement.fingerprint,
+        })
+      ).status,
+      201,
+    );
+    await h.approve(serverId);
+    runner.enqueue([queued.id]);
+    await runner.idle();
+    const result = CheckRunViewSchema.parse(
+      (await h.owner.get(`/baseline-runs/${queued.id}`)).body,
+    );
+    assert.equal(replacement.server.connections, 0);
+    assert.equal(initial.server.connections, 0);
+    assert.equal(result.state, 'error');
+    assert.equal(result.errorCode, 'destination_changed');
+    assert.deepEqual(result.results, []);
+  });
+
+  it('keeps a legacy check readable without presenting it as current', async () => {
+    const fixture = await host();
+    const serverId = await h.server(fixture);
+    const legacy = await h.instance.isolated.database.client.checkRun.create({
+      data: {
+        serverId,
+        serverName: 'historical fixture',
+        baselineName: 'historical fixture',
+        baselineVersion: 1,
+        baselineSha256: 'a'.repeat(64),
+        trigger: 'manual',
+        state: 'completed',
+        passCount: 1,
+      },
+    });
+    const fleet = BaselineFleetSchema.parse((await h.owner.get('/baseline-fleet')).body);
+    assert.equal(fleet.items.find((item) => item.server.id === serverId)?.lastRun, null);
+    assert.equal((await h.owner.get(`/baseline-runs/${legacy.id}`)).status, 200);
+    assert.equal((await h.owner.get(`/servers/${serverId}/baseline-runs`)).status, 200);
+    assert.equal(fixture.server.connections, 0);
+  });
+});
+
 describe('the schedule of baseline checks', { skip: !databaseUrl }, () => {
   const h = new Harness();
   let clock = Date.UTC(2027, 0, 1, 0, 0, 0);
@@ -902,6 +980,7 @@ describe('the schedule of baseline checks', { skip: !databaseUrl }, () => {
       username: 'runner',
       secretId: secret,
     });
+    await h.approve(lone);
     await client.secret.update({
       where: { id: secret },
       data: { expiresAt: new Date(clock - HOUR) },
@@ -921,5 +1000,35 @@ describe('the schedule of baseline checks', { skip: !databaseUrl }, () => {
       before,
       'nothing was tried for it',
     );
+  });
+
+  it('does not schedule a baseline for a server with only a legacy grant', async () => {
+    const elsewhere = await h.host(
+      { baseline: baselineProgram({ world: () => GOOD_WORLD }) },
+      { programFor: isBaselineScript, uid: 0 },
+    );
+    const client = h.instance.isolated.database.client;
+    const legacy = await h.server(elsewhere, { name: 'sched-legacy-grant' });
+    const baseline = await client.baselineProfile.findUniqueOrThrow({
+      where: { name: 'scheduled' },
+    });
+    assert.equal(
+      (
+        await h.operator.call('PUT', `/baselines/${baseline.id}/assignments`, {
+          serverIds: [...serverIds, legacy],
+          tags: [],
+        })
+      ).status,
+      200,
+    );
+    await client.serverSecretDestination.updateMany({
+      where: { serverId: legacy },
+      data: { source: 'migration', approvedById: null },
+    });
+    clock += 2 * HOUR;
+    const result = await round();
+    assert.equal(elsewhere.server.connections, 0);
+    assert.ok(!result.started.includes(legacy));
+    assert.equal(await client.checkRun.count({ where: { serverId: legacy } }), 0);
   });
 });

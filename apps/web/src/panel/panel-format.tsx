@@ -18,6 +18,8 @@ import type { StatusKind } from '@swellwright/ui';
 /** The kind of chip a connection state is drawn with. */
 export const CONNECTION_STATE_KIND: Record<PanelConnectionState, StatusKind> = {
   unconfigured: 'wait',
+  confirmation_required: 'warn',
+  pending_check: 'wait',
   connected: 'ok',
   degraded: 'warn',
   unreachable: 'err',

@@ -17,6 +17,7 @@ import {
 } from '@swellwright/contracts';
 
 import {
+  approveDestinations,
   auditEvents,
   type Client,
   createOwner,
@@ -27,6 +28,7 @@ import {
   type Reply,
   signInAs,
   start,
+  stepUpAgain,
   stop,
 } from '../test-support.js';
 import { ArtifactHost, type ArtifactHostOptions } from './test-host.js';
@@ -68,6 +70,7 @@ describe('artifacts on servers', { skip: !databaseUrl }, () => {
   let loginSecret = '';
   let sudoSecret = '';
   let wrongSudoSecret = '';
+  let ownerAuthenticator = '';
   const hosts: ArtifactHost[] = [];
   let seq = 0;
 
@@ -110,6 +113,12 @@ describe('artifacts on servers', { skip: !databaseUrl }, () => {
       ...(options.sudoSecretId === undefined ? {} : { sudoSecretId: options.sudoSecretId }),
     });
     assert.equal(access.status, 201, JSON.stringify(access.body));
+    if (options.pinned !== false) {
+      // The owner approves the secrets for the server as it is now (ADR 0051).
+      await approveDestinations(owner, server.id, () =>
+        stepUpAgain(instance, owner, ownerAuthenticator),
+      );
+    }
     return server;
   };
 
@@ -151,6 +160,7 @@ describe('artifacts on servers', { skip: !databaseUrl }, () => {
       SW_ARTIFACT_RATE_LIMIT_PER_MINUTE: '600',
     });
     const { secret } = await createOwner(instance);
+    ownerAuthenticator = secret;
     owner = await signInAs(instance, 'owner', secret);
     const ops = await createUser(instance, 'ops', 'operator');
     operator = await signInAs(instance, 'ops', ops.secret);
@@ -534,6 +544,98 @@ describe('artifacts on servers', { skip: !databaseUrl }, () => {
     });
   });
 
+  describe('the destination of a recorded copy', () => {
+    it('records the admitted SSH revision and keeps a pre-upgrade copy strictly local', async () => {
+      const host = await startHost({ users: { deploy: { password: LOGIN } } });
+      const server = await provision(host);
+      assert.equal((await push(owner, server.id)).status, 201);
+      const db = instance.isolated.database.client;
+      const row = await db.serverArtifact.findFirstOrThrow({ where: { serverId: server.id } });
+      const current = await db.server.findUniqueOrThrow({ where: { id: server.id } });
+      const access = await db.serverAccess.findFirstOrThrow({ where: { serverId: server.id } });
+      assert.equal(row.sshDestinationRevision, current.sshDestinationRevision);
+      assert.equal(row.accessId, access.id);
+      assert.equal(row.accessBindingRevision, access.bindingRevision);
+      await db.serverArtifact.update({
+        where: { id: row.id },
+        data: { sshDestinationRevision: null, accessId: null, accessBindingRevision: null },
+      });
+      host.commands.length = 0;
+      const connections = host.server.connections;
+      for (const perform of [verify, remove, push]) {
+        const refused = await perform(owner, server.id);
+        assert.equal(refused.status, 409);
+        assert.equal(errorOf(refused).code, 'destination_changed');
+      }
+      assert.equal(host.server.connections, connections);
+      assert.equal(host.commands.length, 0);
+      assert.equal((await copies(server.id)).length, 1);
+      assert.deepEqual(host.read(USER_FILE), Buffer.from(SCRIPT));
+    });
+
+    it('keeps a copy from an earlier SSH revision as history without touching the replacement', async () => {
+      const original = await startHost({ users: { deploy: { password: LOGIN } } });
+      const replacement = await startHost({ users: { deploy: { password: LOGIN } } });
+      const server = await provision(original);
+      assert.equal((await push(owner, server.id)).status, 201);
+      const history = await copies(server.id);
+      replacement.write(USER_FILE, 'a file on the replacement');
+      assert.equal(
+        (await owner.call('PATCH', `/servers/${server.id}`, { sshPort: replacement.port })).status,
+        200,
+      );
+      assert.equal(
+        (
+          await owner.post(`/servers/${server.id}/host-keys`, {
+            algorithm: 'ssh-ed25519',
+            fingerprintSha256: replacement.fingerprint,
+          })
+        ).status,
+        201,
+      );
+      await approveDestinations(owner, server.id, () =>
+        stepUpAgain(instance, owner, ownerAuthenticator),
+      );
+
+      for (const perform of [verify, remove, push]) {
+        const reply = await perform(owner, server.id);
+        assert.equal(reply.status, 409);
+        assert.equal(errorOf(reply).code, 'destination_changed');
+      }
+      assert.equal(replacement.server.connections, 0);
+      assert.equal(replacement.read(USER_FILE).toString(), 'a file on the replacement');
+      assert.deepEqual(original.read(USER_FILE), Buffer.from(SCRIPT));
+      assert.deepEqual(await copies(server.id), history);
+    });
+
+    it('does not reuse, verify or remove a user copy after its admitted access was edited', async () => {
+      const host = await startHost({
+        users: { deploy: { password: LOGIN }, other: { password: LOGIN } },
+      });
+      const server = await provision(host);
+      assert.equal((await push(owner, server.id)).status, 201);
+      const history = await copies(server.id);
+      const access = await instance.isolated.database.client.serverAccess.findFirstOrThrow({
+        where: { serverId: server.id },
+      });
+      const reply = await owner.call('PATCH', `/servers/${server.id}/access/${access.id}`, {
+        username: 'other',
+      });
+      assert.equal(reply.status, 200);
+      host.commands.length = 0;
+      const connections = host.server.connections;
+      for (const perform of [verify, remove, push]) {
+        const refused = await perform(owner, server.id);
+        assert.equal(refused.status, 409);
+        assert.equal(errorOf(refused).code, 'destination_changed');
+      }
+      assert.equal(host.server.connections, connections);
+      assert.equal(host.commands.length, 0);
+      assert.deepEqual(host.read(USER_FILE), Buffer.from(SCRIPT));
+      assert.deepEqual(await copies(server.id), history);
+    });
+  });
+
   describe('removing a copy', () => {
     it('deletes the file and the directories it made, and forgets it', async () => {
       const host = await startHost({ users: { deploy: { password: LOGIN } } });
@@ -725,6 +827,14 @@ describe('artifacts on servers', { skip: !databaseUrl }, () => {
         where: { serverId: server.id },
         data: { sudoSecretId: wrongSudoSecret },
       });
+      const attempts = host.server.authAttempts.length;
+      const unapproved = await verify(owner, server.id);
+      assert.equal(unapproved.status, 409);
+      assert.equal(errorOf(unapproved).code, 'secret_destination_unapproved');
+      assert.equal(host.server.authAttempts.length, attempts);
+      await approveDestinations(owner, server.id, () =>
+        stepUpAgain(instance, owner, ownerAuthenticator),
+      );
       const checked = ArtifactVerificationSchema.parse((await verify(owner, server.id)).body);
       assert.equal(checked.ok, true);
       assert.equal(checked.results[0]?.state, 'ok');

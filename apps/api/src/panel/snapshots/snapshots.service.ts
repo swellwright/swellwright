@@ -151,7 +151,7 @@ export class PanelSnapshotsService {
 
   // ---- reading -----------------------------------------------------------------------------------------------------
 
-  /** The snapshots of the connected panel, or all of them while nothing is connected (the history is kept). */
+  /** Local history grouped by URL, or all of it while nothing is configured. This is not a live identity lookup. */
   async list(query: PanelSnapshotListQuery): Promise<PanelSnapshotList> {
     const connection = await this.panel.row();
     const where: Prisma.PanelSnapshotWhereInput = connection
@@ -167,6 +167,19 @@ export class PanelSnapshotsService {
       this.db.panelSnapshot.count({ where }),
     ]);
     return { snapshots: rows.map(toSummary), total, settings: this.settings() };
+  }
+
+  /** The dashboard's snapshot for this exact connection, never history of another connection at the same URL. */
+  async latestForConnection(connectionId: string): Promise<PanelSnapshotSummary | null> {
+    const row = await this.latestRow(connectionId);
+    return row === null ? null : toSummary(row);
+  }
+
+  private latestRow(connectionId: string): Promise<PanelSnapshot | null> {
+    return this.db.panelSnapshot.findFirst({
+      where: { connectionId },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    });
   }
 
   private async requireRow(id: string): Promise<PanelSnapshot> {
@@ -288,18 +301,17 @@ export class PanelSnapshotsService {
     request: CreatePanelSnapshotRequest,
     meta: RequestMeta,
   ): Promise<PanelSnapshotSummary> {
-    const stamp = await this.reader.stamp();
     const read = await this.reader.state(actor, true);
-    const prepared = this.prepare(read.value, stamp.maskKeyId);
+    const prepared = this.prepare(read.value, read.maskKeyId);
     const row = await this.store({
       prepared,
-      connection: stamp.connection,
+      connection: read.connection,
       kind: 'manual',
       label: request.label ?? null,
       actor,
       meta,
     });
-    await this.prune(stamp.connection.baseUrl);
+    await this.prune(read.connection.id);
     return toSummary(row);
   }
 
@@ -318,13 +330,15 @@ export class PanelSnapshotsService {
     }
     try {
       const connection = await this.panel.row();
-      if (!connection || connection.state === 'unsupported') {
+      if (
+        connection?.bindingSource !== 'confirmed' ||
+        connection.state === 'unsupported' ||
+        // Saved and not tested yet (ADR 0051): nothing is read from it until a test has run.
+        connection.state === 'pending_check'
+      ) {
         return 'unconfigured';
       }
-      const latest = await this.db.panelSnapshot.findFirst({
-        where: { panelUrl: connection.baseUrl },
-        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      });
+      const latest = await this.latestRow(connection.id);
       const now = this.clock();
       if (latest) {
         const last = Math.max(latest.createdAt.getTime(), latest.checkedAt?.getTime() ?? 0);
@@ -334,31 +348,37 @@ export class PanelSnapshotsService {
       }
       let read: Awaited<ReturnType<PanelReaderService['state']>>;
       try {
-        read = await this.reader.state(null, true);
+        read = await this.reader.state(null, true, connection.id);
       } catch (error) {
         if (error instanceof VaultSealedException) {
           return 'sealed';
         }
+        if (
+          error instanceof CodedHttpException &&
+          (error.apiCode === 'panel_not_connected' ||
+            error.apiCode === 'panel_confirmation_required')
+        ) {
+          return 'unconfigured';
+        }
         throw error;
       }
-      const stamp = await this.reader.stamp();
-      const prepared = this.prepare(read.value, stamp.maskKeyId);
+      const prepared = this.prepare(read.value, read.maskKeyId);
       if (latest?.overallHash === prepared.overallHash) {
         await this.db.panelSnapshot.updateMany({
-          where: { id: latest.id },
+          where: { id: latest.id, connectionId: read.connection.id },
           data: { checkedAt: new Date(this.clock()), changesSince: 0 },
         });
         return 'unchanged';
       }
       await this.store({
         prepared,
-        connection: stamp.connection,
+        connection: read.connection,
         kind: 'scheduled',
         label: null,
         actor: null,
         meta: BACKGROUND_META,
       });
-      await this.prune(stamp.connection.baseUrl);
+      await this.prune(read.connection.id);
       return 'created';
     } catch (error) {
       this.logger.warn(
@@ -375,9 +395,9 @@ export class PanelSnapshotsService {
    * newest of each of the last 14 days, and a snapshot that is the anchor of a change (`before_change`) is never
    * removed here. Each removal is recorded. Returns how many were removed.
    */
-  async prune(panelUrl: string): Promise<number> {
+  private async prune(connectionId: string): Promise<number> {
     const rows = await this.db.panelSnapshot.findMany({
-      where: { panelUrl },
+      where: { connectionId },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       select: { id: true, kind: true, createdAt: true, overallHash: true, objectCount: true },
     });
@@ -403,7 +423,7 @@ export class PanelSnapshotsService {
         continue;
       }
       const gone = await this.db.$transaction(async (tx) => {
-        const result = await tx.panelSnapshot.deleteMany({ where: { id: row.id } });
+        const result = await tx.panelSnapshot.deleteMany({ where: { id: row.id, connectionId } });
         if (result.count === 1) {
           await this.audit.record(
             {
@@ -474,7 +494,7 @@ export class PanelSnapshotsService {
     return new CodedHttpException(
       409,
       'snapshot_other_panel',
-      'These snapshots are of different panels, and a snapshot of a panel cannot be compared with another panel.',
+      'The snapshots or the live panel do not have a matching destination.',
     );
   }
 
@@ -488,12 +508,12 @@ export class PanelSnapshotsService {
     let to: PanelDiffSide;
     const live = query.against === PANEL_DIFF_AGAINST_LIVE;
     if (live) {
-      const stamp = await this.reader.stamp();
-      if (stamp.connection.baseUrl !== from.panelUrl) {
+      const connection = await this.reader.selectConnection();
+      if (connection.id !== from.connectionId) {
         throw this.otherPanel();
       }
-      const read = await this.reader.state(actor, query.refresh === 'true');
-      const prepared = this.prepare(read.value, stamp.maskKeyId);
+      const read = await this.reader.state(actor, query.refresh === 'true', connection.id);
+      const prepared = this.prepare(read.value, read.maskKeyId);
       toContent = prepared.content;
       to = {
         type: 'live',
@@ -523,7 +543,7 @@ export class PanelSnapshotsService {
     if (live) {
       const { added, removed, changed } = outcome.summary.objects;
       await this.db.panelSnapshot.updateMany({
-        where: { id: from.id },
+        where: { id: from.id, connectionId: from.connectionId },
         data: { checkedAt: new Date(this.clock()), changesSince: added + removed + changed },
       });
     }

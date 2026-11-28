@@ -49,6 +49,16 @@ publish_exit() {
 }
 `;
 
+// Omission is supported for callers of the low-level library that work only with a step ID.
+// A guarded operation never treats an absent or unreadable marker as a match.
+const STEP_IDENTITY = `
+step_sha() { [ -f "$1/script.sha256" ] && cat "$1/script.sha256" 2>/dev/null; }
+step_matches() {
+  [ -z "$2" ] && return 0
+  actual=$(step_sha "$1") && [ "$actual" = "$2" ]
+}
+`;
+
 /**
  * The wrapper, written to `run.sh`. Run as `setsid sh run.sh STEPDIR`: it is then the leader of its own session and
  * process group, so `kill -- -PID` reaches the script and everything it started. It ignores SIGHUP (the SSH
@@ -96,17 +106,19 @@ exit "$rc"
  * Creates a step and starts it. Positional parameters: base directory, step id, script SHA-256, whether a sudo
  * line comes first on the standard input (0 or 1). The standard input is then: the sudo password line (if any), a
  * header line, and four frames (script, stdin, env, run), each `FRAME name sha256|-` followed, when present, by
- * base64 lines and a line with a single dot. The last line printed is `SWRESULT started|attached|conflict|incomplete`.
+ * base64 lines and a line with a single dot. The result is `SWRESULT started|attached|conflict|incomplete|refused`;
+ * `refused` is reserved for a definite pre-spawn rejection.
  */
 export const LAUNCH_SCRIPT = `${PRELUDE}
 ${AS_ROOT_FUNCTION}
 B=$1; ID=$2; WANT=$3; USESUDO=$4
 SWPW=
-if [ "$USESUDO" = 1 ]; then IFS= read -r SWPW || { echo "swellwright: no sudo line" >&2; exit 64; }; fi
-IFS= read -r HDR || exit 65
-[ "$HDR" = SWSTEP/1 ] || { echo "swellwright: bad header" >&2; exit 65; }
+refuse() { echo "swellwright: $1" >&2; echo "SWRESULT refused"; exit "$2"; }
+if [ "$USESUDO" = 1 ]; then IFS= read -r SWPW || refuse "no sudo line" 64; fi
+IFS= read -r HDR || refuse "missing header" 65
+[ "$HDR" = SWSTEP/1 ] || refuse "bad header" 65
 umask 077
-mkdir -p "$B" || { echo "swellwright: cannot create the base directory" >&2; exit 66; }
+mkdir -p "$B" || refuse "cannot create the base directory" 66
 D=$B/$ID
 # The launch that creates the directory owns the step; a directory that is already there belongs to somebody else (a
 # complete step, one being made, or one that was never completed). Two launches that race can both be told by mkdir that
@@ -129,7 +141,7 @@ getframe() {
   [ "$got" = "$sha" ] || return 2
   return 0
 }
-fail() { echo "swellwright: $1" >&2; rm -rf "$D"; exit "$2"; }
+fail() { rm -rf "$D"; refuse "$1" "$2"; }
 getframe script script.sh 700 || fail "the script did not arrive intact" 67
 getframe stdin stdin 600 || fail "the stdin file did not arrive intact" 67
 getframe env env 600 || fail "the env file did not arrive intact" 67
@@ -149,11 +161,12 @@ while IFS=' ' read -r tag sname ssha; do
 done
 [ "$(sha256sum "$D/script.sh" | cut -d' ' -f1)" = "$WANT" ] || fail "the script hash differs" 67
 command -v setsid >/dev/null 2>&1 || fail "setsid is not installed on the server" 68
+if [ "$USESUDO" = 1 ]; then as_root sh -c ':' || fail "sudo failed before launch" 68; fi
 : > "$D/out"; : > "$D/err"; chmod 600 "$D/out" "$D/err"
 # A launch that lost the race reads this file as soon as it exists, so it appears whole (written aside, then renamed).
 printf '%s\\n' "$WANT" > "$D/script.sha256.tmp" && mv -f "$D/script.sha256.tmp" "$D/script.sha256" || fail "the script hash could not be recorded" 66
 if [ "$USESUDO" = 1 ]; then
-  as_root sh -c 'setsid sh "$1" "$2" </dev/null >/dev/null 2>&1 &' swellwright-start "$D/run.sh" "$D" || { echo "swellwright: sudo failed" >&2; rm -rf "$D"; exit 69; }
+  as_root sh -c 'setsid sh "$1" "$2" </dev/null >/dev/null 2>&1 &' swellwright-start "$D/run.sh" "$D" || { echo "swellwright: launch not acknowledged" >&2; exit 69; }
 else
   setsid sh "$D/run.sh" "$D" </dev/null >/dev/null 2>&1 &
 fi
@@ -162,12 +175,22 @@ while [ ! -f "$D/started" ] && [ "$n" -lt 50 ]; do nap; n=$((n + 1)); done
 if [ -f "$D/started" ]; then echo "SWRESULT started"; else echo "swellwright: the step did not start" >&2; exit 69; fi
 `;
 
-/** Reports a step as `key=value` lines. Positional parameters: base directory, step id. */
+/** Reports a step as `key=value` lines. Positional parameters: base directory, step id, optional expected hash. */
 export const STATUS_SCRIPT = `${PRELUDE}
+${STEP_IDENTITY}
 D=$1/$2
 if [ ! -d "$D" ]; then echo "state=notfound"; exit 0; fi
+cd "$D" || { echo "state=notfound"; exit 0; }
+D=.
 code=; fin=; st=; sha=; so=0; se=0
-[ -f "$D/script.sha256" ] && sha=$(cat "$D/script.sha256")
+require_status_identity() {
+  sha=$(step_sha "$D") || sha=
+  if [ -z "$1" ] || [ "$sha" = "$1" ]; then return 0; fi
+  case $sha in *[!0-9a-f]*) sha=invalid;; esac
+  printf 'state=unknown\\nsha=%s\\n' "$sha"
+  exit 0
+}
+require_status_identity "$3"
 [ -f "$D/started" ] && st=$(cat "$D/started")
 read_exit() { { IFS= read -r code; IFS= read -r fin; } < "$D/exit"; }
 if [ -f "$D/exit" ]; then
@@ -194,6 +217,7 @@ fi
 [ -f "$D/err" ] && se=$(wc -c < "$D/err" | tr -d ' ')
 # A step that is over has no use for its secrets: the wrapper removes them first, this is for a wrapper that was killed.
 # (Secrets that belong to root are out of reach of the login user: for those \`removeStepSecrets\` runs through sudo.)
+require_status_identity "$3"
 case $state in exited|lost) [ -d "$D/secrets" ] && rm -rf "$D/secrets" 2>/dev/null;; esac
 printf 'state=%s\\ncode=%s\\nstarted=%s\\nfinished=%s\\nsha=%s\\nout=%s\\nerr=%s\\n' "$state" "$code" "$st" "$fin" "$sha" "$so" "$se"
 exit 0
@@ -201,15 +225,18 @@ exit 0
 
 /**
  * Reads a slice of out or err. Positional parameters: base directory, step id, `out` or `err`, byte offset to start
- * from, the most bytes to return. Prints `SWO <exited 0|1> <size> <n>` and a newline, then exactly `n` bytes.
+ * from, the most bytes to return, optional expected hash. Prints `SWO <exited 0|1> <size> <n>` and a newline,
+ * then exactly `n` bytes, or `SWO mismatch` without reading output when the identity cannot be confirmed.
  * The exit marker is looked at before the size, so "exited and read everything" is never reported too early.
  */
-export const READ_SCRIPT = `
+export const READ_SCRIPT = `${STEP_IDENTITY}
 D=$1/$2
-F=$D/$3
 if [ ! -d "$D" ]; then echo "SWO notfound"; exit 0; fi
+cd "$D" || { echo "SWO notfound"; exit 0; }
+step_matches . "$6" || { echo "SWO mismatch"; exit 0; }
+F=./$3
 fin=0
-[ -f "$D/exit" ] && fin=1
+[ -f ./exit ] && fin=1
 size=0
 [ -f "$F" ] && size=$(wc -c < "$F" | tr -d ' ')
 from=$4
@@ -217,6 +244,7 @@ max=$5
 n=$((size - from))
 [ "$n" -lt 0 ] && n=0
 [ "$n" -gt "$max" ] && n=$max
+step_matches . "$6" || { echo "SWO mismatch"; exit 0; }
 printf 'SWO %s %s %s\\n' "$fin" "$size" "$n"
 if [ "$n" -gt 0 ]; then tail -c +"$((from + 1))" "$F" | head -c "$n"; fi
 exit 0
@@ -224,63 +252,76 @@ exit 0
 
 /**
  * Stops a step: TERM to the whole process group, KILL after the grace period, then the exit marker if the wrapper
- * could not write it. Positional parameters: base directory, step id, grace period in 0.2 s ticks. Run as root
- * (through the sudo wrapper) for a step that runs as root.
- * Prints `SWRESULT cancelled|finished|notfound|denied`.
+ * could not write it. Positional parameters: base directory, step id, grace period in 0.2 s ticks, optional expected
+ * hash. Run as root (through the sudo wrapper) for a step that runs as root.
+ * Prints `SWRESULT cancelled|finished|notfound|denied|mismatch`.
  */
 export const CANCEL_SCRIPT = `${PRELUDE}
+${STEP_IDENTITY}
 D=$1/$2
 GRACE=$3
 if [ ! -d "$D" ]; then echo "SWRESULT notfound"; exit 0; fi
+cd "$D" || { echo "SWRESULT notfound"; exit 0; }
+D=.
+WANT=$4
+require_match() { step_matches "$D" "$WANT" || { echo "SWRESULT mismatch"; exit 0; }; }
+require_match
 if [ -f "$D/exit" ]; then rm -rf "$D/secrets"; echo "SWRESULT finished"; exit 0; fi
 pid=
 [ -f "$D/pid" ] && pid=$(cat "$D/pid")
 if [ -z "$pid" ] || ! alive "$pid" "$2"; then
-  rm -rf "$D/secrets"
-  publish_exit "$D" 143
-  echo "SWRESULT cancelled"
+  if [ -f "$D/exit" ]; then echo "SWRESULT finished"; else echo "SWRESULT denied"; fi
   exit 0
 fi
+require_match
 if ! kill -s TERM -- "-$pid" 2>/dev/null; then
   if alive "$pid" "$2"; then echo "SWRESULT denied"; exit 0; fi
 fi
 i=0
 while [ ! -f "$D/exit" ] && alive "$pid" "$2" && [ "$i" -lt "$GRACE" ]; do nap; i=$((i + 1)); done
 if alive "$pid" "$2"; then
+  require_match
   kill -s KILL -- "-$pid" 2>/dev/null
   i=0
   while alive "$pid" "$2" && [ "$i" -lt 25 ]; do nap; i=$((i + 1)); done
 fi
-rm -rf "$D/secrets"
-[ -f "$D/exit" ] || publish_exit "$D" 137
+if alive "$pid" "$2"; then echo "SWRESULT denied"; exit 0; fi
+ require_match
+ rm -rf "$D/secrets"
+ require_match
+ [ -f "$D/exit" ] || publish_exit "$D" 137
 echo "SWRESULT cancelled"
 exit 0
 `;
 
 /**
- * Removes a finished (or lost) step directory. Positional parameters: base directory, step id, force (0|1).
- * Without force a running step is left alone. Prints `SWRESULT removed|running|notfound`.
+ * Removes a finished (or lost) step directory. Parameters: base directory, step id, force (0|1), optional expected
+ * hash. Without force a running step is left alone. Prints `SWRESULT removed|running|notfound|mismatch`.
  */
 export const REMOVE_SCRIPT = `${PRELUDE}
+${STEP_IDENTITY}
 D=$1/$2
 if [ ! -d "$D" ]; then echo "SWRESULT notfound"; exit 0; fi
+step_matches "$D" "$4" || { echo "SWRESULT mismatch"; exit 0; }
 pid=
 [ -f "$D/pid" ] && pid=$(cat "$D/pid")
 if [ ! -f "$D/exit" ] && [ -n "$pid" ] && alive "$pid" "$2" && [ "$3" != 1 ]; then echo "SWRESULT running"; exit 0; fi
+step_matches "$D" "$4" || { echo "SWRESULT mismatch"; exit 0; }
 rm -rf "$D"
 echo "SWRESULT removed"
 exit 0
 `;
 
 /**
- * Removes only the secrets of a step, whatever state it is in. Positional parameters: base directory, step id. Run as
- * root (through the sudo wrapper) for a step that runs as root, whose secrets the login user cannot remove. Prints
- * `SWRESULT removed|notfound`.
+ * Removes only the secrets of a step, whatever state it is in. Parameters: base directory, step id, optional
+ * expected hash. Run as root for a step that runs as root. Prints `SWRESULT removed|notfound|mismatch`.
  */
-export const SECRETS_REMOVE_SCRIPT = `
+export const SECRETS_REMOVE_SCRIPT = `${STEP_IDENTITY}
 D=$1/$2
 if [ ! -d "$D" ]; then echo "SWRESULT notfound"; exit 0; fi
-rm -rf "$D/secrets"
+cd "$D" || { echo "SWRESULT notfound"; exit 0; }
+step_matches . "$3" || { echo "SWRESULT mismatch"; exit 0; }
+rm -rf ./secrets
 echo "SWRESULT removed"
 exit 0
 `;

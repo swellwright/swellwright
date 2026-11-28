@@ -16,6 +16,7 @@ import {
 import { installFakeSudo, type FakeSudo, TestSshServer } from '@swellwright/ssh/test-support';
 
 import {
+  approveDestinations,
   type Client,
   createOwner,
   databaseUrl,
@@ -82,6 +83,7 @@ describe('with a real shell', { skip: !databaseUrl || shell === undefined }, () 
       secretId,
     });
     accessId = ServerAccessSchema.parse(entry.body).id;
+    await approveDestinations(owner, serverId);
   });
 
   after(async () => {

@@ -205,16 +205,15 @@ export class DashboardService {
       read('snapshots', async () => {
         const row = await connection;
         const intervalMs = this.config.panel.snapshotIntervalMs;
-        if (row === null) {
+        if (row?.bindingSource !== 'confirmed') {
           return { panelConnected: false, intervalMs, latest: null };
         }
-        const { snapshots: found } = await this.snapshots.list({ limit: 1 });
-        const latest = found[0];
+        const latest = await this.snapshots.latestForConnection(row.id);
         return {
           panelConnected: true,
           intervalMs: this.database === undefined ? 0 : intervalMs,
           latest:
-            latest === undefined
+            latest === null
               ? null
               : {
                   createdAt: new Date(latest.createdAt),

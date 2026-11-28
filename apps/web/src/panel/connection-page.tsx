@@ -158,17 +158,20 @@ function WarningText({
 function StatusCard({
   connection,
   canWrite,
+  canManageVault,
   latencyMs,
   onTested,
 }: {
   connection: PanelConnectionView;
   canWrite: boolean;
+  canManageVault: boolean;
   /** The time the last test of this session took, when there was one. */
   latencyMs: number | undefined;
   onTested: (latencyMs: number) => void;
 }) {
   const { t } = useTranslation(['panel', 'common', 'errors']);
   const queryClient = useQueryClient();
+  const step = useStepUp();
   const formatTime = useDateTime();
   const connected = connection.state !== 'unconfigured';
 
@@ -199,9 +202,12 @@ function StatusCard({
   });
 
   const disconnect = useMutation({
-    mutationFn: disconnectPanel,
+    mutationFn: (expectedConnectionId: string) =>
+      step.run(() => disconnectPanel(expectedConnectionId)),
     onSuccess: () => {
       queryClient.setQueryData(CONNECTION_KEY, {
+        connectionId: null,
+        bindingSource: null,
         state: 'unconfigured',
         baseUrl: null,
         panelVersion: null,
@@ -231,19 +237,24 @@ function StatusCard({
   });
 
   const askDisconnect = () => {
+    const { connectionId } = connection;
+    if (connectionId === null) {
+      return;
+    }
     confirmAction({
       title: t('connection.disconnect.title'),
       message: <Text size="sm">{t('connection.disconnect.text')}</Text>,
       confirmLabel: t('connection.disconnect.confirm'),
       cancelLabel: t('common:cancel'),
       onConfirm: () => {
-        disconnect.mutate();
+        disconnect.mutate(connectionId);
       },
     });
   };
 
   const support = connection.versionSupport;
   const noWriteTip = canWrite ? undefined : t('connection.noWrite');
+  const canDisconnect = canWrite && canManageVault;
 
   return (
     <SettingsCard.Container>
@@ -360,7 +371,7 @@ function StatusCard({
               <span>
                 <Button
                   color="cyan"
-                  disabled={!canWrite}
+                  disabled={!canWrite || connection.state === 'confirmation_required'}
                   leftSection={<TbPlugConnected size={18} />}
                   loading={test.isPending}
                   onClick={() => {
@@ -373,11 +384,11 @@ function StatusCard({
                 </Button>
               </span>
             </Tooltip>
-            <Tooltip disabled={canWrite} label={noWriteTip}>
+            <Tooltip disabled={canDisconnect} label={t('connection.needsVaultManage')}>
               <span>
                 <Button
                   color="red"
-                  disabled={!canWrite}
+                  disabled={!canDisconnect}
                   loading={disconnect.isPending}
                   onClick={askDisconnect}
                   size="md"
@@ -468,6 +479,7 @@ function ConnectCard({
   const step = useStepUp();
   const canWrite = permissions.includes('panel:write');
   const canManageVault = permissions.includes('vault:manage');
+  const canSave = canWrite && canManageVault;
   const canReadVault = permissions.includes('vault:read');
   const connected = connection.state !== 'unconfigured';
 
@@ -494,9 +506,10 @@ function ConnectCard({
   const secretOk = secretId !== null && options.some((option) => option.value === secretId);
   const tokenOk = token.trim().length >= 16;
   const nameOk = secretName.trim().length >= 1 && secretName.trim().length <= 100;
-  const valid = urlOk && (mode === 'vault' ? secretOk : tokenOk && nameOk);
+  const caOk = !connection.trustedCa || removeCa || trustedCa.trim() !== '';
+  const valid = urlOk && caOk && (mode === 'vault' ? secretOk : tokenOk && nameOk);
 
-  /** `null` takes an authority of its own away, text sets it, nothing leaves what is there. */
+  /** `null` drops a custom CA; text sets it. Omission uses system trust. */
   const caField = (): { trustedCa?: string | null } => {
     if (removeCa) {
       return { trustedCa: null };
@@ -505,17 +518,23 @@ function ConnectCard({
   };
 
   const connect = useMutation({
-    mutationFn: () =>
-      mode === 'vault'
-        ? connectPanel({ baseUrl: baseUrl.trim(), tokenSecretId: secretId ?? '', ...caField() })
-        : step.run(() =>
-            connectPanelWithToken({
-              baseUrl: baseUrl.trim(),
-              token: token.trim(),
-              secretName: secretName.trim(),
-              ...caField(),
-            }),
-          ),
+    mutationFn: () => {
+      const target = {
+        baseUrl: baseUrl.trim(),
+        expectedConnectionId: connection.connectionId,
+        ...caField(),
+      };
+      return step.run(
+        mode === 'vault'
+          ? () => connectPanel({ ...target, tokenSecretId: secretId ?? '' })
+          : () =>
+              connectPanelWithToken({
+                ...target,
+                token: token.trim(),
+                secretName: secretName.trim(),
+              }),
+      );
+    },
     onSuccess: (view) => {
       queryClient.setQueryData(CONNECTION_KEY, view);
       // Everything read before came from the old connection.
@@ -549,12 +568,12 @@ function ConnectCard({
   const submit = (event: SyntheticEvent) => {
     event.preventDefault();
     setTouched(true);
-    if (canWrite && valid) {
+    if (canSave && valid) {
       connect.mutate();
     }
   };
 
-  const disabled = !canWrite;
+  const disabled = !canSave;
 
   return (
     <form onSubmit={submit} style={{ display: 'contents' }}>
@@ -567,9 +586,9 @@ function ConnectCard({
 
         <SettingsCard.Content>
           <Stack gap="md">
-            {canWrite ? null : (
+            {canSave ? null : (
               <Callout color="blue" icon={<TbInfoCircle size={20} />}>
-                {t('connection.noWrite')}
+                {t('connection.needsVaultManage')}
               </Callout>
             )}
 
@@ -680,6 +699,7 @@ function ConnectCard({
                       autosize
                       description={t('connection.form.caHint')}
                       disabled={disabled || removeCa}
+                      error={touched && !caOk ? t('connection.form.caRequired') : undefined}
                       label={t('connection.form.ca')}
                       maxRows={10}
                       minRows={4}
@@ -710,7 +730,7 @@ function ConnectCard({
 
         <SettingsCard.Bottom>
           <Group justify="flex-start">
-            <Tooltip disabled={canWrite} label={t('connection.noWrite')}>
+            <Tooltip disabled={canSave} label={t('connection.needsVaultManage')}>
               <span>
                 <Button
                   color="teal"
@@ -805,6 +825,7 @@ export function ConnectionPage({ permissions }: { permissions: readonly Permissi
       ) : (
         <Stack gap="md">
           <StatusCard
+            canManageVault={permissions.includes('vault:manage')}
             canWrite={canWrite}
             connection={query.data}
             latencyMs={latencyMs}
@@ -815,7 +836,7 @@ export function ConnectionPage({ permissions }: { permissions: readonly Permissi
           )}
           <ConnectCard
             connection={query.data}
-            key={query.data.baseUrl ?? 'none'}
+            key={query.data.connectionId ?? 'none'}
             permissions={permissions}
           />
           <TokenHelpCard canReadVault={permissions.includes('vault:read')} />

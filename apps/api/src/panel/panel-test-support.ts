@@ -38,13 +38,39 @@ export async function makeSecret(
   return SecretViewSchema.parse(reply.body).id;
 }
 
-export function connect(
+/**
+ * Saves the connection (and tests it). `expectedConnectionId` is the saved connection the client sees now (ADR 0051),
+ * unless `extra` names one.
+ */
+export async function connect(
   owner: Client,
   baseUrl: string,
   tokenSecretId: string,
   extra: Record<string, unknown> = {},
 ): Promise<Reply> {
-  return owner.call('PUT', '/panel/connection', { baseUrl, tokenSecretId, ...extra });
+  const expectedConnectionId =
+    'expectedConnectionId' in extra ? extra['expectedConnectionId'] : await currentId(owner);
+  return owner.call('PUT', '/panel/connection', {
+    baseUrl,
+    tokenSecretId,
+    ...extra,
+    expectedConnectionId,
+  });
+}
+
+/** The id of the saved connection, or null when there is none. */
+export async function currentId(client: Client): Promise<string | null> {
+  const reply = await client.get('/panel/connection');
+  return reply.status === 200 ? PanelConnectionViewSchema.parse(reply.body).connectionId : null;
+}
+
+/** An id no connection has. */
+export const NO_ID = '0192a3b4-c5d6-7e8f-9a0b-1c2d3e4f5a6f';
+
+/** Removes the saved connection that the client sees now (ADR 0051); 404 when there is none. */
+export async function disconnect(client: Client): Promise<Reply> {
+  const id = await currentId(client);
+  return client.call('DELETE', `/panel/connection?expectedConnectionId=${id ?? NO_ID}`);
 }
 
 export async function connection(client: Client): Promise<PanelConnectionView> {

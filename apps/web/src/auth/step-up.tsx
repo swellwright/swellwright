@@ -136,7 +136,7 @@ function StepUpDialog({
       title={<OverlayHeader icon={IconShieldLock} iconColor="blue" title={t('stepUp.title')} />}
       zIndex={300}
     >
-      <form onSubmit={submit}>
+      <form data-step-up-dialog onSubmit={submit}>
         <Stack gap="md">
           <Text c="dimmed" fz="sm">
             {t('stepUp.intro')}

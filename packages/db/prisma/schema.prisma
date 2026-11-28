@@ -268,6 +268,8 @@ model Secret {
   runSecrets       CommandRunSecret[]
   /// The connections to a panel that use this secret as their token. Restricts too (ADR 0041).
   panelConnections PanelConnection[] @relation("PanelConnectionToken")
+  /// Where the secret may be sent (ADR 0051). They go with the secret.
+  serverDestinations ServerSecretDestination[]
 
   @@index([type])
   @@map("secrets")
@@ -410,9 +412,13 @@ model Server {
   createdById String?     @map("created_by_id") @db.Uuid
   createdAt   DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt   DateTime    @updatedAt @map("updated_at") @db.Timestamptz(3)
+  /// Moves forward when the address, the SSH port or the set of pinned host keys changes. An approval to send a
+  /// stored secret to the server holds for one revision (ADR 0051).
+  sshDestinationRevision Int @default(1) @map("ssh_destination_revision")
 
   hostKeys       ServerHostKey[]
   access         ServerAccess[]
+  secretDestinations ServerSecretDestination[]
   fact           ServerFact?
   commandTargets CommandRunTarget[]
   artifacts      ServerArtifact[]
@@ -455,6 +461,8 @@ model ServerAccess {
   secretId       String       @map("secret_id") @db.Uuid
   /// The password to use for `sudo` (`ssh_password`), when it differs from the login.
   sudoSecretId   String?      @map("sudo_secret_id") @db.Uuid
+  /// Advances when the login account, method or either secret reference changes.
+  bindingRevision Int         @default(1) @map("binding_revision")
   /// Lower first: the order in which the entries are tried.
   priority       Int          @default(0)
   /// When the entry was last tried (the verify operation) and whether it logged in and ran its checks.
@@ -471,6 +479,35 @@ model ServerAccess {
   @@index([secretId])
   @@index([sudoSecretId])
   @@map("server_access")
+}
+
+/// What a stored secret may be sent to a server for (ADR 0051).
+enum ServerSecretPurpose {
+  ssh
+
+  @@map("server_secret_purpose")
+}
+
+/// An approval to send a stored secret to a server for a purpose, given for one revision of the server's address,
+/// SSH port and pinned host keys. A person with `vault:manage` gives it; the upgrade that introduced approvals carried
+/// over the ones that existed in practice (`source` = `migration`).
+model ServerSecretDestination {
+  serverId         String              @map("server_id") @db.Uuid
+  secretId         String              @map("secret_id") @db.Uuid
+  purpose          ServerSecretPurpose
+  approvedRevision Int                 @map("approved_revision")
+  approvedAt       DateTime            @default(now()) @map("approved_at") @db.Timestamptz(3)
+  /// The user who approved it; null for one carried over by the upgrade. No foreign key, like the audit chain.
+  approvedById     String?             @map("approved_by_id") @db.Uuid
+  /// `confirmed` (a person approved it) or `migration`.
+  source           String              @default("confirmed") @db.VarChar(16)
+
+  server Server @relation(fields: [serverId], references: [id], onDelete: Cascade)
+  secret Secret @relation(fields: [secretId], references: [id], onDelete: Cascade)
+
+  @@id([serverId, secretId, purpose])
+  @@index([secretId])
+  @@map("server_secret_destinations")
 }
 
 /// What was found on a server, as JSON, and when and how. Empty until the SSH layer collects facts.
@@ -610,12 +647,16 @@ model CommandRunTarget {
   serverId        String?            @map("server_id") @db.Uuid
   serverName      String             @map("server_name") @db.VarChar(64)
   state           CommandTargetState @default(pending)
-  /// The access entry that logged in (no foreign key: entries come and go).
+  /// The access entry selected at enqueue (no foreign key: entries come and go).
   accessId        String?            @map("access_id") @db.Uuid
+  /// Null on historic targets; such a target cannot open a connection.
+  accessBindingRevision Int?         @map("access_binding_revision")
   /// The directory name of the detached step on the server, derived from this row's id.
   stepId          String             @map("step_id") @db.VarChar(64)
   /// The step exists on the server (it was started, or found there again).
   launched        Boolean            @default(false)
+  /// Committed before dispatch. A restart with no acknowledgement can only look up this step, never resend it.
+  launchAttemptedAt DateTime?          @map("launch_attempted_at") @db.Timestamptz(3)
   exitCode        Int?               @map("exit_code")
   errorCode       String?            @map("error_code") @db.VarChar(40)
   errorMessage    String?            @map("error_message") @db.VarChar(500)
@@ -625,6 +666,9 @@ model CommandRunTarget {
   finishedAt      DateTime?          @map("finished_at") @db.Timestamptz(3)
   /// The last time the server answered about this step.
   lastContactAt   DateTime?          @map("last_contact_at") @db.Timestamptz(3)
+  /// The revision of the server's SSH destination when the run was made (ADR 0051): the runner connects only while
+  /// the server is still that destination. Null for legacy targets and targets that had no destination.
+  sshDestinationRevision Int?        @map("ssh_destination_revision")
   /// The last bytes of the kept output (at most 16 KiB), for the run view.
   stdoutTail      Bytes              @map("stdout_tail")
   /// How many bytes are kept (after a secret of the run was scrubbed out of them): the offsets of the stored chunks.
@@ -725,6 +769,11 @@ model ServerArtifact {
   sha256       String              @db.VarChar(64)
   size         Int
   destination  ArtifactDestination @default(user)
+  /// The revision actually admitted for the push, or null for pre-upgrade history.
+  sshDestinationRevision Int?       @map("ssh_destination_revision")
+  /// User copies are tied to the admitted access entry and its binding revision.
+  accessId     String?             @map("access_id") @db.Uuid
+  accessBindingRevision Int?        @map("access_binding_revision")
   /// The absolute path of the file on the server.
   remotePath   String              @map("remote_path") @db.VarChar(1024)
   pushedAt     DateTime            @map("pushed_at") @db.Timestamptz(3)
@@ -747,6 +796,8 @@ enum PanelConnectionState {
   unreachable
   unauthorized
   unsupported
+  /// Saved and not tested yet: nothing is read from it until a test has run (ADR 0051).
+  pending_check
 
   @@map("panel_connection_state")
 }
@@ -772,6 +823,9 @@ model PanelConnection {
   lastErrorMessage String?              @map("last_error_message") @db.VarChar(500)
   /// The user who connected it. No foreign key, like the audit chain.
   createdById      String?              @map("created_by_id") @db.Uuid
+  /// `confirmed`: saved by a person who manages secrets. `migration`: carried over by the upgrade that made the saved
+  /// connection the approved destination of its token (ADR 0051).
+  bindingSource    String               @default("migration") @map("binding_source") @db.VarChar(16)
   createdAt        DateTime             @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt        DateTime             @updatedAt @map("updated_at") @db.Timestamptz(3)
 
@@ -820,8 +874,8 @@ enum PanelSnapshotKind {
 
 /// A snapshot of the objects of a Remnawave panel at one moment (ADR 0043): masked, normalised, hashed per object and
 /// as a whole. What it holds is in `PanelSnapshotContent`, so that a list of snapshots does not read the content. It
-/// belongs to a panel by its address and not to a connection: a connection is replaced when its token is rotated, and
-/// the history must survive that, so there is no foreign key and `connectionId` is only a note.
+/// retains the admitted connection ID for live comparison and scheduling. The history survives replacement, so there
+/// is no foreign key; the URL is only a label for grouping local history, not an identity.
 model PanelSnapshot {
   id            String            @id @default(uuid(7)) @db.Uuid
   connectionId  String?           @map("connection_id") @db.Uuid
@@ -854,6 +908,7 @@ model PanelSnapshot {
   content PanelSnapshotContent?
 
   @@index([panelUrl, createdAt(sort: Desc)])
+  @@index([connectionId, createdAt(sort: Desc)], map: "panel_snapshots_connection_created_idx")
   @@map("panel_snapshots")
 }
 
@@ -966,6 +1021,8 @@ model CheckRun {
   serverId             String        @map("server_id") @db.Uuid
   /// The name of the server at the time.
   serverName           String        @map("server_name") @db.VarChar(64)
+  /// The SSH destination selected at enqueue time. Null for pre-upgrade history, never a current result.
+  sshDestinationRevision Int?        @map("ssh_destination_revision")
   /// The baseline it ran against; null after the baseline was deleted. The name, version and hash stay.
   profileId            String?       @map("profile_id") @db.Uuid
   baselineName         String        @map("baseline_name") @db.VarChar(64)
@@ -999,6 +1056,7 @@ model CheckRun {
   results CheckResult[]
 
   @@index([serverId, queuedAt(sort: Desc)])
+  @@index([serverId, sshDestinationRevision, queuedAt(sort: Desc)], map: "check_runs_server_destination_queued_idx")
   @@index([state])
   @@index([profileId])
   @@map("check_runs")

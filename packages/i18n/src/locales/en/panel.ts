@@ -39,6 +39,7 @@ export const panel = {
     description: 'The Remnawave panel that Swellwright reads from',
     loadFailed: 'The connection could not be loaded',
     noWrite: 'Your role can read the panel but not change the connection.',
+    needsVaultManage: 'Saving or disconnecting requires permission to manage vault secrets.',
 
     status: {
       title: 'Status',
@@ -48,6 +49,8 @@ export const panel = {
     /** The state the last check found. */
     states: {
       unconfigured: 'Not connected',
+      confirmation_required: 'Confirmation required',
+      pending_check: 'Not tested yet',
       connected: 'Connected',
       degraded: 'Connected, with limits',
       unreachable: 'Unreachable',
@@ -56,6 +59,10 @@ export const panel = {
     },
     stateHints: {
       unconfigured: 'Nothing is connected.',
+      confirmation_required:
+        'Review the saved address, token selection and certificate authority, then save to confirm. Testing does not confirm the connection.',
+      pending_check:
+        'The destination is confirmed. Open the vault and test the connection before reading from the panel.',
       connected: 'The panel answers, the token works and every kind of object can be read.',
       degraded: 'It works, but the token cannot read some kinds of object, or it expires soon.',
       unreachable: 'The panel did not answer: network, certificate, timeout or a server error.',
@@ -171,6 +178,8 @@ export const panel = {
       caHint:
         'For a panel with a private or self-signed certificate: the certificate authority in PEM form. It is public, not a secret. Leave empty to use the system trust store.',
       removeCa: 'Remove the certificate authority that is set',
+      caRequired:
+        'Enter the verified CA certificate or explicitly remove the configured authority.',
       connect: 'Connect',
       save: 'Save and test',
       connected: 'The panel answered, and the connection is saved.',

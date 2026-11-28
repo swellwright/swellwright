@@ -25,6 +25,7 @@ import {
 } from '@swellwright/ssh/test-support';
 
 import {
+  approveDestinations,
   auditEvents,
   type Client,
   createOwner,
@@ -36,6 +37,7 @@ import {
   type Reply,
   signInAs,
   start,
+  stepUpAgain,
   stop,
 } from '../test-support.js';
 import { VaultService } from '../vault/vault.service.js';
@@ -74,6 +76,7 @@ describe('servers over SSH', { skip: !databaseUrl }, () => {
   let wrongSudoSecret = '';
   let keySecret = '';
   let badKeySecret = '';
+  let ownerAuthenticator = '';
   const hosts: FakeHost[] = [];
   const stoppers: (() => Promise<void>)[] = [];
 
@@ -100,12 +103,17 @@ describe('servers over SSH', { skip: !databaseUrl }, () => {
     return ServerViewSchema.parse(reply.body);
   };
 
+  /** The owner approves the secrets of the server's access entries for the server as it is now (ADR 0051). */
+  const approve = (serverId: string): Promise<number> =>
+    approveDestinations(owner, serverId, () => stepUpAgain(instance, owner, ownerAuthenticator));
+
   const pin = async (serverId: string, fingerprint: string): Promise<void> => {
     const reply = await owner.post(`/servers/${serverId}/host-keys`, {
       algorithm: 'ssh-ed25519',
       fingerprintSha256: fingerprint,
     });
     assert.ok(reply.status === 200 || reply.status === 201, JSON.stringify(reply.body));
+    await approve(serverId);
   };
 
   const addAccess = async (
@@ -114,7 +122,14 @@ describe('servers over SSH', { skip: !databaseUrl }, () => {
   ): Promise<ReturnType<typeof ServerAccessSchema.parse>> => {
     const reply = await owner.post(`/servers/${serverId}/access`, body);
     assert.equal(reply.status, 201, JSON.stringify(reply.body));
-    return ServerAccessSchema.parse(reply.body);
+    await approve(serverId);
+    const view = await owner.get(`/servers/${serverId}`);
+    return found(
+      ServerViewSchema.parse(view.body).access.find(
+        (entry) => entry.id === ServerAccessSchema.parse(reply.body).id,
+      ),
+      'the entry that was added',
+    );
   };
 
   /** A host, a server that points at it with its key pinned, and one access entry. */
@@ -140,6 +155,7 @@ describe('servers over SSH', { skip: !databaseUrl }, () => {
       SW_SSH_RATE_LIMIT_PER_MINUTE: '600',
     });
     const { secret } = await createOwner(instance);
+    ownerAuthenticator = secret;
     owner = await signInAs(instance, 'owner', secret);
     const ops = await createUser(instance, 'ops', 'operator');
     operator = await signInAs(instance, 'ops', ops.secret);
@@ -258,12 +274,33 @@ describe('servers over SSH', { skip: !databaseUrl }, () => {
         'server.created',
         'server.host_key.scanned',
         'server.host_key.pinned',
+        // The first key makes the server a destination (ADR 0051), and the owner approves the login for it.
+        'server.destination.changed',
         'server.host_key.scanned',
         'server.access.added',
+        'secret.destination.granted',
         'server.access.verified',
         'server.facts.refreshed',
       ]);
-      const [, scanned, pinned, , , verifiedEvent, refreshedEvent] = events;
+      const [, scanned, pinned, changed, , , granted, verifiedEvent, refreshedEvent] = events;
+      assert.deepEqual(found(changed, 'the new destination').details, {
+        reason: 'host_keys',
+        revision_from: 1,
+        revision_to: 2,
+        approvals_stale: 0,
+        host_keys_added: 1,
+        host_keys_removed: 0,
+      });
+      assert.deepEqual(found(granted, 'the approval').details, {
+        secret_id: loginSecret,
+        secret_type: 'ssh_password',
+        purpose: 'ssh',
+        revision: 2,
+        previous_revision: null,
+        address: '127.0.0.1',
+        ssh_port: host.port,
+        host_keys: 1,
+      });
       assert.deepEqual(found(scanned, 'scan').details, {
         algorithm: 'ssh-ed25519',
         fingerprint: host.fingerprint,
@@ -808,6 +845,14 @@ describe('servers over SSH', { skip: !databaseUrl }, () => {
         'the old key goes first, in the same transaction',
       );
 
+      // A new key is a new destination (ADR 0051): nothing is sent until the secrets are approved for it again.
+      const attempts = host.server.authAttempts.length;
+      const before = await verify(owner, server.id, accessId);
+      assert.equal(before.status, 409, JSON.stringify(before.body));
+      assert.equal(errorOf(before).code, 'secret_destination_unapproved');
+      assert.equal(host.server.authAttempts.length, attempts, 'no credential was offered');
+      assert.equal(await approve(server.id), 1);
+
       // And the server is trusted again.
       const check = AccessVerificationSchema.parse((await verify(owner, server.id, accessId)).body);
       assert.equal(check.ok, true);
@@ -1072,18 +1117,29 @@ describe('servers over SSH', { skip: !databaseUrl }, () => {
         kind: 'server_access',
         id: '0192a3b4-c5d6-7e8f-9a0b-1c2d3e4f5a6c',
       } as const;
-      assert.equal(await vault.readForServer(loginSecret, 'ssh_password', consumer), LOGIN);
-      assert.equal(await vault.readForServer(keySecret, 'ssh_key', consumer), KEY.privateKey);
+      // The bound read with a recipient that is always fine: what is checked here is the kind.
+      const take = async (id: string, type: 'ssh_password' | 'ssh_key'): Promise<string> => {
+        const { values } = await vault.takeBound(consumer, undefined, () =>
+          Promise.resolve({
+            context: null,
+            secrets: [
+              {
+                id,
+                types: [type],
+                missing: 'The secret that this access entry names no longer exists.',
+                wrongKind: () => `The secret is not of the kind "${type}".`,
+              },
+            ],
+          }),
+        );
+        return values[0] ?? '';
+      };
+      assert.equal(await take(loginSecret, 'ssh_password'), LOGIN);
+      assert.equal(await take(keySecret, 'ssh_key'), KEY.privateKey);
+      await assert.rejects(take(loginSecret, 'ssh_key'), /not of the kind/u);
+      await assert.rejects(take(keySecret, 'ssh_password'), /not of the kind/u);
       await assert.rejects(
-        vault.readForServer(loginSecret, 'ssh_key', consumer),
-        /not of the kind/u,
-      );
-      await assert.rejects(
-        vault.readForServer(keySecret, 'ssh_password', consumer),
-        /not of the kind/u,
-      );
-      await assert.rejects(
-        vault.readForServer('0192a3b4-c5d6-7e8f-9a0b-1c2d3e4f5a6b', 'ssh_password', consumer),
+        take('0192a3b4-c5d6-7e8f-9a0b-1c2d3e4f5a6b', 'ssh_password'),
         /no longer exists/u,
       );
       assert.equal(
@@ -1134,6 +1190,7 @@ describe('the address policy of a default installation', { skip: !databaseUrl },
       secretId: SecretViewSchema.parse(secret.body).id,
     });
     const accessId = ServerAccessSchema.parse(access.body).id;
+    await approveDestinations(owner, id);
     for (const path of [
       `/servers/${id}/host-keys/scan`,
       `/servers/${id}/facts/refresh`,

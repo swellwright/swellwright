@@ -113,6 +113,36 @@ export function panelException(error: PanelError, options: MapOptions = {}): Err
   return error;
 }
 
+/**
+ * 409 `panel_check_required`: the connection was saved and not tested yet (ADR 0051). Nothing is read from it until a
+ * test has shown that the panel at that address answers.
+ */
+export function panelCheckRequired(): CodedHttpException {
+  return new CodedHttpException(
+    409,
+    'panel_check_required',
+    'The connection to the panel was saved and has not been tested yet. Test it first; nothing is read from it until then.',
+  );
+}
+
+/** A connectivity check is not a grant to use a carried-over token. */
+export function panelConfirmationRequired(): CodedHttpException {
+  return new CodedHttpException(
+    409,
+    'panel_confirmation_required',
+    'This panel connection was carried over without approval. An authorized person must review and save it before its token can be used.',
+  );
+}
+
+/** A read must not select a replacement after it chose a connection. */
+export function panelConnectionChanged(): CodedHttpException {
+  return new CodedHttpException(
+    409,
+    'panel_not_connected',
+    'The connection to the panel was replaced or removed meanwhile.',
+  );
+}
+
 /** The code and message a connection keeps as its last error. */
 export function lastErrorOf(error: PanelError): { code: string; message: string } {
   return { code: error.code, message: error.message.slice(0, 500) };

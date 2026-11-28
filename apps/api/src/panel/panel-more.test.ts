@@ -30,10 +30,13 @@ import {
   stop,
 } from '../test-support.js';
 import { PanelMonitorService } from './panel-monitor.service.js';
+import { PanelService } from './panel.service.js';
 import {
   assertClean,
   connect,
   connection,
+  currentId,
+  disconnect,
   errorOf,
   forbiddenTexts,
   makeSecret,
@@ -71,11 +74,12 @@ describe('pasting a token into the wizard', { skip: !databaseUrl }, () => {
     await fake.close();
   });
 
-  const withToken = (token: string, name: string, extra: Record<string, unknown> = {}) =>
+  const withToken = async (token: string, name: string, extra: Record<string, unknown> = {}) =>
     booted.owner.call('PUT', '/panel/connection/with-token', {
       baseUrl: fake.url,
       token,
       secretName: name,
+      expectedConnectionId: await currentId(booted.owner),
       ...extra,
     });
 
@@ -103,18 +107,31 @@ describe('pasting a token into the wizard', { skip: !databaseUrl }, () => {
     assert.equal((await booted.owner.get('/panel/nodes')).status, 200);
   });
 
-  it('does not store a token the panel refuses, and keeps the connection it had', async () => {
-    const before = (await connection(booted.owner)).token?.secretId;
+  it('keeps a token the panel refuses with the connection it was saved with, and the state says so', async () => {
+    const before = must((await connection(booted.owner)).token).secretId;
     const reply = await withToken('a-token-nobody-knows-0000000000000', 'refused token');
-    assert.equal(reply.status, 502);
-    assert.equal(errorOf(reply).code, 'panel_unauthorized');
+    assert.equal(reply.status, 200, JSON.stringify(reply.body));
+    const view = await connection(booted.owner);
+    assert.equal(view.state, 'unauthorized');
+    assert.equal(view.lastError?.code, 'panel_unauthorized');
     const secrets = SecretListSchema.parse((await booted.owner.get('/secrets')).body).secrets;
-    assert.ok(!secrets.some((s) => s.name === 'refused token'), 'no secret was made');
-    assert.equal((await connection(booted.owner)).token?.secretId, before);
+    assert.equal(
+      must(view.token).secretId,
+      found(
+        secrets.find((s) => s.name === 'refused token'),
+        'the secret',
+      ).id,
+    );
+    // Nothing is read with it; going back to the token that works is a save of its own.
+    assert.equal((await connect(booted.owner, fake.url, before)).status, 200);
+    assert.equal((await connection(booted.owner)).state, 'connected');
   });
 
   it('is one transaction: a taken name leaves the old connection and makes no secret', async () => {
     const before = await connection(booted.owner);
+    const saved = (await panelEvents(booted.instance)).filter(
+      (e) => e.action === 'panel.connected' && e.outcome === 'success',
+    ).length;
     const reply = await withToken(fake.token, 'pasted token');
     assert.equal(reply.status, 409);
     const after = await connection(booted.owner);
@@ -123,7 +140,17 @@ describe('pasting a token into the wizard', { skip: !databaseUrl }, () => {
     const connected = (await panelEvents(booted.instance)).filter(
       (e) => e.action === 'panel.connected' && e.outcome === 'success',
     );
-    assert.equal(connected.length, 1);
+    assert.equal(connected.length, saved);
+  });
+
+  it('is one transaction: a stale connection id makes no secret and changes nothing', async () => {
+    const before = await connection(booted.owner);
+    const reply = await withToken(fake.token, 'stale token', { expectedConnectionId: null });
+    assert.equal(reply.status, 409);
+    assert.equal(errorOf(reply).code, 'destination_changed');
+    const secrets = SecretListSchema.parse((await booted.owner.get('/secrets')).body).secrets;
+    assert.ok(!secrets.some((s) => s.name === 'stale token'), 'no secret was made');
+    assert.equal((await connection(booted.owner)).connectionId, before.connectionId);
   });
 
   it('needs a fresh authenticator code', async () => {
@@ -142,10 +169,8 @@ describe('pasting a token into the wizard', { skip: !databaseUrl }, () => {
   });
 
   it('refuses an address the policy does not allow before it asks the panel', async () => {
-    const reply = await booted.owner.call('PUT', '/panel/connection/with-token', {
+    const reply = await withToken(fake.token, 'metadata token', {
       baseUrl: 'https://169.254.169.254',
-      token: fake.token,
-      secretName: 'metadata token',
     });
     assert.equal(reply.status, 409);
     assert.equal(errorOf(reply).code, 'address_not_allowed');
@@ -188,13 +213,13 @@ describe('a sealed vault', { skip: !databaseUrl }, () => {
     assert.equal((await booted.owner.get('/panel/nodes')).status, 200);
     assert.equal((await booted.owner.post('/vault/seal')).status, 200);
     for (const [label, reply] of [
-      ['connect', await connect(booted.owner, fake.url, secretId)],
       [
         'with-token',
         await booted.owner.call('PUT', '/panel/connection/with-token', {
           baseUrl: fake.url,
           token: fake.token,
           secretName: 'x',
+          expectedConnectionId: await currentId(booted.owner),
         }),
       ],
       ['test', await booted.owner.post('/panel/connection/test')],
@@ -222,8 +247,146 @@ describe('a sealed vault', { skip: !databaseUrl }, () => {
     const after = await connection(booted.owner);
     assert.equal(after.state, 'connected');
     assert.equal(after.lastCheckedAt, before.lastCheckedAt);
-    assert.equal((await booted.owner.call('DELETE', '/panel/connection')).status, 204);
+    // Saving needs no token: the new connection waits, untested, for the vault (ADR 0051).
+    const saved = await connect(booted.owner, fake.url, secretId, {
+      trustedCa: '-----BEGIN CERTIFICATE-----\nMIIBfake\n-----END CERTIFICATE-----',
+    });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    await booted.instance.app.get(PanelMonitorService).runOnce();
+    assert.equal((await connection(booted.owner)).state, 'pending_check');
+    assert.equal((await disconnect(booted.owner)).status, 204);
   });
+});
+
+describe('a panel connection carried over without approval', { skip: !databaseUrl }, () => {
+  let booted: Booted;
+  let fake: FakePanel;
+  let operator: Client;
+  let tokenId: string;
+  let legacyId: string;
+
+  before(async () => {
+    fake = await FakePanel.start();
+    booted = await boot();
+    operator = await signInAs(
+      booted.instance,
+      'ops',
+      (await createUser(booted.instance, 'ops', 'operator')).secret,
+    );
+    tokenId = await makeSecret(booted.owner, 'migrated panel', 'panel_token', fake.token);
+    const row = await booted.instance.isolated.database.client.panelConnection.create({
+      data: {
+        baseUrl: fake.url,
+        tokenSecretId: tokenId,
+        bindingSource: 'migration',
+        state: 'connected',
+        panelVersion: '3.4.11',
+      },
+    });
+    legacyId = row.id;
+  });
+
+  after(async () => {
+    await stop(booted.instance);
+    await fake.close();
+  });
+
+  it('does not turn a regular test, background check, or live read into a confirmation', async () => {
+    const replies = [
+      await operator.post('/panel/connection/test'),
+      await operator.get('/panel/nodes?refresh=true'),
+      await operator.post('/panel/api-console/requests', {
+        operationId: 'NodesController_getNodes',
+      }),
+    ];
+    await booted.instance.app.get(PanelMonitorService).runOnce();
+    assert.equal(fake.requests.length, 0);
+    for (const reply of replies) {
+      assert.equal(reply.status, 409);
+      assert.equal(errorOf(reply).code, 'panel_confirmation_required');
+    }
+    const view = await connection(booted.owner);
+    assert.equal(view.connectionId, legacyId);
+    assert.equal(view.bindingSource, 'migration');
+    assert.equal(view.state, 'confirmation_required');
+  });
+
+  it('requires an elevated owner to explicitly save the reviewed connection, even if nothing else changes', async () => {
+    const body = { baseUrl: fake.url, tokenSecretId: tokenId, expectedConnectionId: legacyId };
+    const requestsBefore = fake.requests.length;
+    const denied = await operator.call('PUT', '/panel/connection', body);
+    assert.equal(denied.status, 403);
+    assert.equal(errorOf(denied).code, 'forbidden');
+    await booted.instance.isolated.database.client.session.updateMany({
+      data: { elevatedUntil: new Date(0) },
+    });
+    const lapsed = await booted.owner.call('PUT', '/panel/connection', body);
+    assert.equal(lapsed.status, 403);
+    assert.equal(errorOf(lapsed).code, 'step_up_required');
+    assert.equal(fake.requests.length, requestsBefore);
+
+    await forgetLastStep(booted.instance);
+    assert.equal(
+      (await booted.owner.post('/auth/step-up', { code: codeFor(booted.ownerSecret) })).status,
+      200,
+    );
+    const accepted = await booted.owner.call('PUT', '/panel/connection', body);
+    assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+    const view = await connection(booted.owner);
+    assert.equal(view.bindingSource, 'confirmed');
+    assert.notEqual(view.connectionId, legacyId);
+    assert.equal(view.token?.secretId, tokenId);
+    assert.equal(view.state, 'connected');
+    assert.ok(fake.requests.length > requestsBefore);
+  });
+});
+
+describe('compound panel reads across a replacement', { skip: !databaseUrl }, () => {
+  for (const path of ['/panel/overview', '/panel/checks/convention'] as const) {
+    it(`does not restart ${path} subreads on a replacement connection`, async (t) => {
+      const booted = await boot();
+      const first = await FakePanel.start();
+      const replacement = await FakePanel.start();
+      try {
+        const firstToken = await makeSecret(
+          booted.owner,
+          'first panel',
+          'panel_token',
+          first.token,
+        );
+        const otherToken = await makeSecret(
+          booted.owner,
+          'replacement panel',
+          'panel_token',
+          replacement.token,
+        );
+        assert.equal((await connect(booted.owner, first.url, firstToken)).status, 200);
+        const panel = booted.instance.app.get(PanelService);
+        const requireRow = panel.requireRow.bind(panel);
+        const seam = t.mock.method(
+          panel,
+          'requireRow',
+          async () => {
+            const row = await requireRow();
+            assert.equal(row.baseUrl, first.url);
+            assert.equal((await connect(booted.owner, replacement.url, otherToken)).status, 200);
+            replacement.requests.length = 0;
+            return row;
+          },
+          { times: 1 },
+        );
+        const reply = await booted.owner.get(`${path}?refresh=true`);
+        assert.equal(replacement.requests.length, 0, 'no subread should ask the replacement');
+        assert.equal(reply.status, 409);
+        assert.equal(errorOf(reply).code, 'panel_not_connected');
+        assert.ok(seam.mock.callCount() > 0);
+      } finally {
+        await stop(booted.instance);
+        await first.close();
+        await replacement.close();
+      }
+    });
+  }
 });
 
 describe('what a token can read and when it expires', { skip: !databaseUrl }, () => {
@@ -344,9 +507,10 @@ describe('what a token can read and when it expires', { skip: !databaseUrl }, ()
     try {
       const secret = await makeSecret(timed.owner, 'slow token', 'panel_token', slow.token);
       const reply = await connect(timed.owner, slow.url, secret);
-      assert.equal(reply.status, 504);
-      assert.equal(errorOf(reply).code, 'panel_timeout');
-      assert.equal((await connection(timed.owner)).state, 'unconfigured');
+      assert.equal(reply.status, 200, JSON.stringify(reply.body));
+      const view = await connection(timed.owner);
+      assert.equal(view.state, 'unreachable');
+      assert.equal(view.lastError?.code, 'panel_timeout');
     } finally {
       await stop(timed.instance);
       await slow.close();
@@ -574,7 +738,7 @@ describe('the background check', { skip: !databaseUrl }, () => {
   });
 
   it('does nothing when no panel is connected', async () => {
-    assert.equal((await booted.owner.call('DELETE', '/panel/connection')).status, 204);
+    assert.equal((await disconnect(booted.owner)).status, 204);
     const before = (await auditEvents(booted.instance)).length;
     await check();
     assert.equal((await auditEvents(booted.instance)).length, before);

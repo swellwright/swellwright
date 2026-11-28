@@ -25,7 +25,9 @@ import {
   removeStep,
   removeStepSecrets,
   type StepStatus,
+  SshInputError,
   SshStepError,
+  SshStepLaunchRefusedError,
   startDetachedStep,
   type SudoOptions,
 } from '@swellwright/ssh';
@@ -33,7 +35,8 @@ import {
 import { AuditService } from '../audit/audit.service.js';
 import { requireDatabase } from '../auth/context.js';
 import { type AppConfig } from '../config.js';
-import { CodedHttpException } from '../http.js';
+import { CodedHttpException, DestinationChangedException } from '../http.js';
+import { type SshDestinationRef } from '../servers/destinations.js';
 import { ServersService } from '../servers/servers.service.js';
 import { SshService, type SshSession } from '../servers/ssh.service.js';
 import { CONFIG, DATABASE } from '../tokens.js';
@@ -53,6 +56,7 @@ const START_ATTEMPTS = 2;
 const UNKNOWN_FAILURES = 5;
 /** A step that exists but has not recorded a process this long after it was made is given up. */
 const UNKNOWN_STEP_MS = 60_000;
+const UNCERTAIN = 'The script may have run or may still be running; its outcome is unknown.';
 
 /** The kinds of failure that end a target at once: nothing will change by trying again. */
 const FATAL_CODES = new Set([
@@ -64,6 +68,10 @@ const FATAL_CODES = new Set([
   'ssh_key_invalid',
   // The secret of every access entry expired before the script was started: renewing it is a person's job (ADR 0042).
   'secret_expired',
+  // No secret of the access entries is approved for the server as it is now, or the server is not the destination the
+  // run was made for (ADR 0051): approving is a person's job, and a run never follows a server to another machine.
+  'secret_destination_unapproved',
+  'destination_changed',
 ]);
 /** The kinds that pass: the server may come back, the connection may be made again. */
 const TRANSIENT_CODES = new Set(['ssh_connect_failed', 'ssh_timeout', 'ssh_failed']);
@@ -89,12 +97,18 @@ type Verdict =
 /** What the work of one poll found out. */
 type WorkResult =
   | { readonly kind: 'running'; readonly progressed: boolean }
-  | { readonly kind: 'exited'; readonly exitCode: number; readonly truncated: boolean }
+  | {
+      readonly kind: 'exited';
+      readonly exitCode: number;
+      readonly truncated: boolean;
+      readonly stopped: boolean;
+    }
   | {
       readonly kind: 'lost';
       readonly truncated: boolean;
       readonly code: string;
       readonly message: string;
+      readonly processGone?: boolean;
     }
   | { readonly kind: 'gone' }
   | { readonly kind: 'start_failed'; readonly message: string };
@@ -105,6 +119,9 @@ interface TargetContext {
   /** Polls in a row that brought nothing new: the interval grows with them, up to four times the base. */
   idle: number;
 }
+
+const possiblyDispatched = (row: TargetRow): boolean =>
+  row.launched || row.launchAttemptedAt !== null;
 
 /** What the vault says when it cannot give a secret: a sealed vault passes, the rest does not. */
 function isVaultProblem(error: unknown): error is Error {
@@ -121,6 +138,9 @@ function classify(error: unknown): Verdict {
   }
   if (error instanceof RunSecretError) {
     return { kind: 'fatal', code: 'secret_unavailable', message: error.message };
+  }
+  if (error instanceof SshStepError) {
+    return { kind: 'transient', code: 'ssh_failed' };
   }
   if (error instanceof CodedHttpException) {
     if (FATAL_CODES.has(error.apiCode)) {
@@ -315,16 +335,18 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
   /** A defect in the runner must not leave a server running for ever in the list. */
   private async endOnDefect(targetId: string): Promise<void> {
     try {
-      await this.db.commandRunTarget.updateMany({
-        where: { id: targetId, state: { in: ['pending', 'running'] } },
-        data: {
-          state: 'failed',
-          errorCode: 'internal_error',
-          errorMessage: 'Swellwright failed while following this server. See its log.',
-          finishedAt: new Date(),
-          waiting: null,
-        },
+      const row = await this.db.commandRunTarget.findUnique({
+        where: { id: targetId },
+        include: { run: { include: { secrets: true } } },
       });
+      if (row?.state === 'running' || row?.state === 'pending') {
+        await this.end(row, possiblyDispatched(row) ? 'lost' : 'failed', {
+          errorCode: 'internal_error',
+          errorMessage: possiblyDispatched(row)
+            ? `Swellwright failed while following this server. ${UNCERTAIN}`
+            : 'Swellwright failed while following this server. See its log.',
+        });
+      }
     } catch {
       // The database is the problem; the next start takes the target up again.
     }
@@ -367,6 +389,12 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
     if (row?.state !== 'running') {
       return 'done';
     }
+    if (row.run.cancelRequestedAt !== null && !possiblyDispatched(row)) {
+      return this.end(row, 'cancelled', {
+        errorCode: 'cancelled',
+        errorMessage: 'This command was not dispatched.',
+      });
+    }
     if (row.serverId === null) {
       return this.endDeleted(row);
     }
@@ -386,18 +414,25 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
       // The server went while its keys and access entries were read: it is what happened, not a missing key.
       return this.endDeleted(row);
     }
-    if (info.fingerprints.length === 0) {
-      return this.end(row, 'failed', {
-        errorCode: 'host_key_not_pinned',
-        errorMessage: row.launched
-          ? 'The pinned host key was revoked while the script ran. The script may still be running.'
-          : 'No host key is pinned for this server any more.',
+    if (info.revision !== row.sshDestinationRevision) {
+      // The address, the port or the pinned keys changed after the run was made (ADR 0051). The machine the run was
+      // meant for is not the one the server names now, or is unknown for a legacy run. Do not follow, cancel or
+      // clean up a step on a destination the run did not record.
+      const message =
+        row.sshDestinationRevision === null
+          ? 'This run has no recorded SSH destination revision.'
+          : 'The address, SSH port or pinned host keys no longer match the recorded destination.';
+      return this.end(row, possiblyDispatched(row) ? 'lost' : 'failed', {
+        errorCode: 'destination_changed',
+        errorMessage: `${message} ${possiblyDispatched(row) ? UNCERTAIN : 'This command was not dispatched.'}`,
       });
     }
-    if (info.access.length === 0) {
-      return this.end(row, 'failed', {
-        errorCode: 'no_access_entry',
-        errorMessage: 'The server has no access entry any more.',
+    if (info.fingerprints.length === 0) {
+      return this.end(row, possiblyDispatched(row) ? 'lost' : 'failed', {
+        errorCode: 'host_key_not_pinned',
+        errorMessage: possiblyDispatched(row)
+          ? `No pinned host key remains for this server. ${UNCERTAIN}`
+          : 'No host key is pinned for this server any more.',
       });
     }
 
@@ -417,22 +452,16 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
       case 'running':
         return result.progressed ? 'progress' : 'quiet';
       case 'exited':
-        return this.endExited(row, result.exitCode, result.truncated, info);
+        return this.endExited(row, result.exitCode, result.truncated, result.stopped, info);
       case 'lost':
         return this.end(
           row,
           'lost',
           { errorCode: result.code, errorMessage: result.message },
-          info,
+          result.processGone ? info : undefined,
           result.truncated,
         );
       case 'gone':
-        if (row.run.cancelRequestedAt !== null) {
-          return this.end(row, 'cancelled', {
-            errorCode: 'cancelled',
-            errorMessage: 'Stopped by a person; nothing was left on the server.',
-          });
-        }
         return this.end(row, 'lost', {
           errorCode: 'step_lost',
           errorMessage:
@@ -448,10 +477,10 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
 
   /** The server of a target is gone: the target ends, and says whether the script may still be running there. */
   private endDeleted(row: TargetRow): Promise<'done' | 'quiet'> {
-    return this.end(row, 'failed', {
+    return this.end(row, possiblyDispatched(row) ? 'lost' : 'failed', {
       errorCode: 'server_deleted',
-      errorMessage: row.launched
-        ? 'The server was deleted while the script ran on it. The script may still be running.'
+      errorMessage: possiblyDispatched(row)
+        ? `The server was deleted. ${UNCERTAIN}`
         : 'The server was deleted before the script started.',
     });
   }
@@ -479,6 +508,12 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
       return this.endDeleted(row);
     }
     if (verdict.kind === 'fatal') {
+      if (possiblyDispatched(row)) {
+        return this.end(row, 'lost', {
+          errorCode: verdict.code,
+          errorMessage: `Swellwright can no longer follow this script. ${UNCERTAIN}`,
+        });
+      }
       return this.end(row, 'failed', { errorCode: verdict.code, errorMessage: verdict.message });
     }
     if (verdict.kind === 'unknown') {
@@ -487,16 +522,17 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
         `target ${row.id}: ${error instanceof Error ? (error.stack ?? error.message) : 'unknown error'}`,
       );
       if (context.unknownFailures >= UNKNOWN_FAILURES) {
-        return this.end(row, 'failed', {
+        return this.end(row, possiblyDispatched(row) ? 'lost' : 'failed', {
           errorCode: 'internal_error',
-          errorMessage:
-            'Swellwright failed in a way it did not expect while following this server.',
+          errorMessage: possiblyDispatched(row)
+            ? `Swellwright failed while following this server. ${UNCERTAIN}`
+            : 'Swellwright failed in a way it did not expect while following this server.',
         });
       }
       return 'quiet';
     }
     // The server cannot be reached for now (or the vault is sealed): the script, if it runs, is not affected.
-    if (!row.launched) {
+    if (!possiblyDispatched(row)) {
       context.startFailures += 1;
       if (context.startFailures >= START_ATTEMPTS) {
         return this.end(row, 'failed', {
@@ -505,11 +541,19 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
         });
       }
     } else {
-      const since = (row.lastContactAt ?? row.startedAt ?? new Date()).getTime();
-      if (Date.now() - since > this.config.commands.lostAfterMs) {
+      const since = (
+        row.lastContactAt ??
+        row.startedAt ??
+        row.launchAttemptedAt ??
+        new Date()
+      ).getTime();
+      if (
+        (!row.launched && this.acknowledgementExpired(row)) ||
+        Date.now() - since > this.config.commands.lostAfterMs
+      ) {
         return this.end(row, 'lost', {
           errorCode: 'unreachable',
-          errorMessage: `The server did not answer for ${String(Math.round(this.config.commands.lostAfterMs / 60_000))} minutes, so the result is unknown. The script may have finished or may still be running.`,
+          errorMessage: `The server stopped answering before Swellwright could determine the result. ${UNCERTAIN}`,
         });
       }
     }
@@ -520,61 +564,52 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
     return 'quiet';
   }
 
-  /**
-   * Opens a connection with the access entry that worked before (or tries the entries by priority the first time:
-   * a wrong password is tried once per entry, never again) and does the work of one poll on it.
-   */
+  /** Every admission, including cleanup, uses the same binding or sends nothing. */
+  private targetBinding(row: TargetRow): SshDestinationRef | null {
+    if (
+      row.serverId === null ||
+      row.sshDestinationRevision === null ||
+      row.accessId === null ||
+      row.accessBindingRevision === null
+    ) {
+      return null;
+    }
+    return {
+      serverId: row.serverId,
+      expectedRevision: row.sshDestinationRevision,
+      accessId: row.accessId,
+      expectedAccessRevision: row.accessBindingRevision,
+    };
+  }
+
   private async contact(
     row: TargetRow,
     info: Awaited<ReturnType<ServersService['connectionInfo']>>,
     context: TargetContext,
   ): Promise<WorkResult> {
-    const remembered = info.access.filter((entry) => entry.id === row.accessId);
-    const entries = remembered.length > 0 ? remembered : info.access;
+    const binding = this.targetBinding(row);
+    if (
+      binding === null ||
+      !info.access.some(
+        (entry) =>
+          entry.id === binding.accessId && entry.bindingRevision === binding.expectedAccessRevision,
+      )
+    ) {
+      throw new DestinationChangedException('The run has no matching SSH access binding.');
+    }
     // The secrets of the run come first: a secret that has expired or is gone ends the target before any login is made.
     const handed = await this.handedSecrets(row);
-    let refused: unknown;
-    for (const entry of entries) {
-      try {
-        const result = await this.ssh.withAccess(
-          { address: info.address, port: info.port, hostKeyTypes: info.hostKeyTypes },
-          info.fingerprints,
-          entry,
-          (session) => this.work(session, row, context, handed),
-          // A script that has started is followed to its end whatever happens to the credential meanwhile: an expiry
-          // is checked when a use begins, not in the middle of one (ADR 0042).
-          { allowExpired: row.launched || row.run.cancelRequestedAt !== null },
-        );
-        if (row.accessId !== entry.id) {
-          await this.db.commandRunTarget.updateMany({
-            where: { id: row.id, state: 'running' },
-            data: { accessId: entry.id },
-          });
-          row.accessId = entry.id;
-        }
-        return result;
-      } catch (error) {
-        if (
-          error instanceof CodedHttpException &&
-          (error.apiCode === 'ssh_auth_failed' ||
-            error.apiCode === 'ssh_key_invalid' ||
-            error.apiCode === 'secret_expired') &&
-          entries.length > 1
-        ) {
-          refused = error;
-          continue;
-        }
-        throw error;
-      }
-    }
-    throw refused;
+    return this.ssh.withAccess(binding, (session) => this.work(session, row, context, handed), {
+      // Expiry alone does not prevent following an already started script (ADR 0042).
+      allowExpired: row.launched,
+    });
   }
 
   /**
    * The secrets a run was handed, as values, for one poll (ADR 0042). A target that has not started needs them to deliver
    * them; one that has started needs them to take them out of the output it reads. They are decrypted for this poll and
    * dropped with it: nothing keeps a value between two polls, and the runner never needs one to find a step again.
-   * A run that has started is followed whatever happens to the expiry of its secrets; one that is being stopped too.
+   * Only a confirmed launch is followed even after its secrets expire.
    */
   private async handedSecrets(row: TargetRow): Promise<HandedSecrets> {
     const entries = row.run.secrets;
@@ -584,7 +619,7 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
     const requests = entries.map((entry) => {
       if (entry.secretId === null) {
         throw new RunSecretError(
-          `The secret "${entry.secretName}" that was handed to ${entry.name} was deleted${row.launched ? '; the script may still be running' : ' before the script started'}.`,
+          `The secret "${entry.secretName}" that was handed to ${entry.name} was deleted.`,
         );
       }
       return { name: entry.name, secretId: entry.secretId, version: entry.secretVersion };
@@ -593,19 +628,91 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
       const values = await this.vault.readForRun(
         requests,
         { kind: 'command_run', id: row.runId },
-        { allowExpired: row.launched || row.run.cancelRequestedAt !== null },
+        { allowExpired: row.launched },
       );
       return { values, scrubber: new OutputScrubber(values) };
     } catch (error) {
       if (error instanceof NotFoundException || error instanceof ConflictException) {
         // The vault says why (gone, replaced, of a kind a run cannot have); a sealed vault and an expired secret keep
         // their own answers, which the verdict knows.
-        throw new RunSecretError(
-          `${error.message}${row.launched ? ' The script may still be running.' : ''}`,
-        );
+        throw new RunSecretError(error.message);
       }
       throw error;
     }
+  }
+
+  private acknowledgementExpired(row: TargetRow): boolean {
+    return (
+      row.launchAttemptedAt !== null &&
+      Date.now() - row.launchAttemptedAt.getTime() >= UNKNOWN_STEP_MS
+    );
+  }
+
+  private identityLost(): Extract<WorkResult, { kind: 'lost' }> {
+    return {
+      kind: 'lost',
+      truncated: false,
+      code: 'step_lost',
+      message: `The stored SSH step could not be confirmed. ${UNCERTAIN}`,
+    };
+  }
+
+  private statusPending(row: TargetRow): WorkResult {
+    // No verified status updates this clock while the identity or process is unknown.
+    const since = row.launched
+      ? (row.lastContactAt ?? row.launchAttemptedAt ?? row.startedAt)
+      : row.launchAttemptedAt;
+    return since !== null && Date.now() - since.getTime() < UNKNOWN_STEP_MS
+      ? { kind: 'running', progressed: false }
+      : this.identityLost();
+  }
+
+  /** Commit a one-way send boundary. Taking the run lock also orders this against a concurrent cancel request. */
+  private async markLaunchAttempt(row: TargetRow): Promise<void> {
+    const attemptedAt = await this.db.$transaction(async (tx) => {
+      if (this.isStopping()) throw new StaleTargetError();
+      // Use the same row and predicate as cancel(), but do not change the flag. This holds the row
+      // lock through the target CAS, uses the client's schema, and does not change run metadata
+      // (CommandRun has no @updatedAt or update trigger).
+      const allowed = await tx.commandRun.updateMany({
+        where: { id: row.runId, cancelRequestedAt: null, state: { in: ['pending', 'running'] } },
+        data: { cancelRequestedAt: null },
+      });
+      if (allowed.count !== 1 || this.isStopping()) throw new StaleTargetError();
+      const now = new Date();
+      const marked = await tx.commandRunTarget.updateMany({
+        where: {
+          id: row.id,
+          state: 'running',
+          launched: false,
+          launchAttemptedAt: null,
+          serverId: row.serverId,
+          sshDestinationRevision: row.sshDestinationRevision,
+          accessId: row.accessId,
+          accessBindingRevision: row.accessBindingRevision,
+        },
+        data: { launchAttemptedAt: now },
+      });
+      if (marked.count !== 1) throw new StaleTargetError();
+      return now;
+    });
+    row.launchAttemptedAt = attemptedAt;
+    if (this.isStopping()) throw new StaleTargetError();
+  }
+
+  /** Only a matching status that records a process or an end can acknowledge the launch. */
+  private async acknowledgeLaunch(row: TargetRow): Promise<void> {
+    const acknowledged = await this.db.commandRunTarget.updateMany({
+      where: {
+        id: row.id,
+        state: 'running',
+        launched: false,
+        launchAttemptedAt: row.launchAttemptedAt,
+      },
+      data: { launched: true, lastContactAt: new Date() },
+    });
+    if (acknowledged.count !== 1) throw new StaleTargetError();
+    row.launched = true;
   }
 
   private async work(
@@ -623,46 +730,80 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
       : undefined;
     const cancelling = run.cancelRequestedAt !== null;
 
-    if (!row.launched && !cancelling) {
-      try {
-        await startDetachedStep(connection, {
-          id: row.stepId,
-          script: run.body,
-          env: environmentOf(run.parameters),
-          // Written to files on the server by the launch itself, from its standard input only (ADR 0042).
-          ...(handed.values.length === 0
-            ? {}
-            : { secrets: Object.fromEntries(handed.values.map((v) => [v.name, v.value])) }),
-          ...(sudo === undefined ? {} : { sudo }),
-        });
-      } catch (error) {
-        if (error instanceof SshStepError) {
-          return { kind: 'start_failed', message: error.message };
-        }
-        throw error;
-      }
-      await this.db.commandRunTarget.updateMany({
-        where: { id: row.id, state: 'running' },
-        data: { launched: true },
-      });
-      row.launched = true;
-    }
-
     let status: StepStatus;
     try {
-      status = await getStepStatus(connection, row.stepId);
+      status = possiblyDispatched(row)
+        ? await getStepStatus(connection, row.stepId, undefined, run.bodySha256)
+        : await startDetachedStep(
+            connection,
+            {
+              id: row.stepId,
+              script: run.body,
+              env: environmentOf(run.parameters),
+              // Written to files on the server by the launch itself, from its standard input only (ADR 0042).
+              ...(handed.values.length === 0
+                ? {}
+                : { secrets: Object.fromEntries(handed.values.map((v) => [v.name, v.value])) }),
+              ...(sudo === undefined ? {} : { sudo }),
+            },
+            () => this.markLaunchAttempt(row),
+          );
     } catch (error) {
+      if (
+        error instanceof SshStepLaunchRefusedError ||
+        (error instanceof SshInputError && !possiblyDispatched(row))
+      ) {
+        return { kind: 'start_failed', message: error.message };
+      }
+      if (error instanceof SshStepError && error.code === 'ssh_step_conflict') {
+        return this.identityLost();
+      }
       if (error instanceof SshStepError && error.code === 'ssh_step_not_found') {
+        if (!row.launched && !this.acknowledgementExpired(row)) {
+          return { kind: 'running', progressed: false };
+        }
         return { kind: 'gone' };
       }
       throw error;
     }
+    if (status.scriptSha256 !== run.bodySha256) {
+      return status.state === 'unknown' && status.scriptSha256 === ''
+        ? this.statusPending(row)
+        : this.identityLost();
+    }
+    if (status.state === 'unknown') return this.statusPending(row);
+    if (!row.launched) await this.acknowledgeLaunch(row);
 
+    try {
+      return await this.follow(connection, row, context, handed.scrubber, status, sudo, cancelling);
+    } catch (error) {
+      // Catch step identity refusal here, before SshService translates it into a generic SSH error.
+      if (
+        error instanceof SshStepError &&
+        (error.code === 'ssh_step_conflict' || error.code === 'ssh_step_not_found')
+      ) {
+        return this.identityLost();
+      }
+      throw error;
+    }
+  }
+
+  private async follow(
+    connection: SshSession['connection'],
+    row: TargetRow,
+    context: TargetContext,
+    scrubber: OutputScrubber | undefined,
+    status: StepStatus,
+    sudo: SudoOptions | undefined,
+    cancelling: boolean,
+  ): Promise<WorkResult> {
+    const run = row.run;
     // Stop it when a person asked, or when it ran too long.
     const deadline = (row.startedAt ?? new Date()).getTime() + run.timeoutSeconds * 1000;
+    let stopped = false;
     if (status.state === 'running' && (cancelling || Date.now() > deadline)) {
       if (!cancelling && row.errorCode !== 'timeout') {
-        const message = `The script did not finish within ${String(run.timeoutSeconds)} seconds and was stopped.`;
+        const message = `The script did not finish within ${String(run.timeoutSeconds)} seconds; Swellwright requested that it stop.`;
         await this.db.commandRunTarget.updateMany({
           where: { id: row.id, state: 'running' },
           data: { errorCode: 'timeout', errorMessage: message },
@@ -670,34 +811,35 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
         row.errorCode = 'timeout';
         row.errorMessage = message;
       }
-      await cancelStep(connection, row.stepId, { ...(sudo === undefined ? {} : { sudo }) });
-      status = await getStepStatus(connection, row.stepId);
+      stopped =
+        (await cancelStep(connection, row.stepId, {
+          expectedScriptSha256: run.bodySha256,
+          ...(sudo === undefined ? {} : { sudo }),
+        })) === 'cancelled';
+      status = await getStepStatus(connection, row.stepId, undefined, run.bodySha256);
+      if (status.scriptSha256 !== run.bodySha256 || status.state === 'unknown')
+        return this.identityLost();
     }
 
     // The status was read first: when it says the step is over, everything it wrote is in the files.
-    const drained = await this.drain(connection, row, status, handed.scrubber);
+    const drained = await this.drain(connection, row, status, scrubber);
 
     if (status.state === 'exited') {
-      return { kind: 'exited', exitCode: status.exitCode ?? -1, truncated: drained.truncated };
+      return {
+        kind: 'exited',
+        exitCode: status.exitCode ?? -1,
+        truncated: drained.truncated,
+        stopped,
+      };
     }
     if (status.state === 'lost') {
       return {
         kind: 'lost',
         truncated: drained.truncated,
         code: 'step_lost',
+        processGone: true,
         message:
           "The script's process is gone and left no exit status (the server may have been rebooted or the process killed).",
-      };
-    }
-    if (
-      status.state === 'unknown' &&
-      Date.now() - (row.startedAt ?? new Date()).getTime() > UNKNOWN_STEP_MS
-    ) {
-      return {
-        kind: 'lost',
-        truncated: drained.truncated,
-        code: 'step_lost',
-        message: 'The script never started a process on the server.',
       };
     }
     context.startFailures = 0;
@@ -749,6 +891,7 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
           stream,
           fromOffset: state.read,
           maxBytes: Math.min(READ_BYTES, limit - state.read),
+          expectedScriptSha256: row.run.bodySha256,
         });
         if (slice.data.length === 0) {
           break;
@@ -864,8 +1007,9 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
     row: TargetRow,
     exitCode: number,
     truncated: boolean,
+    stopped: boolean,
     info: Awaited<ReturnType<ServersService['connectionInfo']>>,
-  ): Promise<'done'> {
+  ): Promise<'done' | 'quiet'> {
     const cancelling = row.run.cancelRequestedAt !== null;
     if (exitCode === 0) {
       return this.end(row, 'succeeded', { exitCode }, info, truncated);
@@ -879,7 +1023,7 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
         truncated,
       );
     }
-    if (cancelling && (exitCode === 143 || exitCode === 137)) {
+    if (cancelling && stopped && (exitCode === 143 || exitCode === 137)) {
       return this.end(
         row,
         'cancelled',
@@ -901,9 +1045,14 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
     detail: { exitCode?: number; errorCode?: string; errorMessage?: string | null },
     info?: Awaited<ReturnType<ServersService['connectionInfo']>>,
     truncated = false,
-  ): Promise<'done'> {
+  ): Promise<'done' | 'quiet'> {
     const ended = await this.db.commandRunTarget.updateMany({
-      where: { id: row.id, state: 'running' },
+      where: {
+        id: row.id,
+        state: row.state,
+        launched: row.launched,
+        launchAttemptedAt: row.launchAttemptedAt,
+      },
       data: {
         state,
         finishedAt: new Date(),
@@ -915,17 +1064,17 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
           : { errorMessage: detail.errorMessage?.slice(0, 500) ?? null }),
       },
     });
+    if (ended.count !== 1) return 'quiet';
     const mayRemove =
-      ended.count === 1 &&
       info !== undefined &&
       !truncated &&
       (state === 'succeeded' || state === 'failed' || state === 'cancelled') &&
       row.launched &&
       row.accessId !== null;
     if (mayRemove) {
-      await this.removeRecord(row, info);
-    } else if (ended.count === 1 && state === 'lost' && info !== undefined) {
-      await this.sweepSecrets(row, info);
+      await this.removeRecord(row);
+    } else if (state === 'lost' && info !== undefined) {
+      await this.sweepSecrets(row);
     }
     return 'done';
   }
@@ -935,21 +1084,23 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
    * could remove only what the login user owns, and root owns these. Remove them through sudo; the record, which is the
    * only trace of what happened, stays (ADR 0042). Best effort, like the removal of a record.
    */
-  private async sweepSecrets(
-    row: TargetRow,
-    info: Awaited<ReturnType<ServersService['connectionInfo']>>,
-  ): Promise<void> {
-    const entry = info.access.find((candidate) => candidate.id === row.accessId);
-    if (!entry || this.stopping || !row.launched || !row.run.sudo || row.run.secrets.length === 0) {
+  private async sweepSecrets(row: TargetRow): Promise<void> {
+    const binding = this.targetBinding(row);
+    if (
+      binding === null ||
+      this.stopping ||
+      !row.launched ||
+      !row.run.sudo ||
+      row.run.secrets.length === 0
+    ) {
       return;
     }
     try {
       await this.ssh.withAccess(
-        { address: info.address, port: info.port, hostKeyTypes: info.hostKeyTypes },
-        info.fingerprints,
-        entry,
+        binding,
         async ({ connection, sudoPassword }) => {
           await removeStepSecrets(connection, row.stepId, {
+            expectedScriptSha256: row.run.bodySha256,
             sudo: sudoPassword === undefined ? {} : { password: sudoPassword },
           });
         },
@@ -963,21 +1114,17 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
   }
 
   /** Best effort: the output is stored, so a record that stays on the server is only untidy. */
-  private async removeRecord(
-    row: TargetRow,
-    info: Awaited<ReturnType<ServersService['connectionInfo']>>,
-  ): Promise<void> {
-    const entry = info.access.find((candidate) => candidate.id === row.accessId);
-    if (!entry || this.stopping) {
+  private async removeRecord(row: TargetRow): Promise<void> {
+    const binding = this.targetBinding(row);
+    if (binding === null || this.stopping) {
       return;
     }
     try {
       await this.ssh.withAccess(
-        { address: info.address, port: info.port, hostKeyTypes: info.hostKeyTypes },
-        info.fingerprints,
-        entry,
+        binding,
         async ({ connection, sudoPassword }) => {
           await removeStep(connection, row.stepId, {
+            expectedScriptSha256: row.run.bodySha256,
             ...(row.run.sudo
               ? { sudo: sudoPassword === undefined ? {} : { password: sudoPassword } }
               : {}),
@@ -1015,7 +1162,10 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
         return;
       }
       const state: CommandRunState =
-        run.cancelRequestedAt !== null
+        run.cancelRequestedAt !== null &&
+        count('lost') === 0 &&
+        count('failed') === 0 &&
+        count('cancelled') > 0
           ? 'cancelled'
           : count('succeeded') === total
             ? 'succeeded'

@@ -32,7 +32,12 @@ import { type Database, Prisma, type Secret, type VaultMeta } from '@swellwright
 import { AuditService } from '../audit/audit.service.js';
 import { type RequestMeta, requireDatabase } from '../auth/context.js';
 import { WindowLimiter } from '../auth/rate-limit.js';
-import { RateLimitedException, SecretExpiredException, VaultSealedException } from '../http.js';
+import {
+  RateLimitedException,
+  SecretDestinationUnapprovedException,
+  SecretExpiredException,
+  VaultSealedException,
+} from '../http.js';
 import { CLOCK, DATABASE, VAULT_KDF } from '../tokens.js';
 import { expiryView, isExpired } from './expiry.js';
 import { deriveKey, KDF_SALT_BYTES, type KdfParams } from './kdf.js';
@@ -125,6 +130,29 @@ export interface RunSecretRequest {
 export interface TakenSecret {
   readonly value: string;
   readonly row: Secret;
+}
+
+/** One secret a bound read takes (ADR 0051): which one, of which kinds, and the words of its two ordinary failures. */
+export interface BoundSecret {
+  readonly id: string;
+  readonly types: readonly SecretType[];
+  readonly missing: string;
+  readonly wrongKind: (row: Secret) => string;
+}
+
+/**
+ * What the check of a recipient found (ADR 0051): the recipient as it is now (`context`, from which the caller builds
+ * its connection) and the secrets that were approved for it.
+ */
+export interface Binding<C> {
+  readonly context: C;
+  readonly secrets: readonly BoundSecret[];
+}
+
+/** The values of a bound read, in the order of `Binding.secrets`, with the recipient they were approved for. */
+export interface BoundValues<C> {
+  readonly context: C;
+  readonly values: readonly string[];
 }
 
 export function toSecretView(row: Secret, nowMs: number): SecretView {
@@ -405,17 +433,19 @@ export class VaultService implements OnApplicationShutdown {
   }
 
   /**
-   * Creates a secret and lets the caller do more in the same transaction: the connection to a panel that was just
-   * tried with this token is saved together with it, so there is never a token without its connection or the other
-   * way round (ADR 0041). If `inside` throws, the secret is not created.
+   * Creates a secret and lets the caller do more in the same transaction: the connection to a panel is saved together
+   * with its token, so there is never a token without its connection or the other way round (ADR 0041, ADR 0051).
+   * `before` runs with the shared vault lock held, before anything is written or the audit lock is taken. The caller
+   * takes its destination lock and compares what it expects there; if `before` or `inside` throws, nothing is created.
    */
   createWithin(
     actor: Actor,
     request: CreateSecretRequest,
     meta: RequestMeta,
     inside: (tx: Prisma.TransactionClient, secret: SecretView) => Promise<void>,
+    before?: (tx: Prisma.TransactionClient) => Promise<void>,
   ): Promise<SecretView> {
-    return this.serial.run(() => this.createNow(actor, request, meta, inside));
+    return this.serial.run(() => this.createNow(actor, request, meta, inside, before));
   }
 
   private async createNow(
@@ -423,6 +453,7 @@ export class VaultService implements OnApplicationShutdown {
     request: CreateSecretRequest,
     meta: RequestMeta,
     inside?: (tx: Prisma.TransactionClient, secret: SecretView) => Promise<void>,
+    before?: (tx: Prisma.TransactionClient) => Promise<void>,
   ): Promise<SecretView> {
     const kek = this.openKey();
     const id = randomUUID();
@@ -430,6 +461,9 @@ export class VaultService implements OnApplicationShutdown {
     try {
       const row = await this.db.$transaction(async (tx) => {
         await this.lockCurrentKey(tx);
+        if (before) {
+          await before(tx);
+        }
         const created = await tx.secret.create({
           data: {
             id,
@@ -677,6 +711,11 @@ export class VaultService implements OnApplicationShutdown {
     // Read the row first: a rotation that rewrapped it has advanced the version in the same commit.
     await this.requireCurrentKey(this.db);
     const kek = this.openKey();
+    return { kek, row: await this.check(row, request) };
+  }
+
+  /** What `admit` decides about a row that was read: it exists, is of a kind the consumer may have, is the version meant and has not expired. */
+  private async check(row: Secret | null | undefined, request: UseRequest): Promise<Secret> {
     if (!row) {
       throw new NotFoundException(request.missing);
     }
@@ -693,35 +732,105 @@ export class VaultService implements OnApplicationShutdown {
       row.expiresAt !== null &&
       isExpired(row.expiresAt, this.now())
     ) {
-      await this.noteRefusal(row, request.consumer);
+      await this.noteRefusal(row.id, row.type, 'expired', request.consumer);
       throw new SecretExpiredException({ id: row.id, name: row.name, expiresAt: row.expiresAt });
     }
-    return { kek, row };
+    return row;
   }
 
-  /** Records that an expired secret was asked for, at most once per secret per ten minutes. No value, ever. */
-  private async noteRefusal(row: Secret, consumer: SecretConsumer): Promise<void> {
+  /**
+   * The values of secrets for a recipient that is checked in the same step (ADR 0051). `bind` runs in a database
+   * transaction: it reads the recipient as it is now, checks that the secrets it needs were approved for it, and returns
+   * the recipient and those secrets. The secrets are read in the same transaction, so the values that are decrypted are
+   * the ones that were approved for the recipient the caller connects to, and the caller builds its connection from
+   * `context` and nothing else. Every secret of the batch is checked (kind, expiry) before any is decrypted. A refused
+   * approval is recorded like a refused expiry, at most once per secret in ten minutes. The shared vault lock
+   * precedes any destination lock, so the key generation and encrypted rows agree. `bind` uses only its transaction
+   * client and must not do network work. The transaction ends before any value can leave this method.
+   */
+  takeBound<C>(
+    consumer: SecretConsumer,
+    options: UseOptions | undefined,
+    bind: (tx: Prisma.TransactionClient) => Promise<Binding<C>>,
+  ): Promise<BoundValues<C>> {
+    return this.serial.run(async () => {
+      this.openKey();
+      let read: { binding: Binding<C>; rows: Secret[] };
+      try {
+        read = await this.db.$transaction(async (tx) => {
+          await this.lockCurrentKey(tx);
+          const binding = await bind(tx);
+          const rows =
+            binding.secrets.length === 0
+              ? []
+              : await tx.secret.findMany({
+                  where: { id: { in: binding.secrets.map((secret) => secret.id) } },
+                });
+          return { binding, rows };
+        });
+      } catch (error) {
+        if (error instanceof SecretDestinationUnapprovedException) {
+          await this.noteRefusal(
+            error.refusal.secretId,
+            null,
+            `destination_${error.refusal.reason}`,
+            consumer,
+          );
+        }
+        throw error;
+      }
+      const kek = this.openKey();
+      const byId = new Map(read.rows.map((row) => [row.id, row]));
+      const rows: Secret[] = [];
+      for (const secret of read.binding.secrets) {
+        rows.push(await this.check(byId.get(secret.id), { ...secret, consumer, options }));
+      }
+      const values = rows.map((row) => {
+        try {
+          return decryptSecret(kek, { id: row.id, version: row.version, type: row.type }, row);
+        } catch {
+          this.logger.error(
+            `secret ${row.id} did not decrypt: the stored blobs do not match their context`,
+          );
+          throw new InternalServerErrorException('The secret could not be decrypted.');
+        }
+      });
+      return { context: read.binding.context, values };
+    });
+  }
+
+  /**
+   * Records that a secret was refused to a consumer (it expired, or it was not approved for the destination), at most
+   * once per secret and reason per ten minutes. No value, ever.
+   */
+  private async noteRefusal(
+    id: string,
+    type: SecretType | null,
+    reason: string,
+    consumer: SecretConsumer,
+  ): Promise<void> {
     const now = this.now();
-    const last = this.refusals.get(row.id);
+    const key = `${id}:${reason}`;
+    const last = this.refusals.get(key);
     if (last !== undefined && now - last < REFUSAL_NOTE_WINDOW_MS) {
       return;
     }
     if (this.refusals.size > 1000) {
-      for (const [id, at] of this.refusals) {
+      for (const [seen, at] of this.refusals) {
         if (now - at >= REFUSAL_NOTE_WINDOW_MS) {
-          this.refusals.delete(id);
+          this.refusals.delete(seen);
         }
       }
     }
-    this.refusals.set(row.id, now);
+    this.refusals.set(key, now);
     await this.audit.note({
       action: 'secret.use_refused',
       outcome: 'denied',
       actor: null,
-      object: { type: 'secret', id: row.id },
+      object: { type: 'secret', id },
       details: {
-        reason: 'expired',
-        secret_type: row.type,
+        reason,
+        ...(type === null ? {} : { secret_type: type }),
         consumer: consumer.kind,
         consumer_id: consumer.id,
       },
@@ -750,47 +859,8 @@ export class VaultService implements OnApplicationShutdown {
     return taken.value;
   }
 
-  /**
-   * The value of a secret for a connection to a server (ADR 0037). The type must be the one the access method needs, so
-   * an entry cannot be pointed at a secret of another kind. The operation that connects records its own use
-   * (`server.access.verified`, `server.facts.refreshed`). The caller keeps the value in memory for the length of the call
-   * and nowhere else.
-   */
-  async readForServer(
-    id: string,
-    type: 'ssh_password' | 'ssh_key',
-    consumer: SecretConsumer,
-    options?: UseOptions,
-  ): Promise<string> {
-    const taken = await this.takeValue({
-      id,
-      types: [type],
-      consumer,
-      options,
-      missing: 'The secret that this access entry names no longer exists.',
-      wrongKind: (row) =>
-        `The secret "${row.name}" is not of the kind "${type}" that this access entry needs.`,
-    });
-    return taken.value;
-  }
-
-  /**
-   * The API token of a panel for the connection to it (ADR 0041). Not a reveal: no person asked, and the connection
-   * records its own checks (`panel.connected`, `panel.tested`). The secret must be of kind `panel_token`; an expired one
-   * is refused like any other (ADR 0042). `connection` is the id of the panel connection, for the record of a refusal.
-   */
-  async readForPanel(id: string, connection?: string, options?: UseOptions): Promise<string> {
-    const taken = await this.takeValue({
-      id,
-      types: ['panel_token'],
-      consumer: { kind: 'panel', id: connection ?? id },
-      options,
-      missing: 'The secret that holds the token of the panel no longer exists.',
-      wrongKind: (row) =>
-        `The secret "${row.name}" is not of the kind "panel_token" that a panel connection needs.`,
-    });
-    return taken.value;
-  }
+  // The credentials of a server (ADR 0037) and the token of the panel (ADR 0041) are taken only through `takeBound`,
+  // with the check of their destination (ADR 0051): `SshService.withAccess` and the panel's `PanelBinding`.
 
   /**
    * The values of the secrets a command run was handed (ADR 0042), for delivery to a server and for taking them out of

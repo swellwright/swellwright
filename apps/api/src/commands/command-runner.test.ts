@@ -137,14 +137,14 @@ describe('the runner follows a script through trouble', { skip: !databaseUrl }, 
   });
 
   it('fails a server that cannot start the script and shows why', async () => {
-    const host = await h.host(standardPrograms(), { launchFailure: 'sudo failed' });
+    const host = await h.host(standardPrograms(), { launchFailure: 'invalid step frame' });
     const id = await h.server(host);
     const done = await h.finished(
       (await h.createRun(h.operator, h.inline([id], '# fake:hello\n', { sudo: true }))).id,
     );
     assert.equal(targetOf(done, 0).state, 'failed');
     assert.equal(targetOf(done, 0).errorCode, 'start_failed');
-    assert.match(targetOf(done, 0).errorMessage ?? '', /sudo failed/u);
+    assert.match(targetOf(done, 0).errorMessage ?? '', /invalid step frame/u);
   });
 
   it('fails a server that does not answer at all after two tries, and goes on with the others', async () => {
@@ -176,7 +176,7 @@ describe('the runner follows a script through trouble', { skip: !databaseUrl }, 
     const afterDelete = await h.waitFor(
       run.id,
       'the deleted server to end',
-      (r) => targetOf(r, 0).state === 'failed',
+      (r) => targetOf(r, 0).state === 'lost',
     );
     assert.equal(targetOf(afterDelete, 0).errorCode, 'server_deleted');
     assert.equal(targetOf(afterDelete, 0).serverId, null);
@@ -439,6 +439,8 @@ describe('a restart of the server during a run', { skip: !databaseUrl }, () => {
         startedAt: null,
         finishedAt: null,
         launched: false,
+        launchAttemptedAt: null,
+        lastContactAt: null,
         exitCode: null,
         stepId: `sw-again-${second.id}`,
       },

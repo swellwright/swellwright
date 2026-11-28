@@ -102,6 +102,7 @@ import { ApiErrorSchema } from './errors.js';
 import {
   ConnectPanelRequestSchema,
   ConnectPanelWithTokenRequestSchema,
+  DisconnectPanelQuerySchema,
   PanelApiTokenListSchema,
   PanelConfigProfileAnswerSchema,
   PanelConfigProfileListSchema,
@@ -153,17 +154,22 @@ import {
   AccessParamsSchema,
   AccessVerificationSchema,
   AddAccessRequestSchema,
+  ApproveSecretDestinationRequestSchema,
   CreateServerRequestSchema,
   HostKeyAcceptedSchema,
   HostKeyParamsSchema,
   HostKeyScanSchema,
   PinHostKeyRequestSchema,
+  RevokeSecretDestinationQuerySchema,
+  SecretDestinationParamsSchema,
   ServerAccessSchema,
   ServerFactsRecordSchema,
   ServerHostKeySchema,
   ServerIdParamsSchema,
   ServerListQuerySchema,
   ServerListSchema,
+  ServerSecretDestinationListSchema,
+  ServerSecretDestinationSchema,
   ServerViewSchema,
   UpdateAccessRequestSchema,
   UpdateServerRequestSchema,
@@ -1230,7 +1236,7 @@ export const updateServerRoute = defineRoute({
   tags: ['servers'],
   summary: 'Change a server',
   description:
-    'Any field, including the state: the five states may follow one another freely, and the audit record keeps the old and the new one. A taken name answers 409.',
+    'Any field, including the state: the five states may follow one another freely, and the audit record keeps the old and the new one. A taken name answers 409. A new address or SSH port is a new destination (ADR 0051): the pinned host keys are removed, the results of earlier checks and the collected facts are cleared, `sshDestinationRevision` moves forward, and no stored secret is sent to the server until its key is pinned again and a person who manages secrets approves the secrets again. The access entries stay.',
   auth: 'any',
   permission: 'servers:write',
   request: { params: ServerIdParamsSchema, body: UpdateServerRequestSchema },
@@ -1258,7 +1264,7 @@ export const pinHostKeyRoute = defineRoute({
   tags: ['servers'],
   summary: 'Pin a host key by hand',
   description:
-    'Pins a fingerprint the person checked (for example from the provider console). Idempotent: pinning the same fingerprint again changes nothing and answers 200 with the key that is there; a new key answers 201.',
+    'Pins a fingerprint the person checked (for example from the provider console). Idempotent: pinning the same fingerprint again changes nothing and answers 200 with the key that is there; a new key answers 201, moves `sshDestinationRevision` forward and asks for the approvals of the stored secrets again (ADR 0051). 409 `destination_changed` when `expectedRevision` is given and is not the current one.',
   auth: 'any',
   permission: 'servers:write',
   request: { params: ServerIdParamsSchema, body: PinHostKeyRequestSchema },
@@ -1275,7 +1281,7 @@ export const revokeHostKeyRoute = defineRoute({
   tags: ['servers'],
   summary: 'Revoke a pinned host key',
   description:
-    'For a server that was reinstalled: the old key must stop being trusted. Nothing connects to a server whose keys are all revoked until a new one is pinned.',
+    'For a server that was reinstalled: the old key must stop being trusted. Nothing connects to a server whose keys are all revoked until a new one is pinned. Moves `sshDestinationRevision` forward: the approvals of the stored secrets are asked for again (ADR 0051).',
   auth: 'any',
   permission: 'servers:write',
   request: { params: HostKeyParamsSchema },
@@ -1289,7 +1295,7 @@ export const addAccessRoute = defineRoute({
   tags: ['servers'],
   summary: 'Add a way to log in',
   description:
-    'The entry names vault secrets and holds no value. A password entry needs a secret of kind `ssh_password`, a key entry one of kind `ssh_key`, and the sudo secret one of kind `ssh_password`; anything else answers 400, as does a secret that does not exist. A server has at most five entries (409 beyond that). A secret in use cannot be deleted from the vault.',
+    'The entry names vault secrets and holds no value. A password entry needs a secret of kind `ssh_password`, a key entry one of kind `ssh_key`, and the sudo secret one of kind `ssh_password`; anything else answers 400, as does a secret that does not exist. A server has at most five entries (409 beyond that). A secret in use cannot be deleted from the vault. Naming a secret does not send it anywhere: a person who manages secrets approves it for the server first (`loginDestinationStatus`, ADR 0051).',
   auth: 'any',
   permission: 'servers:write',
   request: { params: ServerIdParamsSchema, body: AddAccessRequestSchema },
@@ -1302,7 +1308,8 @@ export const updateAccessRoute = defineRoute({
   path: '/servers/{id}/access/{accessId}',
   tags: ['servers'],
   summary: 'Change a way to log in',
-  description: 'The same rules as when adding: the result must be consistent.',
+  description:
+    'The same rules as when adding: the result must be consistent. Changing the username, authentication method, login secret reference or sudo secret reference invalidates bindings to this entry for existing command targets and user artifact copies. Changing only priority does not.',
   auth: 'any',
   permission: 'servers:write',
   request: { params: AccessParamsSchema, body: UpdateAccessRequestSchema },
@@ -1323,7 +1330,7 @@ export const removeAccessRoute = defineRoute({
 });
 
 const SSH_ERRORS =
-  'Errors: 404 (no such server or entry), 409 `host_key_not_pinned` (nothing is pinned yet), `host_key_mismatch` (the server shows another key than the pinned one: `details` has `expected` and `actual`), `address_not_allowed` (the outbound policy refuses the address), `secret_expired` (a secret the access entry names has expired: nothing was sent with it; `details` has `secretId` and `secretName`; renew its expiry or replace the secret), 423 `vault_sealed`, 429 `rate_limited`.';
+  'Errors: 404 (no such server or entry), 409 `host_key_not_pinned` (nothing is pinned yet), `host_key_mismatch` (the server shows another key than the pinned one: `details` has `expected` and `actual`), `address_not_allowed` (the outbound policy refuses the address), `secret_expired` (a secret the access entry names has expired: nothing was sent with it; `details` has `secretId` and `secretName`; renew its expiry or replace the secret), `secret_destination_unapproved` (nobody who manages secrets approved sending this secret to the server as it is now: nothing was sent; `details` has `secretId`, `purpose` and `reason`), `destination_changed` (the address, port or pinned keys changed while the operation was prepared: nothing was sent), 423 `vault_sealed`, 429 `rate_limited`.';
 
 export const scanHostKeyRoute = defineRoute({
   operationId: 'scanHostKey',
@@ -1345,7 +1352,7 @@ export const acceptHostKeyRoute = defineRoute({
   tags: ['servers'],
   summary: 'Pin the host key the person confirmed',
   description:
-    'Reads the key again and pins it only when it is exactly the fingerprint the person confirmed (otherwise 409 `host_key_mismatch`, nothing stored), with the source `scan`. Pinning a key that is pinned already changes nothing and answers 200. When other keys are pinned, a different key needs `replace: true`, which revokes them in the same step (the operating system was reinstalled); without it: 409 `host_key_replace_required`. Both the pin and the revocations are audit records. Other errors: 404, 409 `address_not_allowed`, 429, 502 `ssh_connect_failed`, 504 `ssh_timeout`.',
+    'Reads the key again and pins it only when it is exactly the fingerprint the person confirmed (otherwise 409 `host_key_mismatch`, nothing stored), with the source `scan`. Pinning a key that is pinned already changes nothing and answers 200. When other keys are pinned, a different key needs `replace: true`, which revokes them in the same step (the operating system was reinstalled); without it: 409 `host_key_replace_required`. Both the pin and the revocations are audit records. A new key moves `sshDestinationRevision` forward and asks for the approvals of the stored secrets again (ADR 0051); 409 `destination_changed` when `expectedRevision` is given and is not the current one (the address, port or keys changed after the scan). Other errors: 404, 409 `address_not_allowed`, 429, 502 `ssh_connect_failed`, 504 `ssh_timeout`.',
   auth: 'any',
   permission: 'servers:write',
   request: { params: ServerIdParamsSchema, body: AcceptHostKeyRequestSchema },
@@ -1361,7 +1368,7 @@ export const verifyAccessRoute = defineRoute({
   path: '/servers/{id}/access/{accessId}/verify',
   tags: ['servers'],
   summary: 'Try an access entry',
-  description: `Logs in with that entry (the host key must be pinned and is checked before any credential is sent) and runs read-only probes: \`id -un\`, \`id -u\` and a sudo check (with the stored sudo secret on standard input when there is one, otherwise \`sudo -n\`). A login that does not work is a result: 200 with \`ok: false\` and the code and message. The time and the outcome are kept on the entry. ${SSH_ERRORS}`,
+  description: `Logs in with that entry (the host key must be pinned and is checked before any credential is sent) and runs read-only probes: \`id -un\`, \`id -u\` and a sudo check (with the stored sudo secret on standard input when there is one, otherwise \`sudo -n\`). A login that does not work is a result: 200 with \`ok: false\` and the code and message. The time and outcome are kept only while the SSH destination and access binding still match. A result for a superseded binding is not stored on the entry (409 \`destination_changed\`). ${SSH_ERRORS}`,
   auth: 'any',
   permission: 'servers:write',
   request: { params: AccessParamsSchema },
@@ -1395,8 +1402,56 @@ export const getFactsRoute = defineRoute({
   responses: { 200: { description: 'The facts.', schema: ServerFactsRecordSchema } },
 });
 
+export const listSecretDestinationsRoute = defineRoute({
+  operationId: 'listServerSecretDestinations',
+  method: 'get',
+  path: '/servers/{id}/secret-destinations',
+  tags: ['servers'],
+  summary: 'Where stored secrets may be sent on this server',
+  description:
+    'The secrets the access entries name, each with whether it may be sent to the server as it is now (ADR 0051), and the approvals that exist, current or stale, with the address, the port, the pinned host keys and the revision they describe. Never a value.',
+  auth: 'any',
+  permission: 'servers:read',
+  request: { params: ServerIdParamsSchema },
+  responses: {
+    200: { description: 'The approvals.', schema: ServerSecretDestinationListSchema },
+  },
+});
+
+export const approveSecretDestinationRoute = defineRoute({
+  operationId: 'approveServerSecretDestination',
+  method: 'put',
+  path: '/servers/{id}/secret-destinations/{secretId}/{purpose}',
+  tags: ['servers'],
+  summary: 'Approve sending a stored secret to this server',
+  description:
+    'Allows Swellwright to send the secret to the server as it is now: its address, SSH port and pinned host keys, named by `expectedRevision`. The approval ends when any of them changes. Purpose `ssh`: the secret must be of kind `ssh_password` or `ssh_key`. Needs a pinned host key (409 `host_key_not_pinned`). Nothing is decrypted and the vault may be sealed. Approving again for the same revision changes nothing. Recorded as `secret.destination.granted`. Errors: 404 (no such server or secret), 400 (a secret of another kind), 409 `destination_changed`.',
+  auth: 'session',
+  permission: 'vault:manage',
+  stepUp: true,
+  request: { params: SecretDestinationParamsSchema, body: ApproveSecretDestinationRequestSchema },
+  responses: { 200: { description: 'The approval.', schema: ServerSecretDestinationSchema } },
+});
+
+export const revokeSecretDestinationRoute = defineRoute({
+  operationId: 'revokeServerSecretDestination',
+  method: 'delete',
+  path: '/servers/{id}/secret-destinations/{secretId}/{purpose}',
+  tags: ['servers'],
+  summary: 'Withdraw an approval',
+  description:
+    'Withdrawal blocks new admissions; it does not cancel an operation already admitted or stop a detached process. `expectedRevision` names the approval that was shown, current or stale; an approval given meanwhile for another revision is kept (409 `destination_changed`). 204 also when there is no approval. Recorded as `secret.destination.revoked`.',
+  auth: 'session',
+  permission: 'vault:manage',
+  stepUp: true,
+  request: { params: SecretDestinationParamsSchema, query: RevokeSecretDestinationQuerySchema },
+  responses: {
+    204: { description: 'There is no approval now.', schema: z.undefined(), empty: true },
+  },
+});
+
 const RUN_ERRORS =
-  'Errors: 400 `validation_failed` (the body, or a parameter value that does not fit its definition: `details` names it), 404 (no such script or server), 403 `forbidden` (`secrets` is given and the role lacks `vault:reveal`), 409 `confirmation_required` (the level of the run is not `read` and `confirmedLevel` is missing or different; `details.level` says which), 409 `secret_expired` (a secret in `secrets` has expired: nothing was queued; `details` names it), 423 `vault_sealed` (`secrets` is given and the vault is closed: nothing was queued), 429 `rate_limited`. A server that cannot be used (no pinned host key, no access entry) is not an error of the request: its target is `skipped` with the reason, and the others run.';
+  'Errors: 400 `validation_failed` (the body, or a parameter value that does not fit its definition: `details` names it), 404 (no such script or server), 403 `forbidden` (`secrets` is given and the role lacks `vault:reveal`), 409 `confirmation_required` (the level of the run is not `read` and `confirmedLevel` is missing or different; `details.level` says which), 409 `secret_expired` (a secret in `secrets` has expired: nothing was queued; `details` names it), 423 `vault_sealed` (`secrets` is given and the vault is closed: nothing was queued), 429 `rate_limited`. A server with no pinned host key or no approved access entry is `skipped`. If every approved entry needs an expired SSH secret, its target is `failed` with `secret_expired` and no login is attempted. The other targets can still run.';
 
 export const listScriptsRoute = defineRoute({
   operationId: 'listScripts',
@@ -1474,7 +1529,7 @@ export const createCommandRunRoute = defineRoute({
   path: '/command-runs',
   tags: ['commands'],
   summary: 'Run a script or a command on several servers',
-  description: `Queues a run and returns at once; the servers are worked on in the background, at most \`SW_COMMAND_CONCURRENCY\` at a time, each as a target of its own with its own state, exit status and output: one server failing never fails another. The script runs on the server as a detached step, so it survives a dropped connection and a restart of this API. Values of parameters reach it only as environment variables. A vault secret is handed over differently: with \`secrets\` (or a \`secret\` parameter of the script) the runner writes it to a file below the step directory (mode 0600, never in a command line, the environment, the script or the stored run), points \`<NAME>_FILE\` at it and removes it when the script ends, whatever the way; where the output holds the value it shows \`[secret NAME]\` instead (best effort: a script can transform a value). That needs \`vault:reveal\` as well, because a script can print what it reads. The host key must be pinned and the address policy applies. A run whose level is not \`read\` must be confirmed (\`confirmedLevel\`); the engine's approvals come in a later phase. Output can hold secrets: whoever may read servers may read it. ${RUN_ERRORS}`,
+  description: `Queues a run and returns at once; the servers are worked on in the background, at most \`SW_COMMAND_CONCURRENCY\` at a time, each as a target of its own with its own state, exit status and output: one server failing never fails another. At enqueue each target selects the first access entry by priority with confirmed approvals and unexpired secrets for the selected SSH revision. Launch, follow-up, cancellation and cleanup never switch entries. When the binding no longer holds the target fails before launch, or is lost after launch. The script runs on the server as a detached step, so it survives a dropped connection and a restart of this API. Values of parameters reach it only as environment variables. A vault secret is handed over differently: with \`secrets\` (or a \`secret\` parameter of the script) the runner writes it to a file below the step directory (mode 0600, never in a command line, the environment, the script or the stored run), points \`<NAME>_FILE\` at it and removes it when its wrapper ends; where the output holds the value it shows \`[secret NAME]\` instead (best effort: a script can transform a value). That needs \`vault:reveal\` as well, because a script can print what it reads. The host key must be pinned and the address policy applies. A run whose level is not \`read\` must be confirmed (\`confirmedLevel\`); the engine's approvals come in a later phase. Output can hold secrets: whoever may read servers may read it. ${RUN_ERRORS}`,
   auth: 'session',
   permission: 'servers:exec',
   stepUp: true,
@@ -1531,7 +1586,7 @@ export const cancelCommandRunRoute = defineRoute({
   tags: ['commands'],
   summary: 'Stop a run',
   description:
-    'Servers that have not started are cancelled at once; on those that run, the script gets TERM and then KILL. Asking twice is harmless (the second answer is the same run). A run that has ended answers 409.',
+    'Targets not yet dispatched are cancelled without a launch. For running scripts Swellwright attempts TERM and then KILL, using only the original SSH binding. A request is not proof that the script stopped: a lost target keeps the run failed or partial. Asking twice is harmless (the second answer is the same run). A run that has ended answers 409.',
   auth: 'session',
   permission: 'servers:exec',
   stepUp: true,
@@ -1628,13 +1683,16 @@ export const listServerArtifactsRoute = defineRoute({
   responses: { 200: { description: 'The copies.', schema: ServerArtifactListSchema } },
 });
 
+const ARTIFACT_BINDING =
+  'A recorded copy of an unknown or different SSH revision is history only (409 `destination_changed`, no SSH). A user copy additionally requires the access entry and version admitted at push and the same remote home path. When checking several versions at once, their user copies must share one access binding; otherwise check individual versions.';
+
 export const pushArtifactRoute = defineRoute({
   operationId: 'pushServerArtifact',
   method: 'post',
   path: '/servers/{id}/artifacts',
   tags: ['servers'],
   summary: 'Push an artifact to a server',
-  description: `Reads the file of the catalogue and hashes it (a file that is not what its manifest says is never sent), uploads it over SFTP to \`<dir>/<name>/<version>/<file>\` under a temporary name, hashes what arrived on the server and renames it into place only when it matches, sets the mode (a script 0755, a data file 0644, never writable by others) and hashes it once more in its place. A failure leaves no partial file. \`destination: user\` (the default) is \`~/.swellwright/artifacts\` of the login, private to it; \`destination: system\` is \`/var/lib/swellwright/artifacts\`, root-owned, written through sudo. When the same file is already there nothing is uploaded and the answer is 200 \`unchanged\`; a new or replaced copy answers 201 \`pushed\`. One push per server runs at a time. Access entries are tried by priority until one logs in. Needs \`servers:exec\` and a fresh second factor: what is pushed is meant to be run on the server. ${SSH_ERRORS} Also 409 \`artifact_broken\`, \`artifact_busy\` (another push or removal is running on this server), \`artifact_destination_conflict\` (this version is on the server at the other destination: remove it first), \`sudo_unavailable\` (destination \`system\` needs root or a working sudo), \`no_access_entry\`, 502 \`artifact_hash_mismatch\` (the copy on the server does not hash to the catalogue's value: nothing is left there; \`details\` has \`expected\`, \`actual\`, \`stage\`), \`ssh_connect_failed\`, \`ssh_auth_failed\`, \`ssh_key_invalid\`, \`ssh_failed\`, 504 \`ssh_timeout\`.`,
+  description: `Reads the file of the catalogue and hashes it (a file that is not what its manifest says is never sent), uploads it over SFTP to \`<dir>/<name>/<version>/<file>\` under a temporary name, hashes what arrived on the server and renames it into place only when it matches, sets the mode (a script 0755, a data file 0644, never writable by others) and hashes it once more in its place. A failure leaves no partial file. \`destination: user\` (the default) is \`~/.swellwright/artifacts\` of the login, private to it; \`destination: system\` is \`/var/lib/swellwright/artifacts\`, root-owned, written through sudo. When the same file is already there nothing is uploaded and the answer is 200 \`unchanged\`; a new or replaced copy answers 201 \`pushed\`. One push per server runs at a time. A new copy may try access entries by priority; an existing version cannot be reused across destination bindings. ${ARTIFACT_BINDING} Needs \`servers:exec\` and a fresh second factor. ${SSH_ERRORS} Also 409 \`artifact_broken\`, \`artifact_busy\`, \`artifact_destination_conflict\` (the recorded copy uses a different layout), \`sudo_unavailable\`, \`no_access_entry\`, 502 \`artifact_hash_mismatch\`, \`ssh_connect_failed\`, \`ssh_auth_failed\`, \`ssh_key_invalid\`, \`ssh_failed\`, 504 \`ssh_timeout\`.`,
   auth: 'session',
   permission: 'servers:exec',
   stepUp: true,
@@ -1651,7 +1709,7 @@ export const verifyServerArtifactRoute = defineRoute({
   path: '/servers/{id}/artifacts/{name}/verify',
   tags: ['servers'],
   summary: 'Check the copies of an artifact on a server',
-  description: `Hashes each copy on the server (\`sha256sum\`) and compares it with the catalogue: \`ok\`, \`differs\` (somebody or something changed the file) or \`missing\`. A copy of a version the catalogue no longer has is compared with what was pushed. The time and the result are kept and shown. A copy that differs or is missing is a result (200 with \`ok: false\`), not an error. Nothing is repaired: push again to replace it. ${SSH_ERRORS} 404 when no copy of that artifact is on the server.`,
+  description: `Hashes each copy on the server (\`sha256sum\`) and compares it with the catalogue: \`ok\`, \`differs\` or \`missing\`. A copy of a version the catalogue no longer has is compared with what was pushed. The time and the result are kept and shown. A copy that differs or is missing is a result (200 with \`ok: false\`), not an error. Nothing is repaired. ${ARTIFACT_BINDING} ${SSH_ERRORS} 404 when no copy of that artifact is on the server.`,
   auth: 'any',
   permission: 'servers:write',
   request: { params: ServerArtifactParamsSchema, query: VerifyArtifactQuerySchema },
@@ -1666,7 +1724,7 @@ export const removeServerArtifactRoute = defineRoute({
   path: '/servers/{id}/artifacts/{name}/{version}',
   tags: ['servers'],
   summary: 'Remove an artifact from a server',
-  description: `Deletes the copy on the server (and the directories left empty) and forgets it. Needs \`servers:exec\` and a fresh second factor. Nothing is removed that Swellwright did not put there: the path comes from the record of the push and is checked against the layout before anything is deleted. A copy that is already gone is not an error. ${SSH_ERRORS} Also 409 \`artifact_busy\`, \`sudo_unavailable\`.`,
+  description: `Deletes the copy on the server (and the directories left empty) and forgets it. Needs \`servers:exec\` and a fresh second factor. The recorded path is checked against the layout before deletion. A copy that is already gone is not an error. ${ARTIFACT_BINDING} ${SSH_ERRORS} Also 409 \`artifact_busy\`, \`sudo_unavailable\`.`,
   auth: 'session',
   permission: 'servers:exec',
   stepUp: true,
@@ -1675,7 +1733,7 @@ export const removeServerArtifactRoute = defineRoute({
 });
 
 const PANEL_ERRORS =
-  'The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.';
+  'The panel can be refused or slow, and each of those has a code: 409 `panel_not_connected` (nothing is connected), 409 `panel_confirmation_required` (an upgraded connection must be explicitly saved before its token can be used), 409 `panel_check_required` (the confirmed connection has not been tested yet), 409 `panel_unsupported_version`, 502 `panel_unauthorized` (the panel rejected the token), 502 `panel_forbidden` (the token has no scope for this), 502 `panel_unreachable`, 502 `panel_contract_changed` (the panel answered in a shape this release does not know; the message names the endpoint and the field), 504 `panel_timeout`, 429 `panel_rate_limited` (the panel asked to slow down; `Retry-After` is set). 423 `vault_sealed` while the vault that holds the token is sealed.';
 
 export const getPanelConnectionRoute = defineRoute({
   operationId: 'getPanelConnection',
@@ -1696,9 +1754,10 @@ export const connectPanelRoute = defineRoute({
   path: '/panel/connection',
   tags: ['panel'],
   summary: 'Connect to a panel with a token from the vault',
-  description: `Validates the address (https; the same address policy as for servers: loopback, link-local and metadata addresses are refused), asks the panel for its version and health with the token, reads each resource once to find what the token can read, and only then saves the connection (one row; a second call replaces it). Nothing is stored when the panel refuses. The token secret cannot be deleted from the vault while a connection uses it. Recorded as \`panel.connected\`. ${PANEL_ERRORS} 409 \`address_not_allowed\`.`,
+  description: `Validates the address (https; the same address policy as for servers: loopback, link-local and metadata addresses are refused) and saves the connection: the address, the certificate authority and the token belong together, and a change of any of them or confirmation of a migrated connection creates a new \`connectionId\` (ADR 0051). For a migrated connection, explicitly submit the reviewed address, token secret ID and CA (if any). The token is sent to no address before it is saved with it. The saved connection starts as \`pending_check\` and is tested at once (version and health, each resource read once); a panel that refuses or does not answer is the state of the saved connection, not an error. Nothing is read from a connection that has not been tested. Saving decides where a stored token goes, so it needs \`vault:manage\` and a fresh second factor as well as \`panel:write\`. \`expectedConnectionId\` must name the saved connection (null when there is none), otherwise 409 \`destination_changed\`. The token secret cannot be deleted from the vault while a connection uses it. Recorded as \`panel.connected\` and \`panel.tested\`. 404 when there is no such secret, 409 when it is not a \`panel_token\`, 409 \`address_not_allowed\`. While the vault is sealed the connection is saved and stays \`pending_check\` until it is tested.`,
   auth: 'session',
-  permission: 'panel:write',
+  permission: 'vault:manage',
+  stepUp: true,
   request: { body: ConnectPanelRequestSchema },
   responses: { 200: { description: 'The saved connection.', schema: PanelConnectionViewSchema } },
 });
@@ -1709,9 +1768,9 @@ export const connectPanelWithTokenRoute = defineRoute({
   path: '/panel/connection/with-token',
   tags: ['panel'],
   summary: 'Connect to a panel with a token that is not in the vault yet',
-  description: `The wizard path: the token is tried against the panel first, and only when the panel accepts it is the token sealed into the vault (kind \`panel_token\`, the name you give) and the connection saved, in one transaction. Needs \`panel:write\` and \`vault:manage\`, and a fresh second factor, as every route that writes a secret does. Recorded as \`secret.created\` and \`panel.connected\`. ${PANEL_ERRORS} 409 \`address_not_allowed\`, and 409 when the secret name is taken.`,
+  description: `The wizard path: the token is sealed into the vault (kind \`panel_token\`, the name you give) and the connection saved with it in one transaction, then the saved connection is tested as with the other path (ADR 0051). A panel that refuses the token is the state of the saved connection; the secret stays. Needs \`panel:write\` and \`vault:manage\`, and a fresh second factor. \`expectedConnectionId\` must name the saved connection (null when there is none), otherwise 409 \`destination_changed\` and nothing is stored. Recorded as \`secret.created\`, \`panel.connected\` and \`panel.tested\`. 409 \`address_not_allowed\`, 409 when the secret name is taken, 423 \`vault_sealed\`.`,
   auth: 'session',
-  permission: 'panel:write',
+  permission: 'vault:manage',
   stepUp: true,
   request: { body: ConnectPanelWithTokenRequestSchema },
   responses: { 200: { description: 'The saved connection.', schema: PanelConnectionViewSchema } },
@@ -1724,7 +1783,7 @@ export const testPanelRoute = defineRoute({
   tags: ['panel'],
   summary: 'Test the connection',
   description:
-    'Asks the panel again (version, health, every resource once) and saves what it finds as the state of the connection. A panel that does not answer or refuses the token is a result (200 with `ok: false` and the state), not an error. Recorded as `panel.tested` with the outcome. Rate limited per user.',
+    'Asks the panel of the confirmed connection again (version, health, every resource once) and saves what it finds as the state of the connection; the token goes to the saved address only. This does not confirm a migrated connection (409 `panel_confirmation_required`, no request sent). A panel that does not answer or refuses the token is a result (200 with `ok: false` and the state), not an error. Recorded as `panel.tested` with the outcome. Rate limited per user.',
   auth: 'session',
   permission: 'panel:write',
   responses: { 200: { description: 'The result of the test.', schema: PanelTestResultSchema } },
@@ -1737,9 +1796,11 @@ export const disconnectPanelRoute = defineRoute({
   tags: ['panel'],
   summary: 'Disconnect from the panel',
   description:
-    'Forgets the connection and the short-lived memory of what was read. The token stays in the vault: delete the secret separately. Nothing is changed on the panel. Recorded as `panel.disconnected`. 404 when nothing is connected.',
+    'Forgets the connection and the short-lived memory of what was read. The token stays in the vault: delete the secret separately. Nothing is changed on the panel. Needs `vault:manage` and a fresh second factor as well as `panel:write` (ADR 0051). Recorded as `panel.disconnected`. 404 when nothing is connected, 409 `destination_changed` when `expectedConnectionId` is not the saved connection.',
   auth: 'session',
-  permission: 'panel:write',
+  permission: 'vault:manage',
+  stepUp: true,
+  request: { query: DisconnectPanelQuerySchema },
   responses: { 204: { description: 'Disconnected.', schema: z.undefined(), empty: true } },
 });
 
@@ -2097,7 +2158,7 @@ export const calculatePanelImpactRoute = defineRoute({
 });
 
 const SNAPSHOT_ERRORS =
-  'Reading the live panel can fail with the codes of the panel reads: 409 `panel_not_connected`, 409 `panel_unsupported_version`, 502 `panel_unauthorized`, 502 `panel_forbidden`, 502 `panel_unreachable`, 502 `panel_contract_changed`, 504 `panel_timeout`, 429 `panel_rate_limited`, and 423 `vault_sealed` while the vault that holds the token is sealed.';
+  'Reading the live panel can fail with the codes of the panel reads: 409 `panel_not_connected`, 409 `panel_confirmation_required`, 409 `panel_check_required`, 409 `panel_unsupported_version`, 502 `panel_unauthorized`, 502 `panel_forbidden`, 502 `panel_unreachable`, 502 `panel_contract_changed`, 504 `panel_timeout`, 429 `panel_rate_limited`, and 423 `vault_sealed` while the vault that holds the token is sealed.';
 
 export const listPanelSnapshotsRoute = defineRoute({
   operationId: 'listPanelSnapshots',
@@ -2106,7 +2167,7 @@ export const listPanelSnapshotsRoute = defineRoute({
   tags: ['panel'],
   summary: 'The snapshots of the panel',
   description:
-    'Newest first, without their content. `settings` says how often the background job takes one and how many are kept. Reading does not call the panel, and works while no panel is connected (the snapshots of a panel that was disconnected are kept).',
+    'Newest first, without their content. The list groups local history by the configured URL, not by proof of the live connection. `settings` says how often the background job takes one and how many are kept per connection. Reading does not call the panel and lists all history when no connection is configured.',
   auth: 'any',
   permission: 'panel:read',
   request: { query: PanelSnapshotListQuerySchema },
@@ -2119,7 +2180,7 @@ export const createPanelSnapshotRoute = defineRoute({
   path: '/panel/snapshots',
   tags: ['panel'],
   summary: 'Take a snapshot of the panel now',
-  description: `Reads every kind of object the token may read (nodes, hosts, config profiles with their configuration, squads, subscription templates and settings, snippets, node plugins, infrastructure billing) from the panel itself, not from the memory of this server, masks every secret, and keeps the result compressed, with a hash per object and one for the whole. A kind the token cannot read is left out and said so in \`coverage\`. Counts as one forced read of the panel for the rate limit. Recorded as \`panel.snapshot.created\` (counts and hashes, never an object). Afterwards the retention policy removes what is beyond \`SW_PANEL_SNAPSHOT_KEEP\` snapshots, except the newest of each of the last 14 days. 413 \`snapshot_too_large\` when the content passes the size limit. ${SNAPSHOT_ERRORS}`,
+  description: `Reads every kind of object the token may read (nodes, hosts, config profiles with their configuration, squads, subscription templates and settings, snippets, node plugins, infrastructure billing) from the panel itself, not from the memory of this server, masks every secret, and keeps the result compressed, with a hash per object and one for the whole. A kind the token cannot read is left out and said so in \`coverage\`. Counts as one forced read of the panel for the rate limit. Recorded as \`panel.snapshot.created\` (counts and hashes, never an object). Afterwards the retention policy removes what is beyond \`SW_PANEL_SNAPSHOT_KEEP\` snapshots of the admitted connection, except the newest of each of the last 14 days. 413 \`snapshot_too_large\` when the content passes the size limit. ${SNAPSHOT_ERRORS}`,
   auth: 'session',
   permission: 'panel:write',
   request: { body: CreatePanelSnapshotRequestSchema },
@@ -2161,7 +2222,7 @@ export const diffPanelSnapshotRoute = defineRoute({
   path: '/panel/snapshots/{id}/diff',
   tags: ['panel'],
   summary: 'What differs between a snapshot and the live panel or another snapshot',
-  description: `Seen from the snapshot in the path to \`against\`. Objects are matched by uuid (a snippet by name) and compared field by field; an array of objects is matched by its natural key (\`tag\`, \`uuid\`, \`name\`) where it has one, an array that is a set is compared without regard to order, runtime state and timestamps are left out, and a list of clients is only counted. A secret that was rotated shows as changed with \`masked: true\`, never as a value. "No differences" is a result (\`identical: true\`). With \`against=live\` the panel is read through the memory of this server (\`refresh=true\` asks it again; rate limited per user), and the result is kept on the snapshot as the answer to "what changed since". 409 \`snapshot_other_panel\` when the snapshot is from a panel that is not the connected one. ${SNAPSHOT_ERRORS} 404 when a snapshot does not exist.`,
+  description: `Seen from the snapshot in the path to \`against\`. Objects are matched by uuid (a snippet by name) and compared field by field; an array of objects is matched by its natural key (\`tag\`, \`uuid\`, \`name\`) where it has one, an array that is a set is compared without regard to order, runtime state and timestamps are left out, and a list of clients is only counted. A secret that was rotated shows as changed with \`masked: true\`, never as a value. "No differences" is a result (\`identical: true\`). With \`against=live\` the snapshot must belong to the current confirmed connection ID; a matching URL alone does not authorize a live comparison (409 \`snapshot_other_panel\`, no request sent). The panel can then be read through the cache (\`refresh=true\` asks it again; rate limited per user), and the result is kept on that snapshot. A comparison between stored snapshots does not call the panel. ${SNAPSHOT_ERRORS} 404 when a snapshot does not exist.`,
   auth: 'any',
   permission: 'panel:read',
   request: { params: PanelSnapshotParamsSchema, query: PanelDiffQuerySchema },
@@ -2363,7 +2424,7 @@ export const startServerBaselineRunRoute = defineRoute({
   path: '/servers/{id}/baseline-runs',
   tags: ['baselines'],
   summary: 'Check one server against its baseline',
-  description: `Queues a check and returns at once; poll \`GET /baseline-runs/{id}\`. The server is reached with its stored access entries (the pinned host key is required), one read-only script is run in one SSH session, and nothing is changed on the server. ${BASELINE_RUN_ERRORS}`,
+  description: `Queues a check for the selected SSH destination revision and returns at once; poll \`GET /baseline-runs/{id}\`. The check does not follow a changed destination. The server is reached with its stored access entries (the pinned host key is required), one read-only script is run in one SSH session, and nothing is changed on the server. ${BASELINE_RUN_ERRORS}`,
   auth: 'session',
   permission: 'servers:exec',
   stepUp: true,
@@ -2377,7 +2438,7 @@ export const startBaselineRunsRoute = defineRoute({
   path: '/baseline-runs',
   tags: ['baselines'],
   summary: 'Check several servers, or the whole fleet',
-  description: `Queues one run per server and returns at once. The servers are worked on at most \`SW_CHECKS_PARALLELISM\` at a time, one run per server at a time. With \`all\`, every server that has a baseline assigned. ${BASELINE_RUN_ERRORS}`,
+  description: `Queues one run per server for its selected SSH destination revision and returns at once. The servers are worked on at most \`SW_CHECKS_PARALLELISM\` at a time, one run per server at a time. With \`all\`, every server that has a baseline assigned. ${BASELINE_RUN_ERRORS}`,
   auth: 'session',
   permission: 'servers:exec',
   stepUp: true,
@@ -2420,7 +2481,7 @@ export const diffBaselineRunRoute = defineRoute({
   tags: ['baselines'],
   summary: 'What changed since the previous run',
   description:
-    'The drift of one server: the checks whose status got worse or better, the checks whose observed text, flag or list changed (a number only while the check is not passing), and the checks that exist in one baseline only. With `against=previous` (the default) the run is compared with the completed run before it, with an id with that run of the same server. "No differences" is a result (`identical: true`).',
+    'The drift of one server: the checks whose status got worse or better, the checks whose observed text, flag or list changed (a number only while the check is not passing), and the checks that exist in one baseline only. With `against=previous` (the default), only completed runs of the same known SSH destination revision qualify. An explicit ID compares stored runs of the same server without using SSH. "No differences" is a result (`identical: true`).',
   auth: 'any',
   permission: 'servers:read',
   request: { params: CheckRunIdParamsSchema, query: CheckRunDiffQuerySchema },
@@ -2434,7 +2495,7 @@ export const getBaselineFleetRoute = defineRoute({
   tags: ['baselines'],
   summary: 'The state of the fleet against its baselines',
   description:
-    'Every server with the baseline that applies to it, the newest finished run and whether it got better or worse, and the totals.',
+    'Every server with the baseline that applies to it, the newest finished run of its current SSH destination revision and whether it got better or worse, and the totals. Runs from older or unknown revisions remain in history, not in current fleet status.',
   auth: 'any',
   permission: 'servers:read',
   responses: { 200: { description: 'The fleet.', schema: BaselineFleetSchema } },
@@ -2563,6 +2624,9 @@ export const routes = [
   verifyAccessRoute,
   refreshFactsRoute,
   getFactsRoute,
+  listSecretDestinationsRoute,
+  approveSecretDestinationRoute,
+  revokeSecretDestinationRoute,
   listScriptsRoute,
   getScriptRoute,
   createScriptRoute,

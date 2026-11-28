@@ -24,7 +24,7 @@ import {
 import { lastErrorOf } from './panel-errors.js';
 
 /** The states a stored connection can be in: `unconfigured` is the absence of a row. */
-export type StoredState = Exclude<PanelConnectionState, 'unconfigured'>;
+export type StoredState = Exclude<PanelConnectionState, 'unconfigured' | 'confirmation_required'>;
 
 export interface Assessment {
   readonly state: StoredState;
@@ -98,11 +98,15 @@ export interface ConnectionRow {
   readonly lastCheckedAt: Date | null;
   readonly lastErrorCode: string | null;
   readonly lastErrorMessage: string | null;
+  /** `confirmed` or `migration` (ADR 0051). */
+  readonly bindingSource: string;
   readonly createdAt: Date;
   readonly updatedAt: Date;
 }
 
 export const UNCONFIGURED: PanelConnectionView = {
+  connectionId: null,
+  bindingSource: null,
   state: 'unconfigured',
   baseUrl: null,
   panelVersion: null,
@@ -167,8 +171,14 @@ export function viewOf(row: ConnectionRow | null, now: Date): PanelConnectionVie
   const warnings = warningsOf(row, capabilities, token);
   // A token about to expire makes a working connection `degraded` at the moment of looking, with nothing written.
   const state: PanelConnectionState =
-    row.state === 'connected' && warnings.length > 0 ? 'degraded' : row.state;
+    row.bindingSource !== 'confirmed'
+      ? 'confirmation_required'
+      : row.state === 'connected' && warnings.length > 0
+        ? 'degraded'
+        : row.state;
   return {
+    connectionId: row.id,
+    bindingSource: row.bindingSource === 'confirmed' ? 'confirmed' : 'migration',
     state,
     baseUrl: row.baseUrl,
     panelVersion: row.panelVersion,

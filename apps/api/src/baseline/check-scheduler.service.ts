@@ -105,10 +105,10 @@ export class CheckScheduler implements OnApplicationBootstrap, BeforeApplication
       }
       const now = this.now();
       const last = await this.runs.lastQueued(candidates);
-      const due = candidates.filter((serverId) => {
-        const at = last.get(serverId);
+      const due = candidates.filter(({ id }) => {
+        const at = last.get(id);
         if (at === undefined) {
-          return now >= this.began + (spread(serverId) % Math.min(interval, MAX_STAGGER_MS));
+          return now >= this.began + (spread(id) % Math.min(interval, MAX_STAGGER_MS));
         }
         return now - at >= interval;
       });

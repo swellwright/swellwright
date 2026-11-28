@@ -4,6 +4,7 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import {
   ApiErrorSchema,
   type AuditEvent,
+  ServerSecretDestinationListSchema,
   type UserRole,
   TotpConfirmedSchema,
   TotpEnrollmentSchema,
@@ -97,6 +98,59 @@ export class Client {
 }
 
 export const errorCode = (reply: Reply): string => ApiErrorSchema.parse(reply.body).error.code;
+
+/**
+ * Approves every secret the access entries of a server name, for the server as it is now (ADR 0051). The client must
+ * hold `vault:manage` with a fresh second factor (an owner who has just signed in). Call it after the last change of
+ * the address, the port or the pinned keys: each of them asks for the approvals again.
+ */
+/** Elevates the session of a client again with a fresh code of its authenticator. */
+export async function stepUpAgain(
+  instance: Instance,
+  client: Client,
+  authenticator: string,
+): Promise<void> {
+  await forgetLastStep(instance);
+  const reply = await client.post('/auth/step-up', { code: codeFor(authenticator) });
+  assert.equal(reply.status, 200, JSON.stringify(reply.body));
+}
+
+export async function approveDestinations(
+  client: Client,
+  serverId: string,
+  /** Called once when the session needs a fresh second factor; the approval is then tried again. */
+  stepUp?: () => Promise<void>,
+): Promise<number> {
+  const listed = await client.get(`/servers/${serverId}/secret-destinations`);
+  assert.equal(listed.status, 200, JSON.stringify(listed.body));
+  const list = ServerSecretDestinationListSchema.parse(listed.body);
+  if (list.hostKeys.length === 0) {
+    // Nothing says which machine an approval would be for: there is nothing to approve yet.
+    return 0;
+  }
+  let approved = 0;
+  let steppedUp = false;
+  for (const destination of list.destinations) {
+    if (destination.state === 'approved') {
+      continue;
+    }
+    const approve = () =>
+      client.call(
+        'PUT',
+        `/servers/${serverId}/secret-destinations/${destination.secret.id}/${destination.purpose}`,
+        { expectedRevision: list.sshDestinationRevision },
+      );
+    let reply = await approve();
+    if (reply.status === 403 && stepUp && !steppedUp && errorCode(reply) === 'step_up_required') {
+      steppedUp = true;
+      await stepUp();
+      reply = await approve();
+    }
+    assert.equal(reply.status, 200, JSON.stringify(reply.body));
+    approved += 1;
+  }
+  return approved;
+}
 
 /** A code for the current step, or a step further on when the current one was used already. */
 export const codeFor = (secret: string, stepsAhead = 0): string =>

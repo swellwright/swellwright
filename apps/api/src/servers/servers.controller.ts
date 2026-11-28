@@ -6,6 +6,14 @@ import {
   type AccessVerification,
   addAccessRoute,
   type AddAccessRequest,
+  type ApproveSecretDestinationRequest,
+  approveSecretDestinationRoute,
+  listSecretDestinationsRoute,
+  revokeSecretDestinationRoute,
+  RevokeSecretDestinationQuerySchema,
+  SecretDestinationParamsSchema,
+  type ServerSecretDestination,
+  type ServerSecretDestinationList,
   type CreateServerRequest,
   createServerRoute,
   deleteServerRoute,
@@ -37,6 +45,7 @@ import type { Request, Response } from 'express';
 
 import { type AuthedRequest, requestMeta, requireAuth } from '../auth/context.js';
 import { ContractRoute } from '../contract-route.js';
+import { ServerDestinationsService } from './destinations.js';
 import { ServerSshService } from './server-ssh.service.js';
 import { ServersService } from './servers.service.js';
 
@@ -50,6 +59,7 @@ export class ServersController {
   constructor(
     @Inject(ServersService) private readonly servers: ServersService,
     @Inject(ServerSshService) private readonly ssh: ServerSshService,
+    @Inject(ServerDestinationsService) private readonly destinations: ServerDestinationsService,
   ) {}
 
   @ContractRoute(listServersRoute)
@@ -163,5 +173,40 @@ export class ServersController {
   @ContractRoute(getFactsRoute)
   getFacts(@Req() req: Request): Promise<ServerFactsRecord> {
     return this.ssh.getFacts(ServerIdParamsSchema.parse(req.params).id);
+  }
+
+  @ContractRoute(listSecretDestinationsRoute)
+  listDestinations(@Req() req: Request): Promise<ServerSecretDestinationList> {
+    return this.destinations.list(ServerIdParamsSchema.parse(req.params).id);
+  }
+
+  @ContractRoute(approveSecretDestinationRoute)
+  approveDestination(
+    @Body() body: ApproveSecretDestinationRequest,
+    @Req() req: AuthedRequest,
+  ): Promise<ServerSecretDestination> {
+    const { id, secretId, purpose } = SecretDestinationParamsSchema.parse(req.params);
+    return this.destinations.approve(
+      actorOf(req),
+      id,
+      secretId,
+      purpose,
+      body.expectedRevision,
+      requestMeta(req),
+    );
+  }
+
+  @ContractRoute(revokeSecretDestinationRoute)
+  async revokeDestination(@Req() req: AuthedRequest): Promise<void> {
+    const { id, secretId, purpose } = SecretDestinationParamsSchema.parse(req.params);
+    const { expectedRevision } = RevokeSecretDestinationQuerySchema.parse(req.query);
+    await this.destinations.revoke(
+      actorOf(req),
+      id,
+      secretId,
+      purpose,
+      expectedRevision,
+      requestMeta(req),
+    );
   }
 }

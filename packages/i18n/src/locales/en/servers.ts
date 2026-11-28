@@ -90,6 +90,52 @@ export const servers = {
     notesError: 'Use at most 2000 characters.',
   },
 
+  sshDestinations: {
+    title: 'SSH credential approvals',
+    context:
+      'Each approval applies to one stored credential and one SSH destination revision. Changing the address, SSH port or pinned host keys makes existing approvals stale. Verify all fingerprints against a trusted source before approving.',
+    currentDestination: 'Current SSH destination',
+    currentRevision: 'Current SSH revision',
+    copyAddress: 'Copy SSH address',
+    copyFingerprint: 'Copy {{algorithm}} fingerprint',
+    approvedRevision: 'Approval revision: {{revision}}',
+    empty: 'No stored credentials are linked and no approvals are recorded for this server.',
+    noPins: 'Pin a verified host key before approving credentials for this server.',
+    readForbidden: 'Your role cannot view SSH credential approvals.',
+    manageForbidden:
+      'Only a signed-in vault manager can approve or revoke the use of stored credentials.',
+    notUsed: 'No current access entry uses this credential.',
+    states: {
+      approved: 'Approved',
+      stale: 'Stale',
+      missing: 'Not approved',
+    },
+    usage: {
+      login: 'SSH login: {{username}}',
+      sudo: 'sudo for {{username}}',
+    },
+    approve: {
+      label: 'Approve',
+      named: 'Approve {{name}}',
+      title: 'Approve this SSH destination',
+      confirm: 'Allow Swellwright to send “{{name}}” to the SSH destination shown below?',
+      changed:
+        'The SSH destination changed. Nothing was approved. Review the latest address, port and pinned fingerprints and confirm again.',
+      done: 'The credential was approved for the reviewed SSH revision.',
+    },
+    revoke: {
+      label: 'Revoke',
+      named: 'Revoke approval for {{name}}',
+      title: 'Revoke SSH approval',
+      confirm: 'Withdraw the approval for “{{name}}” at the approval revision shown below?',
+      effect:
+        'This blocks new operations that rely on this approval. It does not stop operations already admitted, including detached processes.',
+      changed:
+        'The approval changed while you were reviewing it. Nothing was revoked. Review the latest approval revision and confirm again.',
+      done: 'The reviewed approval was revoked.',
+    },
+  },
+
   hostKeys: {
     title: 'Host keys',
     subtitle: 'What the server must show before Swellwright trusts it',
