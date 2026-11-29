@@ -81,14 +81,18 @@ export interface SchemaProbe {
   assertReady(): Promise<void>;
 }
 
-/** The server answers and the schema matches the migrations shipped with this build. */
+/** Share in-flight work only; each later request must recheck the current PostgreSQL policy. */
 export class DatabaseCheck implements ReadinessCheck {
   readonly name = 'postgres';
+  private inFlight: Promise<void> | undefined;
 
   constructor(private readonly database: SchemaProbe) {}
 
-  async run(): Promise<void> {
-    await this.database.assertReady();
+  run(): Promise<void> {
+    this.inFlight ??= this.database.assertReady().finally(() => {
+      this.inFlight = undefined;
+    });
+    return this.inFlight;
   }
 }
 

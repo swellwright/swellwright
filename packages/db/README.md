@@ -16,24 +16,269 @@ Status: `User`, `Credential` (password hash, sealed TOTP secret, lockout counter
 import { Database } from '@swellwright/db';
 
 const db = new Database({ url: process.env.SW_DATABASE_URL });
-await db.assertReady(); // the server answers and every shipped migration is applied
+await db.assertRuntimeReady(); // the runtime policy and shipped migrations match
 await db.client.user.findMany();
 await db.close();
 ```
 
-Create one `Database` per process and share it. `assertReady` rejects with a `DatabaseNotReadyError` whose `code` is `MIGRATIONS_PENDING` or `SCHEMA_AHEAD`; `/ready` of the API reports that code.
+Create one `Database` per process and share it. `assertReady` is the migration-only check for
+owner-side tools and legacy test injections. `/ready` reports `MIGRATIONS_PENDING` or
+`SCHEMA_AHEAD` for a migration-version mismatch.
+
+Configured API and admin commands call `Database.assertRuntimeReady()` before initializing
+the application or accessing data. It uses the application pool, not the migrator connection.
+The runtime must be the authenticated login, still in its original role, and match the scoped
+ACL policy below. The readiness endpoint checks again without caching successful results;
+overlapping PostgreSQL checks share the same work. The probe has a transaction-local statement
+timeout and discards its checked-out connection on failure. Only short reason codes are
+reported. Liveness remains independent of PostgreSQL.
+
+The probe also checks effective database `CONNECT` (including `PUBLIC`) on an already
+authenticated connection, and refuses recovery servers and sessions whose
+`default_transaction_read_only` is on. It never writes to test writability. Changing a role's
+default settings does not change existing sessions; reconnect the application to pick them up.
+The owner-side ACL primitive does not set or require `CONNECT`: provision access separately
+before starting the application.
+
+The application database schema is the `schema` query parameter of the database URL, defaulting
+to `public`; Prisma model operations and the migration-history check use that schema explicitly.
+This does not change unrelated unqualified raw SQL. The admission check does not provision roles,
+remove database `TEMP` or global grants, audit other schemas, or fence privilege changes after a
+successful check. Deployment provisioning and any cluster-wide restrictions must be managed separately.
+
+## Scoped runtime ACLs
+
+`applyRuntimeAcl(pgClient, { schema, runtimeRole, mode })` is an owner-side primitive, not a
+migration runner or a startup check. Call it on a dedicated client inside an open transaction
+as the owner of the named schema and its migrated objects. In `public`, the PostgreSQL 17
+`pg_database_owner` schema ownership also works for the database owner. The runtime must be a
+separate login with no role memberships, database CREATE, or privileged role attributes.
+Roles and connection credentials are provisioned separately; the primitive does not depend on role names.
+
+Use `mode: 'managed'` after migrating the target schema. The runtime receives only the
+three SELECT columns used for readiness on `_prisma_migrations`. `mode: 'fixture'` is for a
+fresh schema built from the SQL files without migration history, and refuses a history table.
+Both modes reconcile and verify `PUBLIC` and direct runtime ACLs on the known schema, tables,
+table columns and audit trigger function. They do not change ownership or either audit trigger.
+Unexpected relations, routines or rewrite rules, missing or wrongly owned objects, incompatible
+trigger metadata, and explicit owner defaults granting in-scope rights to the runtime role or
+`PUBLIC` cause refusal. The audit routine check validates catalog metadata, not the function body.
+Grants to `PUBLIC` or the runtime must come from the catalog owner of each object (the table owner
+for columns). A grant from any other role causes refusal before ACL edits; revocation uses
+`RESTRICT`, not `CASCADE`. Default ACLs are not rewritten; a global default may affect other
+schemas. A failed application rolls back to its savepoint. The caller owns the outer commit or
+rollback.
+
+Serialize migration and ACL changes and keep the runtime stopped until reconciliation commits.
+This is not a check of the whole database, active sessions, enum ACLs, other schemas, or grants made
+after commit. In particular, PostgreSQL can give a future routine `PUBLIC` EXECUTE by default;
+reconciliation covers only the current audited function. Keep the migrated catalog, ACL registry
+and the PostgreSQL integration test together when changing the database schema.
+
+The ACL integration test requires `SW_TEST_RUNTIME_ACL_DATABASE_URL` for a **disposable PostgreSQL
+17 database** with an administrator that can create test roles and schemas and switch to the test
+role. It is separate from `SW_TEST_DATABASE_URL` and is skipped when not explicitly configured.
+The configured API/CLI integration test (`apps/api/dist/runtime-database.integration.test.js`)
+also requires `SW_TEST_RUNTIME_DATABASE_URL`, a separately provisioned, unprivileged login to the
+same disposable database. Its fixture commits a private test schema and ACLs so the runtime can
+authenticate independently; it does not provision that login. Legacy API fixtures still inject
+their database directly without a configured URL.
+To exercise `CONNECT` revocation in the integration test, provision only a direct owner
+`CONNECT` grant without grant option for the runtime login and no `PUBLIC` `CONNECT` on the
+disposable database. The test temporarily revokes and restores that direct grant; it skips
+this subtest rather than changing `PUBLIC` or any unrelated ACLs.
+Run that file serially with any other tests using the same runtime login and database.
+
+### Everyday API test fixtures
+
+With both explicit URLs above, the shared API fixtures apply the migrations and ACLs on a
+disposable schema using the owner. Each application actor (initial, restart, joined worker,
+and independent overlap transaction) opens and admits its own runtime connection. A fixture
+never retries a failed runtime admission with the owner. Configure both URLs or neither:
+one URL on its own is a configuration error even when `SW_TEST_DATABASE_URL` is present.
+With neither, `SW_TEST_DATABASE_URL` alone selects the legacy owner-only run for local
+development; that run is not evidence about the runtime grants.
+
+For the managed API admission test, `SW_TEST_CONNECT_RUNTIME_URL` can select a
+dedicated restricted login on the same disposable database. CI uses it to test
+`CONNECT` revocation without interrupting other fixtures. Grant this login direct
+`CONNECT` from the owner, with no `PUBLIC CONNECT`. Do not share it with concurrent
+tests or with a running application.
+
+Use `withOwner` only for privileged fixture work. The existing audit trigger and damaged
+history scenarios, snapshot-content corruption, invitation expiry injection, and
+the dashboard's deliberately unavailable table use it. The API that consumes those
+fixtures still uses its ordinary actor. The DB migration/schema tests and the API's
+migration-only readiness smoke test keep their original owner-side purpose.
+
+## Migration job (Linux)
+
+Launch a dedicated, one-shot job. The launcher must provide a private Linux PID
+namespace for that job and execute `node packages/db/dist/migrate-runtime-cli.js`
+directly as its PID 1, with no script arguments and no automatic restart. Do not
+use `docker exec`, host/shared PID mode, a shell or `pnpm` as a parent, or an
+injected init process. The CLI rejects non-Linux, non-PID-1 and extra-argument
+invocations before parsing URLs or connecting. PID 1 alone does not verify that
+the namespace is dedicated; that is the launcher's responsibility. No environment
+setting bypasses this check. The CLI does not load an env file. Its environment
+must include:
+
+| Variable | Purpose |
+| --- | --- |
+| `SW_DB_MIGRATION_MODE` | `external` for pre-provisioned PostgreSQL 17, or `bundled` for the dedicated installation described below. |
+| `SW_DB_RUNTIME_STOPPED=1` | Confirm maintenance mode: stop the API and other runtime clients before invoking the coordinator and keep them stopped on failure. |
+| `SW_DATABASE_OWNER_URL` | Existing schema and object owner, also the Prisma migrator. Never give this variable to the API. |
+| `SW_DATABASE_URL` | Separate application login. In external mode it must already have `CONNECT`; in bundled mode the job provisions it. The same URL goes to the API. |
+| `SW_DB_BUNDLED_INSTALLATION_ID` | For bundled only: persistent lowercase version-4 UUID identifying the dedicated installation. This is not a password. |
+
+Both URLs must point directly to the same single PostgreSQL primary, database and
+existing schema (`schema` defaults to `public`). The coordinator requires canonical
+ASCII database, role and schema names (`[a-z_][a-z0-9_]{0,62}`), without escapes
+in those names. This restriction does not change the application client's schema
+support. Only `schema` and explicit `sslmode=disable` are accepted: use this mode
+only over already secured private transport. Direct TLS in the coordinator is
+pending validation of the native engine, not silently downgraded. Use a direct
+endpoint, not a pooler, load-balanced endpoint or server selected by libpq
+environment overrides. The coordinator rejects inherited `PG*` settings and
+disabled Node TLS verification.
+
+### Bundled provisioning and restore
+
+Use `bundled` only for the installation's dedicated stock PostgreSQL 17 cluster,
+initialized with `sw` as the bootstrap superuser and owner of `swellwright`; the
+managed schema is `public`. No other login or non-stock database is admitted.
+These catalog checks are safeguards, not proof that this is your cluster. The
+launcher must positively select the installation's DB/volume and retain its
+installation UUID. Matching DNS, database or role names alone never authorize
+use of bundled mode on an external or shared cluster.
+
+Provide `sw_app` in `SW_DATABASE_URL` with a separately generated, persistent
+32–128 character ASCII base64url password (letters, digits, `-`, `_`; no
+percent escapes). New installs should generate at least 32 random bytes and
+encode them as unpadded base64url. The owner URL must carry a nonempty printable
+ASCII password; URL escapes must be valid. The coordinator compares the decoded
+passwords and rejects reuse, including when the owner URL escapes some of the
+same characters. External URL handling is unchanged. The launcher must enforce
+SCRAM password authentication for both actual logins on the job's database
+connections, not `trust` or passwordless auth: comparing URLs does not prove
+the owner password is correct. The job does not read the owner verifier or
+change `pg_hba.conf`. Keep the owner URL and installation UUID
+out of the API environment. Pass the runtime URL to both the job and API,
+and never put either URL on a command line.
+
+After the read-only catalog/history checks, with the same owner session and
+outer mutex, bundled either creates `sw_app` or verifies its existing binding.
+Creation requires both an absent role and an unmarked database. One transaction
+creates the restricted role, grants it direct non-grantable `CONNECT` to this
+database and adds matching database and role comments. Both record the
+installation UUID, cluster system identifier, and database, owner and runtime
+role OIDs. The role must not have effective `SELECT` on the system password
+column, whether granted at table or column level, directly or via `PUBLIC`.
+The job reads only binding metadata until both markers, OIDs and role policy
+match, then checks the configured runtime secret against that bound role's
+SCRAM verifier. It never adopts, repairs, reassigns or rotates an existing role.
+Creation SQL contains a SCRAM verifier, not plaintext. Privileged PostgreSQL
+statement/audit logging may still capture sensitive DDL; restrict its collection
+and access. The coordinator does not log SQL, passwords or verifiers. Provisioning does not
+change `PUBLIC`, `TEMP`, other databases, default ACLs, or existing ownership.
+
+Physical restore is supported only when it preserves the full bound cluster and
+its identities, using the same installation UUID and password. For a logical
+restore, use a new dedicated cluster initialized with `sw`, a clean database
+without the old database comment, and neither a pre-created `sw_app` nor imported
+global roles. Restore application objects and data as `sw`, without old owner
+or ACL restoration or database-level metadata, and select a new installation
+UUID and runtime secret. The restored managed catalog/history still has to
+pass the normal checks. A copied marker, replaced role, or lone marker is
+refused; do not delete markers to recover. Keep clients stopped and use a
+separately verified recovery or restore procedure.
+
+One dedicated owner session sets a trusted search path before inspecting the catalog
+or acquiring a database-wide advisory mutex without waiting. Preflight is read-only.
+It checks the authenticated database, ownership, runtime role policy, owner defaults
+and the managed catalog before reading migration history. Supported starting layouts
+are an empty schema, the current catalog, and its immediate predecessor through
+`20261126140000_secret_destinations` (before the `launch_attempted_at` column).
+On that predecessor, preflight also compares all five `command_run_targets`
+CHECK constraints against their PostgreSQL 17 canonical expressions and metadata
+using the target relation's catalog OID under the trusted search path.
+An older, partial, unfamiliar or failed migration history is not adopted; arrange
+a separately checked upgrade or recovery first. The structural check is not a full
+schema diff, a function-body review, or a check of unrelated database objects.
+
+The independent runtime session also sets a trusted search path first. It checks the
+actual database and must see a per-run lock witness before any migrations. This
+witness compares the two JS service connections, **not** the native Prisma session.
+The pinned Prisma wrapper applies migrations using only the owner URL, handing Prisma
+the absolute path of the exact platform engine it just verified. The coordinator then
+rechecks the catalog before reading history and reconciles ACLs in one owner transaction.
+The owner compares each recorded checksum with the lowercase SHA-256 of the exact
+shipped `migration.sql` bytes, before Prisma on populated layouts and again after
+deploy before ACL changes. The coordinator does not normalize LF/CRLF or accept
+alternate historical encodings; a mismatch requires separate verification, not an
+edit to the migration or its history. The runtime login cannot read checksums.
+Only after commit can a new runtime connection run the normal `assertRuntimeReady()`
+gate. The owner session retains the lock through this gate; closing it releases both locks.
+
+Prisma has a five-minute deadline. A termination signal, lost owner session,
+deadline, abnormal wrapper exit, or surviving process group after an otherwise
+successful wrapper prevents ACL reconciliation and runtime admission. The
+coordinator sends `SIGKILL` to the migration group and waits up to three seconds
+to observe that the group is gone. Wrapper exit alone is not that observation.
+If cleanup cannot be verified, the job fails with `JOB_UNCLEAR` and PID 1 exits.
+When the namespace init exits or is killed, Linux tears down the dedicated
+namespace. Neither group cleanup nor namespace teardown rolls back SQL that
+PostgreSQL has already accepted.
+
+Do not start the API on a nonzero exit. Busy or refused preflight has not run
+Prisma. A Prisma failure may leave its normal migration history; handle a failed
+migration before retrying. ACL failure rolls back that transaction, not already
+applied migrations. Failed post-commit admission returns nonzero with committed ACLs
+intact. After any uncertain outcome, a single authorized launch controller must
+keep runtime clients stopped, confirm that the previous job and its PostgreSQL
+sessions are gone, and check the catalog and migration history before retrying.
+A free advisory lock and the maintenance flag do not establish those conditions.
+The maintenance flag is an assertion, not a PostgreSQL connection fence. External mode
+does not alter database `CONNECT`/`TEMP` or create roles. Bundled provisioning commits
+before the independent runtime login, so a later login or migration failure can leave
+a bound role; retry with the same identity and secret only after resolving the cause.
+Neither mode adopts roles, rotates credentials, transfers ownership or rewrites
+default ACLs. Use this coordinator for all concurrent
+deployment actors targeting this database; a manual Prisma run or an independent
+administrator is not fenced by the outer mutex.
+
+The Linux integration test `dist/migration-driver.integration.test.js` calls
+the coordinator and its real production ports directly (not the PID-1 CLI). It requires
+`SW_TEST_MIGRATION_OWNER_URL` and `SW_TEST_MIGRATION_RUNTIME_URL` for a separate
+disposable PostgreSQL 17 database and a preinstalled pinned engine; the owner must
+be able to create and remove the test schema. Run it in a disposable test job.
+The upgrade case prepares a populated predecessor with the pinned native engine
+and original migration prefix, then checks refusal before deploy for an inert
+extra CHECK and verifies the real launch-attempt backfill.
+For bundled acceptance, start a new stock disposable cluster for each run of
+`dist/bundled-provisioning.integration.test.js`, with `SW_TEST_BUNDLED_OWNER_URL`,
+`SW_TEST_BUNDLED_RUNTIME_URL`, and `SW_TEST_BUNDLED_LAYOUT=fresh` or `populated`.
+The test creates the owner-only data in populated mode using pinned Prisma.
+Dispose of the whole test cluster afterward; do not point the test at a deployment.
+Launcher acceptance is separate: use an inert waiting fixture in a dedicated
+Docker job to verify `SIGTERM`, loss of PID 1, and abnormal wrapper exit. Check
+that there is no remaining fixture process and no continuation to the simulated
+next phase. Also check that the real CLI refuses an ordinary child invocation.
 
 ## Commands (from the repository root)
 
 | Command                                    | What it does                                                          |
 | ------------------------------------------ | --------------------------------------------------------------------- |
-| `pnpm run db:migrate:deploy`               | Applies the committed migrations (what production and CI run).        |
+| `pnpm run db:migrate:deploy`               | Applies the committed migrations for owner-side schema and test work. |
 | `pnpm run db:migrate:dev -- --name <name>` | Creates a migration from a schema change (needs a database).          |
 | `pnpm run db:status`                       | Shows which migrations are applied.                                   |
 | `pnpm run db:schema:check`                 | Fails when the database built from the migrations differs from the schema. |
 | `pnpm run db:generate`                     | Regenerates the client (the package build does it too).               |
 
-All of them read `SW_DATABASE_URL` from the environment or from `.env` at the repository root.
+The database commands read `SW_DATABASE_URL` from the environment or from `.env` at the
+repository root. Give schema commands the owner URL only in their own environment; the
+root API `.env` must not contain it. Production uses the coordinated migration job above,
+not these standalone owner commands.
 
 ## The schema engine and its pinned checksums
 

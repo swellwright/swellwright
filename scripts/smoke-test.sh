@@ -4,18 +4,22 @@
 # It creates the owner, so run it against a stack you are about to throw away.
 # It does not start Compose. Set SW_TRUSTED_PROXIES=false before starting a direct-access smoke stack.
 #
-# Usage: scripts/smoke-test.sh <base url> <setup token>
-#   scripts/smoke-test.sh http://127.0.0.1:3100 "$SW_SETUP_TOKEN"
+# Usage: scripts/smoke-test.sh <base url> < private-setup-token-file
+set +x
 set -euo pipefail
+umask 077
 
-base="${1:?usage: smoke-test.sh <base url> <setup token>}"
-token="${2:?usage: smoke-test.sh <base url> <setup token>}"
+base="${1:?usage: smoke-test.sh <base url> (setup token on stdin)}"
+[[ $# == 1 ]] || { echo 'Pass only the base URL; supply the setup token on stdin.' >&2; exit 2; }
+IFS= read -r token || [[ -n $token ]]
+[[ $token =~ ^[A-Za-z0-9_-]{16,128}$ ]] || { echo 'Use a synthetic URL-safe setup token.' >&2; exit 2; }
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 pass() { echo "ok   $*"; }
 fail() { echo "FAIL $*" >&2; exit 1; }
 
+curl() { command curl --connect-timeout 2 --max-time 5 "$@"; }
 status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 
 # 1. Ready: Postgres and Valkey answer and every migration is applied. The server needs a moment to start.
@@ -60,12 +64,13 @@ pass "the API answers as before"
 # 4. First run: nobody yet, the wrong token is refused, the right one creates the owner, once.
 grep -q '"initialized":false' < <(curl -fsS "$base/api/v1/setup/status") || fail "the instance is already set up"
 body() { printf '{"setupToken":"%s","username":"owner","password":"correct-horse-battery-staple"}' "$1"; }
-code="$(status -X POST -H 'content-type: application/json' -d "$(body wrong-token-wrong-token)" "$base/api/v1/setup/owner")"
+setup() { body "$1" | status -X POST -H 'content-type: application/json' --data-binary @- "$base/api/v1/setup/owner"; }
+code="$(setup wrong-token-wrong-token)"
 [ "$code" = 403 ] || fail "a wrong setup token answered $code, not 403"
-code="$(status -X POST -H 'content-type: application/json' -d "$(body "$token")" "$base/api/v1/setup/owner")"
+code="$(setup "$token")"
 [ "$code" = 200 ] || fail "the setup token was refused ($code)"
 grep -q '"initialized":true' < <(curl -fsS "$base/api/v1/setup/status") || fail "the owner was not created"
-code="$(status -X POST -H 'content-type: application/json' -d "$(body "$token")" "$base/api/v1/setup/owner")"
+code="$(setup "$token")"
 [ "$code" = 409 ] || fail "a second setup answered $code, not 409"
 pass "first-run setup: wrong token refused, owner created once"
 

@@ -6,10 +6,12 @@
 // `generate`, `validate` and `format` do not execute the binary and run without the check.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync, rmSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { findEngineFile } from './prisma-engine.mjs';
 
 const packageDir = join(dirname(fileURLToPath(import.meta.url)), '..');
 const requireFromPackage = createRequire(join(packageDir, 'package.json'));
@@ -17,6 +19,8 @@ const cliPath = requireFromPackage.resolve('prisma/build/index.js');
 const requireFromCli = createRequire(requireFromPackage.resolve('prisma/package.json'));
 const enginesPackage = requireFromCli.resolve('@prisma/engines/package.json');
 const enginesDir = dirname(enginesPackage);
+const requireFromEngines = createRequire(enginesPackage);
+const { getBinaryTargetForCurrentPlatform } = requireFromEngines('@prisma/get-platform');
 
 const OFFLINE_COMMANDS = new Set(['generate', 'validate', 'format']);
 
@@ -25,16 +29,15 @@ function fail(message) {
   process.exit(1);
 }
 
-function runCli(args) {
+function runCli(args, verifiedEngine) {
   const result = spawnSync(process.execPath, [cliPath, ...args], {
     cwd: packageDir,
     stdio: 'inherit',
+    ...(verifiedEngine
+      ? { env: { ...process.env, PRISMA_SCHEMA_ENGINE_BINARY: verifiedEngine } }
+      : {}),
   });
   return result.status ?? 1;
-}
-
-function findEngineFile() {
-  return readdirSync(enginesDir).find((name) => name.startsWith('schema-engine-'));
 }
 
 /** The engine commit the installed Prisma packages were built against. */
@@ -46,10 +49,7 @@ function installedEngineHash() {
   return String(version).split('.').at(-1);
 }
 
-function verifyEngine() {
-  if (process.env.PRISMA_SCHEMA_ENGINE_BINARY) {
-    fail('PRISMA_SCHEMA_ENGINE_BINARY is set; it would bypass the checksum check. Unset it.');
-  }
+async function verifyEngine() {
   const pins = JSON.parse(readFileSync(join(packageDir, 'engine-checksums.json'), 'utf8'));
   const installed = installedEngineHash();
   if (installed !== pins.engine) {
@@ -59,23 +59,24 @@ function verifyEngine() {
     );
   }
 
-  let file = findEngineFile();
+  const platform = await getBinaryTargetForCurrentPlatform();
+  let file = findEngineFile(enginesDir, platform);
+  if (!file && process.env.SW_PRISMA_ENGINE_PREINSTALLED === '1') {
+    fail('the preinstalled schema engine is missing.');
+  }
   if (!file) {
     // `generate` makes the CLI fetch the engine without running it.
     const code = runCli(['generate']);
     if (code !== 0) {
       process.exit(code);
     }
-    file = findEngineFile();
+    file = findEngineFile(enginesDir, platform);
   }
   if (!file) {
     fail('the schema engine is missing after download.');
   }
 
-  const platform = file.replace(/^schema-engine-/u, '').replace(/\.exe$/u, '');
-  const actual = createHash('sha256')
-    .update(readFileSync(join(enginesDir, file)))
-    .digest('hex');
+  const actual = createHash('sha256').update(readFileSync(file)).digest('hex');
   const expected = pins.sha256[platform];
   if (expected === undefined) {
     if (process.env.CI || process.env.SW_ALLOW_UNPINNED_PRISMA_ENGINE !== '1') {
@@ -85,17 +86,24 @@ function verifyEngine() {
       );
     }
     console.warn(`prisma wrapper: platform "${platform}" is not pinned, continuing (local run).`);
-    return;
+    return file;
   }
   if (actual !== expected) {
-    rmSync(join(enginesDir, file), { force: true });
+    rmSync(file, { force: true });
     fail(
       `the schema engine for "${platform}" does not match the pinned checksum ` +
         `(expected ${expected}, got ${actual}). The file was removed.`,
     );
   }
+  return file;
 }
 
+if (
+  process.env.PRISMA_SCHEMA_ENGINE_BINARY !== undefined ||
+  process.env.PRISMA_MIGRATION_ENGINE_BINARY !== undefined
+) {
+  fail('A schema engine override is set. Unset it to use the verified engine.');
+}
 const args = process.argv.slice(2);
 if (args.length === 0) {
   fail('usage: node scripts/prisma.mjs <prisma command and arguments>');
@@ -103,7 +111,7 @@ if (args.length === 0) {
 if (args[0] === '--verify-engine') {
   // Fetches the engine if it is missing and checks it against the pinned checksum, without a database. The
   // migration image runs this while it is built, so that the container never downloads anything (ADR 0019).
-  verifyEngine();
+  await verifyEngine();
   console.log('prisma wrapper: the schema engine matches the pinned checksum.');
   process.exit(0);
 }
@@ -113,6 +121,6 @@ if (!OFFLINE_COMMANDS.has(args[0])) {
   if (!process.env.SW_DATABASE_URL) {
     fail('SW_DATABASE_URL is not set.');
   }
-  verifyEngine();
+  process.exit(runCli(args, await verifyEngine()));
 }
 process.exit(runCli(args));

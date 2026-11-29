@@ -13,6 +13,7 @@ import {
   RoleCatalogSchema,
   SessionInfoSchema,
 } from '@swellwright/contracts';
+import type { Database } from '@swellwright/db';
 
 import {
   type Client,
@@ -198,22 +199,23 @@ describe('tampering with the audit log', { skip: !databaseUrl }, () => {
     await stop(instance);
   });
 
-  /** What someone with write access to the table, and the triggers out of the way, could do. */
-  async function withoutTrigger(work: () => Promise<void>): Promise<void> {
-    const db = instance.isolated.database.client;
-    // Raw SQL is not qualified by the client: name the schema of this test instance.
+  /** Inject synthetic damaged history while the API itself stays on the application actor. */
+  async function withoutTrigger(work: (db: Database['client']) => Promise<void>): Promise<void> {
     const table = `"${instance.isolated.schema}"."audit_events"`;
-    await db.$executeRawUnsafe(`ALTER TABLE ${table} DISABLE TRIGGER "audit_events_append_only"`);
-    try {
-      await work();
-    } finally {
-      await db.$executeRawUnsafe(`ALTER TABLE ${table} ENABLE TRIGGER "audit_events_append_only"`);
-    }
+    await instance.isolated.withOwner(async (db) => {
+      await db.$executeRawUnsafe(`ALTER TABLE ${table} DISABLE TRIGGER "audit_events_append_only"`);
+      try {
+        await work(db);
+      } finally {
+        await db.$executeRawUnsafe(
+          `ALTER TABLE ${table} ENABLE TRIGGER "audit_events_append_only"`,
+        );
+      }
+    });
   }
 
   it('finds a changed event', async () => {
-    const db = instance.isolated.database.client;
-    await withoutTrigger(async () => {
+    await withoutTrigger(async (db) => {
       await db.auditEvent.update({ where: { seq: 2n }, data: { outcome: 'failure' } });
       assert.deepEqual(await verify(owner), {
         ok: false,
@@ -229,7 +231,7 @@ describe('tampering with the audit log', { skip: !databaseUrl }, () => {
   it('finds a broken link', async () => {
     const db = instance.isolated.database.client;
     const original = await db.auditEvent.findUniqueOrThrow({ where: { seq: 3n } });
-    await withoutTrigger(async () => {
+    await withoutTrigger(async (db) => {
       await db.auditEvent.update({ where: { seq: 3n }, data: { prevHash: 'b'.repeat(64) } });
       const result = await verify(owner);
       assert.equal(result.ok, false);
@@ -242,7 +244,7 @@ describe('tampering with the audit log', { skip: !databaseUrl }, () => {
   it('finds a removed event in the middle, at the place it should have been', async () => {
     const db = instance.isolated.database.client;
     const original = await db.auditEvent.findUniqueOrThrow({ where: { seq: 2n } });
-    await withoutTrigger(async () => {
+    await withoutTrigger(async (db) => {
       await db.auditEvent.delete({ where: { seq: 2n } });
       const result = await verify(owner);
       assert.equal(result.ok, false);
@@ -255,7 +257,7 @@ describe('tampering with the audit log', { skip: !databaseUrl }, () => {
   it('is not fooled by one event rewritten together with its own hash', async () => {
     const db = instance.isolated.database.client;
     const original = await db.auditEvent.findUniqueOrThrow({ where: { seq: 2n } });
-    await withoutTrigger(async () => {
+    await withoutTrigger(async (db) => {
       const forged = { ...original, details: '{"forged":true}' };
       await db.auditEvent.update({
         where: { seq: 2n },
@@ -278,7 +280,7 @@ describe('tampering with the audit log', { skip: !databaseUrl }, () => {
     // Straight to the service: the API route would append an event of its own after the check.
     const audit = instance.app.get(AuditService);
     const newest = await db.auditEvent.findFirstOrThrow({ orderBy: { seq: 'desc' } });
-    await withoutTrigger(async () => {
+    await withoutTrigger(async (db) => {
       await db.auditEvent.delete({ where: { seq: newest.seq } });
       const result = await audit.verify();
       assert.equal(result.ok, true, 'the shorter chain is still a chain');
@@ -289,9 +291,11 @@ describe('tampering with the audit log', { skip: !databaseUrl }, () => {
   });
 
   it('is refused by the database itself while the triggers are on', async () => {
-    const db = instance.isolated.database.client;
-    await assert.rejects(db.auditEvent.update({ where: { seq: 1n }, data: { action: 'x' } }));
-    await assert.rejects(db.auditEvent.delete({ where: { seq: 1n } }));
+    // The owner is checked here so an ACL denial cannot conceal broken triggers.
+    await instance.isolated.withOwner(async (db) => {
+      await assert.rejects(db.auditEvent.update({ where: { seq: 1n }, data: { action: 'x' } }));
+      await assert.rejects(db.auditEvent.delete({ where: { seq: 1n } }));
+    });
   });
 });
 

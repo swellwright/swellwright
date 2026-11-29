@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { createIsolatedDatabase } from '@swellwright/db/testing';
 import { InvalidTransitionError } from '@swellwright/engine';
 import {
   plan,
@@ -12,7 +11,7 @@ import {
   type StoreUnderTest,
 } from '@swellwright/engine/testing';
 
-import { databaseUrl } from '../test-support.js';
+import { createApiFixture, databaseUrl } from '../test-support.js';
 import {
   PrismaRunStore,
   RESOURCE_LOCK_NAMESPACE,
@@ -20,11 +19,11 @@ import {
   resourceLockName,
 } from './prisma-run-store.js';
 
-const skip = databaseUrl === undefined ? 'SW_TEST_DATABASE_URL is not set' : false;
+const skip = databaseUrl === undefined ? 'no PostgreSQL test database is configured' : false;
 
 /** A schema of its own for every test, with every shipped migration applied. */
 async function make(): Promise<StoreUnderTest> {
-  const isolated = await createIsolatedDatabase(databaseUrl ?? '');
+  const isolated = await createApiFixture();
   return { store: new PrismaRunStore(isolated.database.client), close: () => isolated.drop() };
 }
 
@@ -114,7 +113,7 @@ describe(
 
     it('make the renewal, the intent and the release of a run wait for whoever works on the locks of its resources', async () => {
       for (const operation of ['renewLease', 'beginStep', 'finishRun'] as const) {
-        const isolated = await createIsolatedDatabase(databaseUrl ?? '');
+        const isolated = await createApiFixture();
         let release: () => void = () => undefined;
         const released = new Promise<void>((resolve) => {
           release = resolve;
@@ -174,7 +173,7 @@ describe(
     });
 
     it('take their advisory locks in a key space of their own: the one-integer locks of the rest of the API, with the same numbers, are no reason to wait', async () => {
-      const isolated = await createIsolatedDatabase(databaseUrl ?? '');
+      const isolated = await createApiFixture();
       let release: () => void = () => undefined;
       const released = new Promise<void>((resolve) => {
         release = resolve;

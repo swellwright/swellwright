@@ -12,6 +12,7 @@ import {
   AuditCheckpointVerificationSchema,
   AuditExportSchema,
 } from '@swellwright/contracts';
+import type { Database } from '@swellwright/db';
 
 import { auditVerify } from '../admin.js';
 import {
@@ -119,18 +120,19 @@ describe('exporting and checking the audit log', { skip: !databaseUrl }, () => {
 
   const db = () => instance.isolated.database.client;
   const table = () => `"${instance.isolated.schema}"."audit_events"`;
-  const withoutTrigger = async (work: () => Promise<void>): Promise<void> => {
-    await db().$executeRawUnsafe(
-      `ALTER TABLE ${table()} DISABLE TRIGGER "audit_events_append_only"`,
-    );
-    try {
-      await work();
-    } finally {
-      await db().$executeRawUnsafe(
-        `ALTER TABLE ${table()} ENABLE TRIGGER "audit_events_append_only"`,
+  const withoutTrigger = (work: (ownerDb: Database['client']) => Promise<void>): Promise<void> =>
+    instance.isolated.withOwner(async (ownerDb) => {
+      await ownerDb.$executeRawUnsafe(
+        `ALTER TABLE ${table()} DISABLE TRIGGER "audit_events_append_only"`,
       );
-    }
-  };
+      try {
+        await work(ownerDb);
+      } finally {
+        await ownerDb.$executeRawUnsafe(
+          `ALTER TABLE ${table()} ENABLE TRIGGER "audit_events_append_only"`,
+        );
+      }
+    });
   const checkpoint = async () =>
     AuditCheckpointSchema.parse((await owner.post('/audit/checkpoints')).body);
   const verifyCheckpoint = async (text: string) =>
@@ -342,18 +344,20 @@ describe('exporting and checking the audit log', { skip: !databaseUrl }, () => {
     assert.equal((await verifyCheckpoint(text)).result, 'ok');
 
     // Someone who can write to the database changes an event and recomputes every hash after it.
-    await withoutTrigger(async () => {
-      const rows = await db().auditEvent.findMany({
+    await withoutTrigger(async (ownerDb) => {
+      const rows = await ownerDb.auditEvent.findMany({
         where: { seq: { gte: BigInt(seq - 2) } },
         orderBy: { seq: 'asc' },
       });
-      const before = await db().auditEvent.findUniqueOrThrow({ where: { seq: BigInt(seq - 3) } });
+      const before = await ownerDb.auditEvent.findUniqueOrThrow({
+        where: { seq: BigInt(seq - 3) },
+      });
       let previous = before.hash;
       for (const [index, row] of rows.entries()) {
         const outcome =
           index === 0 ? (row.outcome === 'failure' ? 'success' : 'failure') : row.outcome;
         const hash = chainHash({ ...row, outcome, prevHash: previous });
-        await db().auditEvent.update({
+        await ownerDb.auditEvent.update({
           where: { seq: row.seq },
           data: { outcome, prevHash: previous, hash },
         });
@@ -370,8 +374,8 @@ describe('exporting and checking the audit log', { skip: !databaseUrl }, () => {
 
   it('finds a tail that was cut off, which leaves a valid chain', async () => {
     const { checkpoint: text, seq } = await checkpoint();
-    await withoutTrigger(async () => {
-      await db().auditEvent.deleteMany({ where: { seq: { gt: BigInt(seq - 5) } } });
+    await withoutTrigger(async (ownerDb) => {
+      await ownerDb.auditEvent.deleteMany({ where: { seq: { gt: BigInt(seq - 5) } } });
     });
     const chain = (await owner.post('/audit/verify-chain')).body as { ok: boolean };
     assert.equal(chain.ok, true, 'the shorter chain is still a valid chain');

@@ -29,6 +29,12 @@ does not start SSH work. Panel live comparisons and scheduling, and current
 baseline fleet results, are scoped to the recorded connection or revision;
 historical records remain readable under existing access controls.
 
+The [PostgreSQL role split](../adr/0052-postgresql-owner-and-runtime-roles.md) keeps the
+owner out of the API and admits a separate runtime login on startup. The
+[Compose runbook](../../deploy/compose/README.md) is the source for first launch,
+maintenance, and restore. A disposable fresh launch was verified; full restricted
+API, existing-volume upgrade, and logical restore acceptance remain separate gates.
+
 ## Before phase 4
 
 1. The engine core is decided: [ADR 0048](../adr/0048-engine-core.md), accepted on

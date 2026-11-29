@@ -33,21 +33,31 @@ Never use `safe.directory=*`.
 
 ## Run the console
 
-Copy `.env.example` to `.env` **in this repository**, populate a local `SW_AUTH_KEY`,
-and start only the development services:
+For a persistent local API and console, follow the [Compose runbook](../../deploy/compose/README.md)
+on a disposable, dedicated stack with Linux containers. Use `SW_TRUSTED_PROXIES=false`
+for direct loopback use without a proxy. Use its setup token to create the local app
+owner and enroll TOTP. Keep `SW_AUTH_KEY` stable and keep setup credentials out of logs,
+screenshots and commits.
+
+For host editing without authentication or persisted data, use the DB-free shell.
+Copy the root `.env.example` to `.env` and leave `SW_DATABASE_URL` and `SW_VALKEY_URL`
+empty in both the file and the launching environment:
 
 ```text
-docker compose -f deploy/compose/docker-compose.dev.yml up -d
 pnpm run build
-pnpm run db:migrate:deploy
 pnpm --filter @swellwright/api dev
 pnpm --filter @swellwright/web dev
 ```
 
 API: `http://127.0.0.1:3000/api/v1/ready`; UI: `http://127.0.0.1:5173`.
-Use the one-time setup token shown by this local API, create an owner and enroll TOTP.
-Keep local setup tokens and authenticator material out of screenshots and commits.
-Never copy a surrounding private administration `.env` into this repository.
+For live frontend development against the admitted Compose API, set `SW_DEV_API` to
+`http://127.0.0.1:3100` (or the configured `SW_LISTEN`) for the Vite process. For a
+host API with a database, use only an admitted runtime URL. The
+[external migration contract](../../packages/db/README.md#migration-job-linux) requires
+pre-provisioned, distinct owner/runtime logins on PostgreSQL 17 and protected direct
+transport. Run the coordinator as PID 1 in a dedicated Linux job, not as a regular
+Windows or Linux shell command. Do not work around admission by using the owner URL.
+Never copy a private administration `.env` into this repository.
 
 For synthetic panel data use `pnpm --filter @swellwright/remnawave run fake-panel -- --port 8801`.
 See `packages/remnawave/README.md` for the explicit loopback/HTTP development flags.
@@ -69,6 +79,11 @@ layout and accessibility still need the UI level below.
 
 `pnpm run check` includes tests, but database and POSIX suites deliberately skip if
 their prerequisites are absent. Report the skip counts; do not call that a full acceptance.
+To test the API with restricted PostgreSQL grants, configure both
+`SW_TEST_RUNTIME_ACL_DATABASE_URL` and `SW_TEST_RUNTIME_DATABASE_URL` for the same
+disposable PostgreSQL 17 database. `SW_TEST_DATABASE_URL` alone runs the legacy
+owner-only fixtures and does not verify the runtime grants. See the
+[database test fixtures](../../packages/db/README.md#everyday-api-test-fixtures).
 For database work also run `pnpm run db:schema:check`. For installer changes run
 `pnpm run artifacts:test`, `sh -n`, `dash -n` and shellcheck as in CI. A changed `install.sh`
 needs a new version: `pnpm run artifacts:build` records it in `releases.json`, and
@@ -83,6 +98,14 @@ on the disposable host. The separate **Released artifact integrity** workflow us
 trusted base verifier and becomes available after it lands on the target branch.
 The `api-compat` CI job currently reports oasdiff changes; it is not a blocking gate.
 The broader tools listed in the design testing document are targets, not all installed gates.
+
+`docker-compose.dev.yml` supplies loopback dependencies for test and schema work, not
+an admitted API login. For owner-side `db:migrate:deploy` and `db:schema:check`, inject
+the disposable owner URL as `SW_DATABASE_URL` only into those commands. CI leaves
+`SW_TEST_DATABASE_URL` for owner-side suites, supplies explicit runtime fixture URLs
+and a distinct `SW_TEST_CONNECT_RUNTIME_URL` for revocation, and fails if the API run
+skips tests or suites. The Linux coordinator tests use the verified preinstalled
+Prisma engine; bundled layouts use independent disposable clusters.
 
 ## Optional connections
 

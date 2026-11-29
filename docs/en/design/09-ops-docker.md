@@ -6,7 +6,7 @@
 | Service | Image | Role | Network |
 |---|---|---|---|
 | `swellwright` | own image (multi-stage, non-root; API and console in one) | api + UI serving | internal + published on 127.0.0.1 only, behind nginx |
-| `migrate` | same image, another command | applies the database migrations once, before the server starts | internal only |
+| `migrate` | same image, dedicated Linux PID 1 job | coordinates migrations and admits the runtime login before API start | internal only |
 | `swellwright-worker` | same image, different command (planned; the first engine slice runs in the API process, ADR 0048) | workflow execution, SSH, probes | internal + outbound by allowlist |
 | `postgres` | `postgres:17` (pinned by digest) | database | internal only |
 | `valkey` | `valkey/valkey:8` (pinned by digest) | readiness check; rate limits and wake-ups later (runs and locks are in PostgreSQL, ADR 0048) | internal only |
@@ -15,11 +15,11 @@
 The image is built by the `Dockerfile` at the repository root with `pnpm install --frozen-lockfile --ignore-scripts`; the base image, pnpm and the Prisma engine are pinned and checked (ADR 0019). Release images are tagged with the version (`swellwright:1.0.0`), never `latest`; CI builds and publishes them (section 10). Until then the image is built from a checkout by the compose file.
 
 ## 2. `docker-compose.yml`
-The file is `deploy/compose/docker-compose.yml`; the secrets go into a `.env` next to it (`.env.example` explains each), then `docker compose up -d --build` (ADR 0019). What it sets:
-- `migrate` runs `prisma migrate deploy` and exits; `swellwright` starts after it has finished successfully and after Postgres and Valkey are healthy.
+Follow the [Compose runbook](../../../deploy/compose/README.md) for the environment, first launch and upgrades ([ADR 0052](../../adr/0052-postgresql-owner-and-runtime-roles.md), updating ADR 0019).
+- The operator starts only the backing services, then explicitly launches the one-shot `migration` profile job via the launcher. It starts the API only after the current job succeeds. Ordinary API restarts do not migrate the database.
 - `swellwright`: non-root user, `read_only: true` with a memory `/tmp`, `cap_drop: [ALL]`, `no-new-privileges`, `init`, published on `127.0.0.1:3100` (`SW_LISTEN`). Compose requires a nonempty `SW_TRUSTED_PROXIES`. Use the reverse proxy's address as seen by the API or an exclusive proxy CIDR, not the private ranges or the plugin network. `false` is for direct access: behind a proxy it makes clients share the peer address for audits, limits and token allowlists. A forwarded header from an untrusted private peer produces a one-time warning and is still ignored.
 - Networks: `backend` is `internal: true` (Postgres, Valkey, `migrate`, the server); `frontend` carries the published port and the outbound traffic of the server.
-- Required secrets (`POSTGRES_PASSWORD`, `SW_AUTH_KEY`) are checked by Compose; a missing one stops the start with a message.
+- The database and migrator use the owner secret; the API receives only the restricted runtime database URL. Both logins use SCRAM in the dedicated cluster. Compose requires separate database passwords, an installation ID and the authentication key.
 - Planned and not in the file yet: the worker, Docker secrets for the database password, resource limits.
 
 Outbound traffic is restricted by the host firewall (allowed: inventory servers, the panel, DNS APIs, GitHub, Telegram), not by Docker alone.
@@ -41,10 +41,10 @@ Resources: measure the spare CPU and RAM before launch; the baseline need of Swe
 Residual risk on a shared host: the kernel and the host are shared, so a host compromise affects both systems.
 
 ## 6. First run
-`cp .env.example .env`, fill in the three secrets, `docker compose up -d --build` (`deploy/compose`) → open the console and enter the setup token the server printed to its log → create the instance owner (password, TOTP, recovery codes) → create and **unseal** the vault (password + an optional key file) → connect the panel (P01) → import the fleet → adopt the nodes (N01) → set up notifications and schedules.
+Start the stack with the [Compose runbook](../../../deploy/compose/README.md), then use the one-time token to create the instance owner (password, TOTP, recovery codes). Create and **unseal** the vault. Fleet adoption and later workflow steps are design targets, not part of initial setup.
 
 ## 7. Operations
-- **Swellwright updates:** new image version → the `migrate` service runs on `docker compose up` before the server → `ready` check → rollback: the previous image plus a database restore from the pre-migration backup (an automatic backup is taken before each update).
+- **Swellwright updates:** stop and fence clients, take a verified backup, then build and run the one-shot migration job. Check `ready` before reopening traffic. Upgrade, retry and restore are operator procedures, not automatic rollback.
 - **Backups:** daily `pg_dump` (encrypted in CMS format: the public key stays on the server, the private key is kept off the server by the administrator), export of the vault metadata (ciphertext), off-server copies (external storage), a monthly restore check into a disposable Postgres.
 - **Monitoring:** `/health`, `/ready`, `/metrics` (Basic Auth), alerts on lock age, queue, token and certificate expiry, database size.
 - **Logs:** JSON, Docker rotation (`max-size`, `max-file`), retention by policy, no secrets.

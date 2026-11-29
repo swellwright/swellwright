@@ -1,7 +1,6 @@
 # Swellwright with its database and cache, built from this checkout (ADR 0019).
 #
-#   cp .env.example .env      # then fill in the three secrets, see the comments in that file
-#   docker compose up -d --build
+# Follow README.md for fresh installs, upgrades and retries. Stop all clients before migrating.
 #
 # The console and the API listen on 127.0.0.1:3100 (SW_LISTEN). Put a reverse proxy with TLS in front of it
 # (deploy/nginx); the compose file does not terminate TLS and does not publish anything else.
@@ -11,6 +10,13 @@ x-swellwright: &swellwright
   image: swellwright:${SW_IMAGE_TAG:-local}
   build:
     context: ../..
+    args:
+      - SW_VERSION
+      - SW_COMMIT
+      - SW_BUILD_TIME
+      - SW_BUILD_NUMBER
+      - SW_GIT_BRANCH
+      - SW_GIT_COMMIT
   restart: "no"
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
@@ -22,12 +28,19 @@ x-pins:
   valkey: &valkey valkey/valkey:8@sha256:8f836008e0986c36adf50da714c7060cf689dbb335f61fe077939d90fa650809
 
 services:
-  # Applies the database migrations and exits. The server starts when it has finished successfully.
+  # A dedicated Linux PID namespace (the default); Node must be PID 1, without init or a shell.
   migrate:
     <<: *swellwright
-    command: ["node", "packages/db/scripts/prisma.mjs", "migrate", "deploy"]
+    profiles: [migration]
+    entrypoint: ["node", "packages/db/dist/migrate-runtime-cli.js"]
+    command: []
+    init: false
+    healthcheck: { disable: true }
     environment:
-      SW_DATABASE_URL: postgresql://sw:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/swellwright
+      SW_DATABASE_OWNER_URL: postgresql://sw:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/swellwright?sslmode=disable
+      SW_DATABASE_URL: &runtime-database-url postgresql://sw_app:${SW_DATABASE_RUNTIME_PASSWORD:?Set SW_DATABASE_RUNTIME_PASSWORD in .env}@postgres:5432/swellwright?sslmode=disable
+      SW_DB_MIGRATION_MODE: bundled
+      SW_DB_BUNDLED_INSTALLATION_ID: ${SW_DB_BUNDLED_INSTALLATION_ID:?Set SW_DB_BUNDLED_INSTALLATION_ID in .env}
     depends_on:
       postgres: { condition: service_healthy }
     networks: [backend]
@@ -45,17 +58,105 @@ services:
     tmpfs: [/tmp]
     # If you set a memory limit, leave at least 512 MiB: the secrets vault derives its key with Argon2id
     # (256 MiB) whenever it is unsealed.
-    env_file: .env
     environment:
-      SW_DATABASE_URL: postgresql://sw:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/swellwright
+      SW_DATABASE_URL: *runtime-database-url
       SW_VALKEY_URL: redis://valkey:6379
       SW_AUTH_KEY: ${SW_AUTH_KEY:?Set SW_AUTH_KEY in .env}
       # Opt in only for the reverse proxy's exact address or dedicated CIDR as seen by the API, never the plugin network.
       SW_TRUSTED_PROXIES: "${SW_TRUSTED_PROXIES:?Set it to the proxy address or exclusive CIDR as seen by the API, or false for direct access}"
+      # Fixed for this production image, published port and container health check.
+      NODE_ENV: production
+      SW_HTTP_HOST: "0.0.0.0"
+      SW_HTTP_PORT: "3000"
+      SW_WEB_DIR: /app/web
+      # Bare keys preserve the difference between absent and explicitly empty. Keep in sync with EnvSchema.
+      SW_VALIDATE_RESPONSES:
+      SW_LOG_LEVEL:
+      SW_UPDATE_CHECK:
+      SW_REPOSITORY:
+      SW_UPDATE_API_BASE:
+      SW_SETUP_TOKEN:
+      SW_COOKIE_SECURE:
+      SW_ALLOWED_ORIGINS:
+      SW_SESSION_IDLE_MINUTES:
+      SW_SESSION_MAX_HOURS:
+      SW_LOCKOUT_ATTEMPTS:
+      SW_LOCKOUT_MINUTES:
+      SW_STEP_UP_MINUTES:
+      SW_VAULT_KDF_MEMORY_MIB:
+      SW_VAULT_KDF_PASSES:
+      SW_PLUGINS_OFFICIAL_DIR:
+      SW_PLUGINS_LOCAL_DIR:
+      SW_PLUGINS_COMMUNITY_DIR:
+      SW_PLUGIN_CORE_URL:
+      SW_PLUGIN_SIDECAR_URL:
+      SW_PLUGIN_NETWORK:
+      SW_PLUGIN_CORE_SERVICE:
+      SW_PLUGIN_MEMORY_MIB:
+      SW_PLUGIN_CALL_TIMEOUT_SECONDS:
+      SW_PLUGIN_IDLE_MINUTES:
+      SW_SSH_ALLOW_LOOPBACK:
+      SW_SSH_ALLOW_PRIVATE:
+      SW_SSH_ALLOW_HOSTNAMES:
+      SW_SSH_CONNECT_TIMEOUT_SECONDS:
+      SW_SSH_COMMAND_TIMEOUT_SECONDS:
+      SW_SSH_RATE_LIMIT_PER_MINUTE:
+      SW_COMMAND_CONCURRENCY:
+      SW_COMMAND_OUTPUT_LIMIT_KIB:
+      SW_COMMAND_POLL_MS:
+      SW_COMMAND_LOST_AFTER_MINUTES:
+      SW_COMMAND_RATE_LIMIT_PER_MINUTE:
+      SW_ENGINE_ENABLED:
+      SW_ENGINE_CONCURRENCY:
+      SW_ENGINE_POLL_MS:
+      SW_ENGINE_RENEW_MS:
+      SW_ENGINE_WAIT_BACKOFF_MS:
+      SW_ENGINE_STOP_TIMEOUT_MS:
+      SW_ARTIFACTS_DIR:
+      SW_ARTIFACT_MAX_BYTES:
+      SW_ARTIFACT_RATE_LIMIT_PER_MINUTE:
+      SW_PANEL_ALLOW_HTTP:
+      SW_PANEL_ALLOW_LOOPBACK:
+      SW_PANEL_ALLOW_PRIVATE:
+      SW_PANEL_ALLOW_HOSTNAMES:
+      SW_PANEL_ALLOW_INSECURE_TLS:
+      SW_PANEL_TIMEOUT_SECONDS:
+      SW_PANEL_CONNECT_TIMEOUT_SECONDS:
+      SW_PANEL_MAX_RESPONSE_MIB:
+      SW_PANEL_CACHE_TTL_SECONDS:
+      SW_PANEL_CHECK_INTERVAL_MINUTES:
+      SW_PANEL_REFRESH_RATE_LIMIT_PER_MINUTE:
+      SW_PANEL_COMPUTED_RATE_LIMIT_PER_MINUTE:
+      SW_PANEL_TEST_RATE_LIMIT_PER_MINUTE:
+      SW_PANEL_CONSOLE_USER_DATA:
+      SW_PANEL_CONSOLE_RATE_PER_MINUTE:
+      SW_PANEL_CONSOLE_MAX_BODY_KIB:
+      SW_CHECKS_DNS_TIMEOUT_SECONDS:
+      SW_CHECKS_DNS_MAX_NAMES:
+      SW_CHECKS_DNS_CONCURRENCY:
+      SW_CHECKS_DNS_CACHE_SECONDS:
+      SW_CHECKS_DNS_SERVERS:
+      SW_CHECKS_RATE_LIMIT_PER_MINUTE:
+      SW_PANEL_SNAPSHOT_KEEP:
+      SW_PANEL_SNAPSHOT_INTERVAL_HOURS:
+      SW_PANEL_SNAPSHOT_MAX_MIB:
+      SW_CHECKS_KEEP_RUNS:
+      SW_CHECKS_PARALLELISM:
+      SW_CHECKS_INTERVAL_HOURS:
+      SW_CHECKS_TIMEOUT_SECONDS:
+      SW_CHECKS_POLL_MS:
+      SW_BASELINE_RATE_LIMIT_PER_MINUTE:
+      SW_DASHBOARD_EXPIRY_WARNING_DAYS:
+      SW_DASHBOARD_BASELINE_STALE_DAYS:
+      SW_DASHBOARD_FACTS_STALE_DAYS:
+      SW_DASHBOARD_SNAPSHOT_STALE_DAYS:
+      SW_DASHBOARD_AUDIT_VERIFY_DAYS:
+      SW_DASHBOARD_RUNS_WINDOW_HOURS:
+      SW_DASHBOARD_CACHE_SECONDS:
+      SW_DASHBOARD_RATE_LIMIT_PER_MINUTE:
     ports:
       - "${SW_LISTEN:-127.0.0.1:3100}:3000"
     depends_on:
-      migrate: { condition: service_completed_successfully }
       postgres: { condition: service_healthy }
       valkey: { condition: service_healthy }
     networks: [backend, frontend]
@@ -67,9 +168,23 @@ services:
       POSTGRES_USER: sw
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: swellwright
-    volumes: [pgdata:/var/lib/postgresql/data]
+      POSTGRES_INITDB_ARGS: --auth=scram-sha-256
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+    # Init settings do not change populated volumes. The server uses the same SCRAM rules on both paths.
+    command:
+      [
+        "postgres",
+        "-c",
+        "hba_file=/etc/postgresql/swellwright-pg_hba.conf",
+        "-c",
+        "password_encryption=scram-sha-256",
+      ]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./pg_hba.conf:/etc/postgresql/swellwright-pg_hba.conf:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U sw -d swellwright"]
+      # The image's temporary bootstrap server listens only on a Unix socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "sw", "-d", "swellwright"]
       interval: 5s
       timeout: 5s
       retries: 20

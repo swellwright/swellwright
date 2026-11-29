@@ -5,6 +5,9 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 ## [Unreleased]
 
 ### Added
+- Run the full API suite in CI with distinct PostgreSQL owner and runtime fixtures, isolate the `CONNECT` revocation test, and exercise the one-shot migration launcher in the image job (ADR 0052).
+- The deployment Compose stack runs a one-shot PostgreSQL migration job and admits the API with a separate SCRAM-authenticated runtime login. Existing volumes require the documented maintenance cutover and owner credential rotation.
+- Run shared PostgreSQL API fixtures, including restarts and concurrent actors, under a separate runtime login when both test logins are configured. Keep owner access explicit for privileged fixture setup and diagnostics.
 - Record possible SSH command dispatch before sending. Recover by checking the original step without resending, preserve a lost outcome despite a cancel request, and discard saved access verification when its binding changes.
 - Installer 1.1.0 (ADR 0036): vendor APT keyrings contain only pinned primary keys and their subkeys, fetched over HTTPS. Legacy installer-managed keyrings and sources are repaired before APT runs. SSH hardening prechecks a named administrator and key, arms an automatic rollback, and keeps the change only after an operator confirms a fresh login and root access. UFW preserves active SSH ports even if `sudo` clears `SSH_CONNECTION`. The node API ACL is replaced in one transaction, and verification checks the forwarding path and effective rule order. Compose backups redact the node secret or are discarded when the secret layout is not recognized.
 - Artifact versions are bound to their bytes: `scripts/artifact-manifest.mjs` hashes the original UTF-8 bytes and records each version, size and SHA-256 in `artifacts/<name>/releases.json`. Both build and CI check released records against the base revision to prevent reassignment of a version. Only an unmerged record can be refreshed.
@@ -81,6 +84,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - Brand assets (animated banner, workflow and overview diagrams, logo, social preview), English and Russian README, support policy, release-notes categories; a single-tone cyan mark (`LogoMark`, `packages/ui`) used everywhere, replacing the earlier two-tone, filled badge style.
 
 ### Fixed
+- Serialize baseline edits on the row in the configured PostgreSQL schema, including non-public schemas.
 - Require a matching script identity when collecting detached SSH output, cancelling a step or cleaning up its files. An unconfirmed command outcome remains lost rather than being reported as stopped.
 - Keep the new session token separate from second-factor verification and enrollment recovery codes. The proof transaction receives only the token hash; the cookie is set after commit (ADR 0049).
 

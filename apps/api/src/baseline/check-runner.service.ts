@@ -127,10 +127,8 @@ export class CheckRunner implements OnApplicationBootstrap, BeforeApplicationShu
           errorMessage: 'The server of Swellwright stopped before this check finished.',
         },
       });
-    } catch (error) {
-      this.logger.warn(
-        `could not close the runs that were going on: ${error instanceof Error ? error.message : 'unknown error'}`,
-      );
+    } catch {
+      this.logger.warn('could not close the runs that were going on');
     }
   }
 

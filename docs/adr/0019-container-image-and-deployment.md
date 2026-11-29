@@ -2,6 +2,10 @@
 
 Status: accepted
 
+Database roles and the migration launch sequence below describe the original
+deployment. [ADR 0052](0052-postgresql-owner-and-runtime-roles.md) supersedes
+that part; use the [current Compose runbook](../../deploy/compose/README.md).
+
 ## Context
 Until now Swellwright ran from a checkout with `pnpm`. The first thing an operator needs is a deployment that can be started from nothing, that is safe by default and that can be rebuilt from the repository alone. The design (`09-ops-docker.md`) sketched a compose file with a worker and a registry image; neither exists yet. This slice makes the real thing for what exists today: the API, the console, PostgreSQL and Valkey.
 

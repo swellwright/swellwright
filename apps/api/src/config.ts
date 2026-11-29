@@ -9,6 +9,9 @@ import { AUTH_KEY_BYTES } from './auth/secret-box.js';
 import type { PluginRoot } from './plugins/discovery.js';
 import type { KdfParams } from './vault/kdf.js';
 
+/** Only source-controlled diagnostics belong in this type; never include rejected values. */
+class ConfigurationError extends Error {}
+
 /** An empty variable (`SW_X=`) means "not set", as in most env files. */
 const unsetIfEmpty = (v: unknown): unknown => (v === '' ? undefined : v);
 const optionalUrl = z.preprocess(unsetIfEmpty, z.url().optional());
@@ -40,16 +43,16 @@ function checkUpdateApiBase(value: string): string {
   try {
     url = new URL(value);
   } catch {
-    throw new Error('Invalid configuration: SW_UPDATE_API_BASE is not a URL.');
+    throw new ConfigurationError('Invalid configuration: SW_UPDATE_API_BASE is not a URL.');
   }
   const loopbackHttp = url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname);
   if (url.protocol !== 'https:' && !loopbackHttp) {
-    throw new Error(
+    throw new ConfigurationError(
       'Invalid configuration: SW_UPDATE_API_BASE must be an https URL (http only for localhost).',
     );
   }
   if (url.username || url.password || url.search || url.hash) {
-    throw new Error(
+    throw new ConfigurationError(
       'Invalid configuration: SW_UPDATE_API_BASE has no credentials, query or fragment.',
     );
   }
@@ -471,8 +474,8 @@ function dnsServersOf(value: string | undefined): string[] {
           ? server.slice(1, Math.max(1, server.indexOf(']')))
           : server.replace(/:\d+$/u, '');
     if (isIP(host) === 0) {
-      throw new Error(
-        `Invalid configuration: SW_CHECKS_DNS_SERVERS holds "${server}", which is not an IP address.`,
+      throw new ConfigurationError(
+        'Invalid configuration: SW_CHECKS_DNS_SERVERS entries must be IP addresses.',
       );
     }
   }
@@ -483,14 +486,14 @@ function dnsServersOf(value: string | undefined): string[] {
 function checkSidecarTemplate(template: string): string {
   const sample = template.replaceAll('{id}', 'example').replaceAll('{port}', '8080');
   if (!/^https?:\/\//u.test(sample)) {
-    throw new Error(
+    throw new ConfigurationError(
       'Invalid configuration: SW_PLUGIN_SIDECAR_URL is an http(s) URL with {id} and {port}.',
     );
   }
   try {
     new URL(sample);
   } catch {
-    throw new Error('Invalid configuration: SW_PLUGIN_SIDECAR_URL is not a URL.');
+    throw new ConfigurationError('Invalid configuration: SW_PLUGIN_SIDECAR_URL is not a URL.');
   }
   return template;
 }
@@ -498,7 +501,7 @@ function checkSidecarTemplate(template: string): string {
 function decodeAuthKey(value: string): Buffer {
   const key = Buffer.from(value, 'base64');
   if (key.length !== AUTH_KEY_BYTES) {
-    throw new Error(
+    throw new ConfigurationError(
       `Invalid configuration: SW_AUTH_KEY must be ${String(AUTH_KEY_BYTES)} random bytes in base64 (try: node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))").`,
     );
   }
@@ -517,7 +520,9 @@ function parseTrustedProxies(value: string | undefined): number | string[] | fal
   if (/^\d+$/u.test(text)) {
     const hops = Number(text);
     if (hops < 1 || hops > 10) {
-      throw new Error('Invalid configuration: SW_TRUSTED_PROXIES as a number must be 1 to 10.');
+      throw new ConfigurationError(
+        'Invalid configuration: SW_TRUSTED_PROXIES as a number must be 1 to 10.',
+      );
     }
     return hops;
   }
@@ -534,13 +539,13 @@ function parseTrustedProxies(value: string | undefined): number | string[] | fal
       !z.cidrv4().safeParse(entry).success &&
       !z.cidrv6().safeParse(entry).success
     ) {
-      throw new Error(
-        `Invalid configuration: SW_TRUSTED_PROXIES entries must be addresses, CIDR ranges, loopback, linklocal or uniquelocal, got "${entry}".`,
+      throw new ConfigurationError(
+        'Invalid configuration: SW_TRUSTED_PROXIES entries must be addresses, CIDR ranges, loopback, linklocal or uniquelocal.',
       );
     }
   }
   if (entries.length === 0) {
-    throw new Error('Invalid configuration: SW_TRUSTED_PROXIES is empty.');
+    throw new ConfigurationError('Invalid configuration: SW_TRUSTED_PROXIES is empty.');
   }
   return entries;
 }
@@ -551,8 +556,23 @@ export function loadConfig(
 ): AppConfig {
   const parsed = EnvSchema.safeParse(env);
   if (!parsed.success) {
-    const problems = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
-    throw new Error(`Invalid configuration: ${problems}`);
+    const problems = parsed.error.issues
+      .map((issue) => {
+        const key = issue.path[0];
+        const field =
+          typeof key === 'string' && Object.hasOwn(EnvSchema.shape, key) ? key : 'setting';
+        const reason =
+          issue.code === 'invalid_format'
+            ? 'has an invalid format'
+            : issue.code === 'too_small' || issue.code === 'too_big'
+              ? 'is outside the allowed range'
+              : issue.code === 'invalid_value'
+                ? 'is not an allowed value'
+                : 'is invalid';
+        return `${field} ${reason}`;
+      })
+      .join('; ');
+    throw new ConfigurationError(`Invalid configuration: ${problems}`);
   }
   const e = parsed.data;
   const production = e.NODE_ENV === 'production';
@@ -561,7 +581,7 @@ export function loadConfig(
   const gitCommit =
     e.SW_GIT_COMMIT ?? (e.SW_COMMIT && e.SW_COMMIT !== 'unknown' ? e.SW_COMMIT : null);
   if (production && e.SW_DATABASE_URL && !e.SW_AUTH_KEY) {
-    throw new Error('Invalid configuration: SW_AUTH_KEY is required in production.');
+    throw new ConfigurationError('Invalid configuration: SW_AUTH_KEY is required in production.');
   }
   const origins = (e.SW_ALLOWED_ORIGINS ?? '')
     .split(',')
@@ -569,8 +589,8 @@ export function loadConfig(
     .filter((o) => o.length > 0);
   for (const origin of origins) {
     if (!z.url().safeParse(origin).success || new URL(origin).origin !== origin) {
-      throw new Error(
-        `Invalid configuration: SW_ALLOWED_ORIGINS entries must be origins like https://console.example.com, got "${origin}".`,
+      throw new ConfigurationError(
+        'Invalid configuration: SW_ALLOWED_ORIGINS entries must be origins like https://console.example.com.',
       );
     }
   }
@@ -720,4 +740,18 @@ export function loadConfig(
       rateLimitPerMinute: e.SW_DASHBOARD_RATE_LIMIT_PER_MINUTE,
     },
   };
+}
+
+/** Executable entry points report a safe validation diagnostic without an exception or stack. */
+export function loadStartupConfig(
+  env: Record<string, string | undefined>,
+  packageVersion: string,
+  report: (message: string) => void,
+): AppConfig | undefined {
+  try {
+    return loadConfig(env, packageVersion);
+  } catch (error) {
+    report(error instanceof ConfigurationError ? error.message : 'Invalid configuration.');
+    return undefined;
+  }
 }

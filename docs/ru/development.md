@@ -22,12 +22,21 @@ python scripts/check-hygiene.py
 pnpm run artifacts:check
 ```
 
-Для API и консоли скопируйте `.env.example` в `.env` внутри репозитория, задайте локальный
-`SW_AUTH_KEY`, запустите dev-compose с PostgreSQL/Valkey, выполните сборку и
-`pnpm run db:migrate:deploy`. Затем отдельно запускайте
-`pnpm --filter @swellwright/api dev` и `pnpm --filter @swellwright/web dev`.
-Вход на локальный стенд — через setup token, собственного owner и TOTP.
-Боевые секреты и старые скрипты приёмки для обычной разработки не нужны.
+Для локального API с данными и консоли следуйте [инструкции Compose](../../deploy/compose/README.md)
+на отдельном одноразовом стенде с Linux-контейнерами. Для прямого доступа через loopback
+без прокси задайте `SW_TRUSTED_PROXIES=false`. Используйте локальный setup token,
+создайте владельца приложения и подключите TOTP; сохраняйте `SW_AUTH_KEY`.
+
+Для разработки без БД скопируйте корневой `.env.example` в `.env`, оставьте
+`SW_DATABASE_URL` и `SW_VALKEY_URL` пустыми также в среде запуска, выполните `pnpm run build`
+и запустите `pnpm --filter @swellwright/api dev` и `pnpm --filter @swellwright/web dev`.
+В этом режиме вход и функции с хранением данных не работают. Чтобы Vite обращался
+к допущенному API в Compose, задайте для него `SW_DEV_API=http://127.0.0.1:3100`
+(или адрес из `SW_LISTEN`). API вне контейнера должен получать только допущенный runtime URL.
+Для [внешней БД](../../packages/db/README.md#migration-job-linux) нужны отдельные
+учётные записи и защищённое прямое соединение с PostgreSQL 17. Координатор запускается
+как PID 1 в отдельном Linux job, не обычной командой Windows или Linux. URL владельца
+не заменяет допуск. Боевые секреты для разработки не нужны.
 
 ## Что подтверждают проверки
 
@@ -35,8 +44,19 @@ pnpm run artifacts:check
 собираются `test/tsconfig.json` в `test-dist/` и запускаются `node --test`. Отрисовку,
 вёрстку и доступность они не проверяют.
 
-`check` включает тесты, но тесты БД без `SW_TEST_DATABASE_URL` и `SW_TEST_VALKEY_URL`
+`check` включает тесты, но без соответствующих сервисов тесты PostgreSQL и Valkey
 пропускаются; часть shell/SSH-тестов требует Linux. Указывайте эти пропуски в отчёте.
+Для проверки API с ограниченными правами PostgreSQL задайте обе переменные
+`SW_TEST_RUNTIME_ACL_DATABASE_URL` и `SW_TEST_RUNTIME_DATABASE_URL` для одной
+одноразовой БД PostgreSQL 17. Если задана только `SW_TEST_DATABASE_URL`, тесты
+работают от владельца и не проверяют права роли приложения. Подробнее — в
+[описании фикстур БД](../../packages/db/README.md#everyday-api-test-fixtures).
+`docker-compose.dev.yml` даёт зависимости на loopback для тестов и работы со схемой,
+но не готовый runtime-логин. URL владельца передавайте как `SW_DATABASE_URL` только
+отдельным вызовам `db:migrate:deploy` и `db:schema:check` на одноразовой БД.
+CI требует прогона API без пропусков; для отзыва `CONNECT` используется отдельный
+`SW_TEST_CONNECT_RUNTIME_URL`. Тесты координатора используют предварительно
+проверенный движок Prisma; bundled-сценарии — отдельные одноразовые кластеры.
 Для миграций нужен также `db:schema:check`; для установщика — artifact suite и shellcheck
 на Linux. Изменённый `install.sh` — новая версия: `pnpm run artifacts:build` записывает её
 в `releases.json`, а `artifacts:check` падает, если у записанной версии другие байты, в том

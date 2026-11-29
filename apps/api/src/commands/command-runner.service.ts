@@ -247,10 +247,8 @@ export class CommandRunner implements OnApplicationBootstrap, BeforeApplicationS
           `taking up ${String(runs.length)} run(s) that were going when the server stopped`,
         );
       }
-    } catch (error) {
-      this.logger.warn(
-        `could not look for runs to take up: ${error instanceof Error ? error.message : 'unknown error'}`,
-      );
+    } catch {
+      this.logger.warn('could not look for runs to take up');
     }
   }
 

@@ -1,5 +1,5 @@
 # The Swellwright container image (ADR 0019): the API and the console in one image. The same image also
-# applies the database migrations (`node packages/db/scripts/prisma.mjs migrate deploy`) and runs the
+# applies database migrations with runtime admission (`node packages/db/dist/migrate-runtime-cli.js`) and runs the
 # administration commands (`node apps/api/dist/admin.js`).
 #
 #   docker build -t swellwright:local .
@@ -104,6 +104,7 @@ COPY --from=build /app/apps/api/dist ./apps/api/dist
 COPY --from=build /app/packages/contracts/dist ./packages/contracts/dist
 COPY --from=build /app/packages/conventions/dist ./packages/conventions/dist
 COPY --from=build /app/packages/db/dist ./packages/db/dist
+RUN test -f packages/db/dist/migrate-runtime-cli.js
 # The run engine (ADR 0048) is started by the server with the application, so it is part of the image: without it the server
 # does not start. `apps/api/src/deployment.test.ts` holds this list to the workspace packages the API depends on.
 COPY --from=build /app/packages/engine/dist ./packages/engine/dist

@@ -4,7 +4,6 @@ import assert from 'node:assert/strict';
 import { afterEach, describe, it, mock } from 'node:test';
 
 import { Logger, ServiceUnavailableException } from '@nestjs/common';
-import { Database } from '@swellwright/db';
 import {
   InvalidWorkflowParamsError,
   MemoryRunStore,
@@ -18,16 +17,7 @@ import {
 
 import { createApp } from '../bootstrap.js';
 import { loadConfig } from '../config.js';
-import {
-  AUTH_KEY,
-  CHEAP,
-  CHEAP_KDF,
-  databaseUrl,
-  type Instance,
-  restart,
-  start,
-  stop,
-} from '../test-support.js';
+import { databaseUrl, type Instance, joinFixture, restart, start, stop } from '../test-support.js';
 import { ENGINE_CATALOGUE, RUN_STORE } from '../tokens.js';
 import { VaultService } from '../vault/vault.service.js';
 import { type EngineCatalogue, EngineRunner } from './engine-runner.js';
@@ -220,33 +210,16 @@ describe('the run engine inside the API', { skip: !databaseUrl }, () => {
         // A lease of 1.5 s: a busy server must not make a step look abandoned in a test about who does which run.
         const slow = { SW_ENGINE_RENEW_MS: '500' };
         const first = await boot(world, slow, 'first');
-        const joined = await createApp(
-          loadConfig(
-            {
-              SW_LOG_LEVEL: 'silent',
-              NODE_ENV: 'test',
-              SW_AUTH_KEY: AUTH_KEY,
-              ...FAST_ENGINE_ENV,
-              ...slow,
-            },
-            '0.0.0-test',
-          ),
+        const joined = await joinFixture(
+          first,
+          { ...FAST_ENGINE_ENV, ...slow },
           {
-            readinessChecks: [],
-            passwordParams: CHEAP,
-            vaultKdf: CHEAP_KDF,
-            database: new Database({
-              url: databaseUrl ?? '',
-              schema: first.isolated.schema,
-              poolSize: 3,
-            }),
             engine: {
               ...wiringCatalogue(world),
               tuning: { autostart: true, incarnation: 'second' },
             },
           },
         );
-        await joined.init();
         extras.push({ close: () => joined.close() });
 
         const runs = first.app.get(EngineRunsService);

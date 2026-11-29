@@ -122,7 +122,7 @@ export interface EngineOptions {
 }
 
 export interface AppOptions {
-  /** Replaces the checks built from the configuration (tests). */
+  /** Replaces checks in tests that do not configure a database URL. */
   readonly readinessChecks?: readonly ReadinessCheck[];
   /** Cheaper Argon2id parameters for tests; production always uses the defaults. */
   readonly passwordParams?: PasswordParams;
@@ -130,7 +130,7 @@ export interface AppOptions {
   readonly hasherLimits?: HasherLimits;
   /** The per-source budgets of the authentication routes; tests that make many sign-ins from one address raise them. */
   readonly attemptPolicy?: Partial<AttemptPolicy>;
-  /** A database to use instead of the one built from the configuration (tests with a schema of their own). */
+  /** Legacy database injection for tests without a configured URL; not an application setting. */
   readonly database?: Database;
   /** Cheaper Argon2id parameters for the vault passphrase in tests; production uses the configuration. */
   readonly vaultKdf?: KdfParams;
@@ -151,7 +151,11 @@ export interface AppOptions {
 function checksFrom(config: AppConfig, database: Database | undefined): ReadinessCheck[] {
   const checks: ReadinessCheck[] = [];
   if (database) {
-    checks.push(new DatabaseCheck(database));
+    checks.push(
+      new DatabaseCheck(
+        config.databaseUrl ? { assertReady: () => database.assertRuntimeReady() } : database,
+      ),
+    );
   }
   if (config.valkeyUrl) {
     checks.push(new ValkeyCheck(config.valkeyUrl));
@@ -166,11 +170,20 @@ export class AppModule implements OnApplicationShutdown {
     @Inject(DATABASE) private readonly database: Database | undefined,
   ) {}
 
-  static register(config: AppConfig, options: AppOptions = {}): DynamicModule {
-    // The pool is created lazily by the client, so building it here does not connect.
-    const database =
-      options.database ??
-      (config.databaseUrl ? new Database({ url: config.databaseUrl }) : undefined);
+  static register(
+    config: AppConfig,
+    options: AppOptions = {},
+    admittedDatabase?: Database,
+  ): DynamicModule {
+    if (
+      config.databaseUrl &&
+      (admittedDatabase === undefined || options.database || options.readinessChecks)
+    ) {
+      throw new Error(
+        'Configured databases must pass the runtime startup check without test overrides.',
+      );
+    }
+    const database = admittedDatabase ?? options.database;
     return {
       module: AppModule,
       controllers: [

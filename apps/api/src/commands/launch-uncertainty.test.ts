@@ -2,19 +2,18 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { it } from 'node:test';
 import type { Database } from '@swellwright/db';
-import { createIsolatedDatabase } from '@swellwright/db/testing';
 
 import type { AuditService } from '../audit/audit.service.js';
 import { loadConfig } from '../config.js';
 import { CodedHttpException } from '../http.js';
 import type { ServersService } from '../servers/servers.service.js';
 import type { SshService, SshSession } from '../servers/ssh.service.js';
+import { createApiFixture, databaseUrl } from '../test-support.js';
 import type { VaultService } from '../vault/vault.service.js';
 import { CommandRunner } from './command-runner.service.js';
 
 const body = 'true\n';
 const sha = createHash('sha256').update(body).digest('hex');
-const databaseUrl = process.env['SW_TEST_DATABASE_URL'];
 
 interface FixtureOptions {
   ids?: { run: string; target: string; server: string; access: string };
@@ -403,7 +402,7 @@ it(
   },
   async () => {
     assert.ok(databaseUrl);
-    const isolated = await createIsolatedDatabase(databaseUrl);
+    const isolated = await createApiFixture();
     try {
       assert.notEqual(isolated.schema, 'public');
       const db = isolated.database.client;
