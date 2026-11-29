@@ -237,10 +237,8 @@ export class PluginsService implements OnApplicationBootstrap {
     }
     try {
       await this.reconcile(await this.discover());
-    } catch (error) {
-      this.logger.warn(
-        `could not check the enabled plugins at start: ${error instanceof Error ? error.message : 'unknown error'}`,
-      );
+    } catch {
+      this.logger.warn('could not check the enabled plugins at start');
     }
   }
 

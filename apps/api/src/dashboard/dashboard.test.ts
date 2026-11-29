@@ -685,8 +685,10 @@ describe(
         const { secret } = await createOwner(instance);
         const owner = await signInAs(instance, 'owner', secret);
         // Take the table of command runs away: that one source has nothing to read, the rest are untouched.
-        await instance.isolated.database.client.$executeRawUnsafe(
-          `ALTER TABLE "${instance.isolated.schema}"."command_runs" RENAME TO "command_runs_gone"`,
+        await instance.isolated.withOwner((db) =>
+          db.$executeRawUnsafe(
+            `ALTER TABLE "${instance.isolated.schema}"."command_runs" RENAME TO "command_runs_gone"`,
+          ),
         );
         const feed = await feedOf(owner);
         assert.equal(stateOf(feed, 'runs'), 'failed');

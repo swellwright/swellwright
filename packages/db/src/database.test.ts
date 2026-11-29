@@ -67,6 +67,26 @@ describe('schema problem', () => {
   });
 });
 
+it('quotes the Prisma schema for raw SQL using the fixture override, URL or default', async () => {
+  const url = 'postgresql://example.invalid/db';
+  const configured = new URL(url);
+  configured.searchParams.set('schema', 'console "data"');
+  for (const [options, expected] of [
+    [{ url }, '"public"'],
+    [{ url: configured.href }, '"console ""data"""'],
+    [{ url: configured.href, schema: 'fixture.rows' }, '"fixture.rows"'],
+  ] as const) {
+    const database = new Database(options);
+    try {
+      const query = Prisma.sql`SELECT 1 FROM ${database.schemaIdentifier}."baseline_profiles" WHERE id = ${'row-id'}`;
+      assert.equal(query.text, `SELECT 1 FROM ${expected}."baseline_profiles" WHERE id = $1`);
+      assert.deepEqual(query.values, ['row-id']);
+    } finally {
+      await database.close();
+    }
+  }
+});
+
 // Real PostgreSQL with the migrations applied: CI (service container) or a local server, see CONTRIBUTING.md.
 const databaseUrl = process.env['SW_TEST_DATABASE_URL'];
 

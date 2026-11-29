@@ -9,8 +9,12 @@ import {
   TotpConfirmedSchema,
   TotpEnrollmentSchema,
 } from '@swellwright/contracts';
-import { Database, type Prisma } from '@swellwright/db';
-import { createIsolatedDatabase, type IsolatedDatabase } from '@swellwright/db/testing';
+import type { Database, Prisma } from '@swellwright/db';
+import {
+  createApplicationFixture,
+  type ApplicationFixture,
+  type ApplicationFixtureLogins,
+} from '@swellwright/db/testing';
 
 import { toAuditEvent } from './audit/audit.service.js';
 import { ACCOUNT_LOCK_NAMESPACE, lockAccount } from './auth/account-lock.js';
@@ -23,7 +27,40 @@ import { loadConfig } from './config.js';
 
 /** Helpers shared by the tests that run the whole application against a database of their own. */
 
-export const databaseUrl = process.env['SW_TEST_DATABASE_URL'];
+export type FixtureMode = { readonly mode: 'off' } | ApplicationFixtureLogins;
+
+export function fixtureMode(env: Record<string, string | undefined>): FixtureMode {
+  const ownerUrl = env['SW_TEST_RUNTIME_ACL_DATABASE_URL'];
+  const runtimeUrl = env['SW_TEST_RUNTIME_DATABASE_URL'];
+  if (ownerUrl || runtimeUrl) {
+    if (!ownerUrl || !runtimeUrl || ownerUrl === runtimeUrl) {
+      throw new Error(
+        'Configure SW_TEST_RUNTIME_ACL_DATABASE_URL and SW_TEST_RUNTIME_DATABASE_URL as distinct test login URLs.',
+      );
+    }
+    return { mode: 'runtime', ownerUrl, runtimeUrl };
+  }
+  const url = env['SW_TEST_DATABASE_URL'];
+  return url ? { mode: 'legacy-owner', url } : { mode: 'off' };
+}
+
+const fixture = fixtureMode(process.env);
+// Compatibility for test suites that use this only as a skip condition. Never returns the owner
+// URL in runtime mode; createApiFixture/openActor select and admit the proper connection.
+export const databaseUrl =
+  fixture.mode === 'runtime'
+    ? fixture.runtimeUrl
+    : fixture.mode === 'legacy-owner'
+      ? fixture.url
+      : undefined;
+export const runtimeFixtures = fixture.mode === 'runtime';
+
+export function createApiFixture(): Promise<ApplicationFixture> {
+  if (fixture.mode === 'off') {
+    throw new Error('No PostgreSQL test database is configured.');
+  }
+  return createApplicationFixture(fixture);
+}
 export const SETUP_TOKEN = 'test-setup-token-0123456789';
 export const PASSWORD = 'correct horse battery staple';
 /** Another valid password, for the tests that change one. */
@@ -159,40 +196,76 @@ export const codeFor = (secret: string, stepsAhead = 0): string =>
 export interface Instance {
   app: NestExpressApplication;
   base: string;
-  isolated: IsolatedDatabase;
+  isolated: ApplicationFixture;
   client: () => Client;
+}
+
+type FixtureAppOptions = Omit<AppOptions, 'database'>;
+
+function assertFixtureEnv(env: Record<string, string>): void {
+  if (Object.hasOwn(env, 'SW_DATABASE_URL')) {
+    throw new Error('Application test options cannot override the fixture database.');
+  }
+}
+
+function fixtureApp(
+  database: Database,
+  env: Record<string, string>,
+  extra: FixtureAppOptions,
+): Promise<NestExpressApplication> {
+  return createApp(
+    loadConfig(
+      {
+        SW_LOG_LEVEL: 'silent',
+        NODE_ENV: 'test',
+        SW_AUTH_KEY: AUTH_KEY,
+        SW_SETUP_TOKEN: SETUP_TOKEN,
+        SW_LOCKOUT_ATTEMPTS: '3',
+        ...env,
+      },
+      '0.0.0-test',
+    ),
+    {
+      readinessChecks: [],
+      passwordParams: CHEAP,
+      vaultKdf: CHEAP_KDF,
+      attemptPolicy: TEST_ATTEMPT_POLICY,
+      // Only engine tests start the loop.
+      engine: { tuning: { autostart: false } },
+      ...extra,
+      database,
+    },
+  );
+}
+
+async function listenFixture(
+  isolated: ApplicationFixture,
+  env: Record<string, string>,
+  extra: FixtureAppOptions,
+): Promise<Instance> {
+  let app: NestExpressApplication | undefined;
+  try {
+    app = await fixtureApp(isolated.database, env, extra);
+    await app.listen(0, '127.0.0.1');
+    const { port } = app.getHttpServer().address() as { port: number };
+    const base = `http://127.0.0.1:${String(port)}/api/v1`;
+    return { app, base, isolated, client: () => new Client(base) };
+  } catch (error) {
+    try {
+      await app?.close();
+    } finally {
+      await isolated.drop();
+    }
+    throw error;
+  }
 }
 
 export async function start(
   env: Record<string, string> = {},
-  extra: Partial<AppOptions> = {},
+  extra: FixtureAppOptions = {},
 ): Promise<Instance> {
-  const isolated = await createIsolatedDatabase(databaseUrl ?? '');
-  const config = loadConfig(
-    {
-      SW_LOG_LEVEL: 'silent',
-      NODE_ENV: 'test',
-      SW_AUTH_KEY: AUTH_KEY,
-      SW_SETUP_TOKEN: SETUP_TOKEN,
-      SW_LOCKOUT_ATTEMPTS: '3',
-      ...env,
-    },
-    '0.0.0-test',
-  );
-  const app = await createApp(config, {
-    readinessChecks: [],
-    passwordParams: CHEAP,
-    vaultKdf: CHEAP_KDF,
-    attemptPolicy: TEST_ATTEMPT_POLICY,
-    database: isolated.database,
-    // The loop of the run engine polls the database: the tests that are not about it leave it off (those that are turn it on).
-    engine: { tuning: { autostart: false } },
-    ...extra,
-  });
-  await app.listen(0, '127.0.0.1');
-  const { port } = app.getHttpServer().address() as { port: number };
-  const base = `http://127.0.0.1:${String(port)}/api/v1`;
-  return { app, base, isolated, client: () => new Client(base) };
+  assertFixtureEnv(env);
+  return listenFixture(await createApiFixture(), env, extra);
 }
 
 /**
@@ -203,50 +276,42 @@ export async function start(
 export async function restart(
   instance: Instance,
   env: Record<string, string> = {},
-  extra: Partial<AppOptions> = {},
+  extra: FixtureAppOptions = {},
 ): Promise<Instance> {
+  assertFixtureEnv(env);
   await instance.app.close();
-  const poolSize = Number(process.env['SW_TEST_DATABASE_POOL'] ?? '3');
-  const database = new Database({
-    url: databaseUrl ?? '',
-    schema: instance.isolated.schema,
-    poolSize,
-  });
-  const config = loadConfig(
-    {
-      SW_LOG_LEVEL: 'silent',
-      NODE_ENV: 'test',
-      SW_AUTH_KEY: AUTH_KEY,
-      SW_SETUP_TOKEN: SETUP_TOKEN,
-      SW_LOCKOUT_ATTEMPTS: '3',
-      ...env,
-    },
-    '0.0.0-test',
+  return listenFixture(
+    { ...instance.isolated, database: await instance.isolated.openActor() },
+    env,
+    extra,
   );
-  const app = await createApp(config, {
-    readinessChecks: [],
-    passwordParams: CHEAP,
-    vaultKdf: CHEAP_KDF,
-    attemptPolicy: TEST_ATTEMPT_POLICY,
-    database,
-    engine: { tuning: { autostart: false } },
-    ...extra,
-  });
-  await app.listen(0, '127.0.0.1');
-  const { port } = app.getHttpServer().address() as { port: number };
-  const base = `http://127.0.0.1:${String(port)}/api/v1`;
-  return {
-    app,
-    base,
-    // The schema is dropped through the first handle; the new handle is closed with the application.
-    isolated: { ...instance.isolated, database },
-    client: () => new Client(base),
-  };
+}
+
+/** Starts overlapping application hooks on another test actor without owning the fixture schema. */
+export async function joinFixture(
+  instance: Instance,
+  env: Record<string, string>,
+  extra: FixtureAppOptions,
+): Promise<NestExpressApplication> {
+  assertFixtureEnv(env);
+  const database = await instance.isolated.openActor();
+  let app: NestExpressApplication | undefined;
+  try {
+    app = await fixtureApp(database, env, extra);
+    await app.init();
+    return app;
+  } catch (error) {
+    await (app?.close() ?? database.close());
+    throw error;
+  }
 }
 
 export async function stop(instance: Instance): Promise<void> {
-  await instance.app.close();
-  await instance.isolated.drop();
+  try {
+    await instance.app.close();
+  } finally {
+    await instance.isolated.drop();
+  }
 }
 
 /** Creates the owner and finishes the enrollment. Returns what a later sign-in needs. */
@@ -305,7 +370,7 @@ export async function createUser(
  * (`SW_TEST_DATABASE_POOL=1`) cannot: the tests of real overlap are left to the PostgreSQL service of the CI.
  */
 export const overlapSkip: string | false = !databaseUrl
-  ? 'SW_TEST_DATABASE_URL is not set'
+  ? 'no PostgreSQL test database is configured'
   : process.env['SW_TEST_DATABASE_POOL'] === '1'
     ? 'the stand runs one connection'
     : false;
@@ -322,11 +387,7 @@ export async function raceBehindAccountLock<T>(
   race: () => Promise<T>,
   waiters = 1,
 ): Promise<T> {
-  const barrier = new Database({
-    url: databaseUrl ?? '',
-    schema: instance.isolated.schema,
-    poolSize: 1,
-  });
+  const barrier = await instance.isolated.openActor(1);
   let release: () => void = () => undefined;
   const released = new Promise<void>((resolve) => {
     release = resolve;

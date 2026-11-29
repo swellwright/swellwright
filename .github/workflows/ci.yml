@@ -31,6 +31,7 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # Real Postgres and Valkey for the readiness integration tests.
     services:
       postgres:
@@ -39,6 +40,7 @@ jobs:
           POSTGRES_USER: sw
           POSTGRES_PASSWORD: swellwright-ci
           POSTGRES_DB: swellwright
+          POSTGRES_HOST_AUTH_METHOD: scram-sha-256
         ports:
           - 5432:5432
         options: >-
@@ -50,9 +52,8 @@ jobs:
         options: >-
           --health-cmd "valkey-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      SW_DATABASE_URL: postgresql://sw:swellwright-ci@127.0.0.1:5432/swellwright
-      SW_TEST_DATABASE_URL: postgresql://sw:swellwright-ci@127.0.0.1:5432/swellwright
       SW_TEST_VALKEY_URL: redis://127.0.0.1:6379
+      SW_CI_REQUIRE_API_TESTS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -78,13 +79,61 @@ jobs:
         run: pnpm run typecheck
       - name: Build
         run: pnpm run build
+      - name: Provision distinct PostgreSQL test logins
+        env:
+          CI_POSTGRES: ${{ job.services.postgres.id }}
+        run: |
+          set +x
+          fixture_password="$(openssl rand -hex 32)"
+          connect_password="$(openssl rand -hex 32)"
+          migration_password="$(openssl rand -hex 32)"
+          owner_password=swellwright-ci
+          for password in "$owner_password" "$fixture_password" "$connect_password" "$migration_password"; do
+            printf '::add-mask::%s\n' "$password"
+          done
+          if ! {
+            printf "CREATE ROLE sw_fixture LOGIN NOINHERIT PASSWORD '%s';\n" "$fixture_password"
+            printf "CREATE ROLE sw_connect LOGIN NOINHERIT PASSWORD '%s';\n" "$connect_password"
+            printf "CREATE ROLE sw_migration LOGIN NOINHERIT PASSWORD '%s';\n" "$migration_password"
+            printf '%s\n' 'REVOKE CONNECT ON DATABASE swellwright FROM PUBLIC;' \
+              'GRANT CONNECT ON DATABASE swellwright TO sw_fixture, sw_connect, sw_migration;'
+          } | docker exec -i "$CI_POSTGRES" sh -ec '
+            PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -w -U sw -d swellwright -v ON_ERROR_STOP=1
+          ' >/dev/null 2>&1; then
+            echo 'PostgreSQL fixture provisioning failed.'
+            exit 1
+          fi
+          endpoint='127.0.0.1:5432/swellwright?sslmode=disable'
+          owner_url="postgresql://sw:${owner_password}@${endpoint}"
+          {
+            printf 'SW_DATABASE_URL=%s\nSW_TEST_DATABASE_URL=%s\nSW_TEST_RUNTIME_ACL_DATABASE_URL=%s\nSW_TEST_MIGRATION_OWNER_URL=%s\n' \
+              "$owner_url" "$owner_url" "$owner_url" "$owner_url"
+            printf 'SW_TEST_RUNTIME_DATABASE_URL=postgresql://sw_fixture:%s@%s\n' "$fixture_password" "$endpoint"
+            printf 'SW_TEST_CONNECT_RUNTIME_URL=postgresql://sw_connect:%s@%s\n' "$connect_password" "$endpoint"
+            printf 'SW_TEST_MIGRATION_RUNTIME_URL=postgresql://sw_migration:%s@%s\n' "$migration_password" "$endpoint"
+          } >> "$GITHUB_ENV"
+      - name: Verify and preinstall the pinned Prisma engine
+        run: node packages/db/scripts/prisma.mjs --verify-engine
       # The migration runner checks the Prisma schema engine against the pinned checksum first (ADR 0013).
       - name: Apply database migrations
+        env:
+          SW_PRISMA_ENGINE_PREINSTALLED: "1"
         run: pnpm run db:migrate:deploy
       - name: Database schema matches the migrations
+        env:
+          SW_PRISMA_ENGINE_PREINSTALLED: "1"
         run: pnpm run db:schema:check
-      - name: Test
-        run: pnpm run test
+      - name: Test (require the full API suite with restricted runtime actors)
+        env:
+          SW_CI_API_RESULT_FILE: ${{ runner.temp }}/sw-required-api-tests
+        run: |
+          rm -f "$SW_CI_API_RESULT_FILE"
+          pnpm run test --force
+          test "$(cat "$SW_CI_API_RESULT_FILE")" = no-skips
+      - name: Bundled coordinator on separate PostgreSQL clusters
+        env:
+          SW_CI_CLUSTER_PREFIX: sw-bundled-${{ github.run_id }}-${{ github.run_attempt }}
+        run: bash scripts/ci-bundled-db.sh
       - name: API description is up to date
         run: pnpm run openapi:check
 
@@ -245,9 +294,12 @@ jobs:
   # The container image and the compose stack of deploy/compose, started for real (ADR 0019).
   image:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     env:
       # Every `docker compose` command below uses this file, and reads the .env next to it.
-      COMPOSE_FILE: deploy/compose/docker-compose.yml
+      COMPOSE_FILE: ${{ github.workspace }}/deploy/compose/docker-compose.yml
+      COMPOSE_PROJECT_NAME: sw-image-${{ github.run_id }}-${{ github.run_attempt }}
+      SW_IMAGE_TAG: sw-image-${{ github.run_id }}-${{ github.run_attempt }}
       # The smoke test connects directly to the published port, without a reverse proxy.
       SW_TRUSTED_PROXIES: "false"
     steps:
@@ -256,19 +308,32 @@ jobs:
           persist-credentials: false
       - name: Secrets for a throwaway stack
         run: |
+          set +x
+          umask 077
+          owner_password="$(openssl rand -hex 32)"
+          runtime_password="$(openssl rand -hex 32)"
+          auth_key="$(openssl rand -base64 32)"
           setup_token="$(openssl rand -hex 24)"
+          for secret in "$owner_password" "$runtime_password" "$auth_key" "$setup_token"; do
+            printf '::add-mask::%s\n' "$secret"
+          done
           {
-            echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)"
-            echo "SW_AUTH_KEY=$(openssl rand -base64 32)"
-            echo "SW_SETUP_TOKEN=${setup_token}"
+            printf 'POSTGRES_PASSWORD=%s\nSW_DATABASE_RUNTIME_PASSWORD=%s\n' "$owner_password" "$runtime_password"
+            printf 'SW_DB_BUNDLED_INSTALLATION_ID=%s\n' "$(cat /proc/sys/kernel/random/uuid)"
+            printf 'SW_AUTH_KEY=%s\nSW_SETUP_TOKEN=%s\n' "$auth_key" "$setup_token"
             # curl does not send Secure cookies over plain HTTP to an address other than localhost.
             echo "SW_COOKIE_SECURE=false"
           } > deploy/compose/.env
-          echo "$setup_token" > "$RUNNER_TEMP/setup-token"
-      - name: Build the image and start the stack
-        run: docker compose up -d --build
+          printf '%s\n' "$setup_token" > "$RUNNER_TEMP/sw-image-setup-token"
+      - name: Build the image and wait for PostgreSQL and Valkey
+        run: |
+          docker compose --profile migration config --quiet
+          docker compose --profile migration build migrate swellwright
+          docker compose up -d --wait --wait-timeout 60 postgres valkey
+      - name: Require a successful one-shot migration before starting the API
+        run: bash scripts/ci-image-admission.sh
       - name: Smoke test
-        run: bash scripts/smoke-test.sh http://127.0.0.1:3100 "$(cat "$RUNNER_TEMP/setup-token")"
+        run: timeout 3m bash scripts/smoke-test.sh http://127.0.0.1:3100 < "$RUNNER_TEMP/sw-image-setup-token"
       - name: The container is locked down and its tools work
         run: |
           test "$(docker compose exec -T swellwright id -u)" != 0
@@ -281,9 +346,12 @@ jobs:
           # The built-in artifacts are in the image and every file is what its manifest says (ADR 0039).
           docker compose exec -T swellwright node apps/api/dist/admin.js artifacts | tee "$RUNNER_TEMP/artifacts.txt"
           grep -Eq '^node-installer +[0-9]+\.[0-9]+\.[0-9]+ +ok ' "$RUNNER_TEMP/artifacts.txt"
-      - name: Logs
-        if: failure()
-        run: docker compose logs --no-color --tail 200
       - name: Stop and remove the stack
         if: always()
-        run: docker compose down --volumes
+        run: |
+          rc=0
+          if test -f deploy/compose/.env; then
+            timeout 90s docker compose --profile migration down --volumes --remove-orphans || rc=$?
+          fi
+          rm -f deploy/compose/.env "$RUNNER_TEMP/sw-image-setup-token"
+          exit "$rc"

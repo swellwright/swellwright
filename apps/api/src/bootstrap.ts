@@ -5,6 +5,7 @@ import { Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import type { NextFunction, Request, Response } from 'express';
+import { Database, DatabaseNotReadyError } from '@swellwright/db';
 
 import { AppModule, type AppOptions } from './app.module.js';
 import { ipInRanges } from './auth/cidr.js';
@@ -131,12 +132,42 @@ export async function createApp(
   config: AppConfig,
   options: AppOptions = {},
 ): Promise<NestExpressApplication> {
+  if (!config.databaseUrl) return buildApp(config, options);
+  if (options.database || options.readinessChecks) {
+    throw new Error(
+      'Configured databases cannot be combined with database or readiness test overrides.',
+    );
+  }
+  let database: Database | undefined;
+  try {
+    database = new Database({ url: config.databaseUrl });
+    // No constructors or bootstrap hooks run before this check on the application's own pool.
+    await database.assertRuntimeReady();
+  } catch (error) {
+    await database?.close().catch(() => undefined);
+    if (error instanceof DatabaseNotReadyError) throw error;
+    throw new DatabaseNotReadyError('DATABASE_UNAVAILABLE', 'The database probe failed.');
+  }
+  try {
+    return await buildApp(config, options, database);
+  } catch (error) {
+    await database.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+async function buildApp(
+  config: AppConfig,
+  options: AppOptions,
+  database?: Database,
+): Promise<NestExpressApplication> {
   const app = await NestFactory.create<NestExpressApplication>(
-    AppModule.register(config, options),
+    AppModule.register(config, options, database),
     // Nest declares its options as classes and documents a plain object as the way to pass them.
     // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment
     {
       logger: config.silent ? false : ['log', 'warn', 'error'],
+      abortOnError: false,
       // The JSON parser is registered below with a limit a plugin's request through the gateway fits in.
       bodyParser: false,
     },

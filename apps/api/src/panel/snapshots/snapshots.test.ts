@@ -813,10 +813,12 @@ describe('snapshots of the panel', { skip: !databaseUrl }, () => {
       assert.ok(stored, 'the content of the snapshot is stored');
       const damaged = Buffer.from(stored.data);
       damaged[damaged.length - 12] = (damaged[damaged.length - 12] ?? 0) ^ 0xff;
-      await db.panelSnapshotContent.update({
-        where: { snapshotId: victim.id },
-        data: { data: new Uint8Array(damaged) },
-      });
+      await instance.isolated.withOwner((ownerDb) =>
+        ownerDb.panelSnapshotContent.update({
+          where: { snapshotId: victim.id },
+          data: { data: new Uint8Array(damaged) },
+        }),
+      );
       try {
         for (const path of [
           `/panel/snapshots/${victim.id}/export`,
@@ -829,10 +831,12 @@ describe('snapshots of the panel', { skip: !databaseUrl }, () => {
         // The summary does not need the content.
         assert.equal((await owner.get(`/panel/snapshots/${victim.id}`)).status, 200);
       } finally {
-        await db.panelSnapshotContent.update({
-          where: { snapshotId: victim.id },
-          data: { data: new Uint8Array(stored.data) },
-        });
+        await instance.isolated.withOwner((ownerDb) =>
+          ownerDb.panelSnapshotContent.update({
+            where: { snapshotId: victim.id },
+            data: { data: new Uint8Array(stored.data) },
+          }),
+        );
       }
       assert.equal((await owner.get(`/panel/snapshots/${victim.id}/export`)).status, 200);
     });

@@ -1,0 +1,210 @@
+import assert from 'node:assert/strict';
+import { it } from 'node:test';
+
+import pg from 'pg';
+
+import { Database } from './database.js';
+import { shippedMigrations } from './migrations.js';
+import { RUNTIME_MIGRATION_COLUMNS, RUNTIME_TABLE_PRIVILEGES } from './runtime-acl.js';
+
+const schema = 'probe "fixture"';
+const login = new URL('postgresql://example.invalid/db');
+login.username = 'fixture';
+const url = login.href;
+
+function fixture() {
+  const sql: string[] = [];
+  const releases: boolean[] = [];
+  const role = {
+    safe: true,
+    can_connect: true,
+    in_recovery: false,
+    default_read_only: false,
+    owner_oid: '410',
+    runtime_role: 'fixture',
+  };
+  const objects = [
+    ...[...Object.keys(RUNTIME_TABLE_PRIVILEGES), '_prisma_migrations'].map((name) => ({
+      kind: 'table',
+      name,
+      valid: true,
+    })),
+    { kind: 'routine', name: 'audit_events_refuse_change', valid: true },
+    { kind: 'trigger', name: 'audit_events_append_only', valid: true },
+    { kind: 'trigger', name: 'audit_events_no_truncate', valid: true },
+  ];
+  const grants = [
+    { kind: 'schema', name: schema, privilege: 'USAGE', column_name: null },
+    ...Object.entries(RUNTIME_TABLE_PRIVILEGES).flatMap(([name, rights]) =>
+      rights.map((privilege) => ({ kind: 'table', name, privilege, column_name: null })),
+    ),
+    ...RUNTIME_MIGRATION_COLUMNS.map((column) => ({
+      kind: 'column',
+      name: '_prisma_migrations',
+      privilege: 'SELECT',
+      column_name: column,
+    })),
+  ].map((row) => ({ ...row, by_owner: true, runtime: true, grantable: false }));
+  const names: string[] = [];
+  let hang = false;
+  let fail = false;
+  const listeners = new pg.Client();
+  const client = {
+    user: 'fixture',
+    on: listeners.on.bind(listeners),
+    removeListener: listeners.removeListener.bind(listeners),
+    query(text: string, values?: unknown[]) {
+      sql.push(text);
+      if (hang) return new Promise(() => undefined);
+      if (fail) return Promise.reject(new Error('synthetic private driver detail'));
+      if (text.includes('/* acl: runtime */')) {
+        assert.deepEqual(values, [schema, 'fixture']);
+        return Promise.resolve({ rows: [role] });
+      }
+      if (text.includes('/* acl: inventory */')) return Promise.resolve({ rows: objects });
+      if (text.includes('/* acl: grants */')) return Promise.resolve({ rows: grants });
+      if (text.includes('/* acl: defaults */'))
+        return Promise.resolve({ rows: [{ unsafe: false }] });
+      if (text.includes('SELECT migration_name')) {
+        return Promise.resolve({ rows: names.map((migration_name) => ({ migration_name })) });
+      }
+      return Promise.resolve({ rows: [{ present: true }] });
+    },
+    release(destroy = false) {
+      releases.push(destroy);
+    },
+  } as unknown as pg.PoolClient;
+  return {
+    client,
+    sql,
+    releases,
+    role,
+    objects,
+    grants,
+    names,
+    hang: () => {
+      hang = true;
+    },
+    fail: () => {
+      fail = true;
+    },
+  };
+}
+
+it('probes in a bounded read-only transaction and reads only qualified migration history', async (t) => {
+  t.mock.method(Database.prototype, 'assertReady', () => Promise.resolve());
+  const f = fixture();
+  f.names.push(...(await shippedMigrations()));
+  t.mock.method(pg.Pool.prototype, 'connect', () => Promise.resolve(f.client));
+  const database = new Database({ url, schema });
+  try {
+    await database.assertRuntimeReady();
+    assert.match(f.sql[0] ?? '', /BEGIN .*READ ONLY/u);
+    assert.ok(f.sql.some((text) => text.includes('SET LOCAL statement_timeout')));
+    const history = f.sql.find((text) => text.includes('SELECT migration_name'));
+    assert.equal(
+      history,
+      'SELECT migration_name FROM "probe ""fixture"""."_prisma_migrations"\nWHERE finished_at IS NOT NULL AND rolled_back_at IS NULL',
+    );
+    assert.ok(!f.sql.some((text) => /\b(GRANT|REVOKE|UPDATE|INSERT)\b/u.test(text)));
+    assert.deepEqual(f.releases, [false]);
+  } finally {
+    await database.close();
+  }
+});
+
+it('refuses unsafe login and excess ACLs and preserves migration reason codes', async (t) => {
+  t.mock.method(Database.prototype, 'assertReady', () => Promise.resolve());
+  const f = fixture();
+  t.mock.method(pg.Pool.prototype, 'connect', () => Promise.resolve(f.client));
+  const database = new Database({ url, schema });
+  try {
+    f.role.safe = false;
+    await assert.rejects(database.assertRuntimeReady(), { code: 'UNSAFE_DATABASE_ROLE' });
+    assert.ok(!f.sql.some((text) => text.includes('SELECT migration_name')));
+    f.role.safe = true;
+    const historyIndex = f.objects.findIndex(({ name }) => name === '_prisma_migrations');
+    assert.notEqual(historyIndex, -1);
+    const [history] = f.objects.splice(historyIndex, 1);
+    await assert.rejects(database.assertRuntimeReady(), { code: 'MIGRATIONS_PENDING' });
+    assert.ok(!f.sql.some((text) => text.includes('SELECT migration_name')));
+    assert.ok(history);
+    f.objects.push(history);
+    await assert.rejects(database.assertRuntimeReady(), { code: 'MIGRATIONS_PENDING' });
+    f.names.push(...(await shippedMigrations()), '20990101000000_fixture');
+    await assert.rejects(database.assertRuntimeReady(), { code: 'SCHEMA_AHEAD' });
+    f.names.pop();
+    const audit = f.grants.find((row) => row.name === 'audit_events');
+    assert.ok(audit);
+    f.grants.push({ ...audit, privilege: 'UPDATE' });
+    await assert.rejects(database.assertRuntimeReady(), { code: 'DATABASE_ACL_INVALID' });
+  } finally {
+    await database.close();
+  }
+});
+
+it('destroys a timed-out checked-out client and does not retain driver diagnostics', async (t) => {
+  t.mock.method(Database.prototype, 'assertReady', () => Promise.resolve());
+  const f = fixture();
+  t.mock.method(pg.Pool.prototype, 'connect', () => Promise.resolve(f.client));
+  const database = new Database({ url, schema });
+  try {
+    f.fail();
+    await assert.rejects(database.assertRuntimeReady(), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.doesNotMatch(String(error), /private driver detail/u);
+      return true;
+    });
+    f.hang();
+    await assert.rejects(database.assertRuntimeReady(), { code: 'DATABASE_TIMEOUT' });
+    assert.deepEqual(f.releases, [true, true]);
+  } finally {
+    await database.close();
+  }
+});
+
+it('rechecks effective CONNECT on a previously accepted pool client', async (t) => {
+  const f = fixture();
+  f.names.push(...(await shippedMigrations()));
+  t.mock.method(pg.Pool.prototype, 'connect', () => Promise.resolve(f.client));
+  const database = new Database({ url, schema });
+  try {
+    await database.assertRuntimeReady();
+    f.role.can_connect = false;
+    await assert.rejects(database.assertRuntimeReady(), { code: 'DATABASE_CONNECT_DENIED' });
+    assert.deepEqual(f.releases, [false, true]);
+    const probes = f.sql.filter((sql) => sql.includes('/* acl: runtime */'));
+    assert.equal(probes.length, 2);
+    assert.ok(
+      probes.every((sql) =>
+        sql.includes("pg_catalog.has_database_privilege(r.oid, db.oid, 'CONNECT')"),
+      ),
+    );
+  } finally {
+    await database.close();
+  }
+});
+
+it('refuses a server in recovery or a read-only session default without probing writes', async (t) => {
+  const f = fixture();
+  f.names.push(...(await shippedMigrations()));
+  t.mock.method(pg.Pool.prototype, 'connect', () => Promise.resolve(f.client));
+  const database = new Database({ url, schema });
+  try {
+    for (const field of ['in_recovery', 'default_read_only'] as const) {
+      f.role[field] = true;
+      await assert.rejects(database.assertRuntimeReady(), { code: 'DATABASE_READ_ONLY' });
+      f.role[field] = false;
+    }
+    assert.ok(!f.sql.some((sql) => sql.includes('SELECT migration_name')));
+    assert.ok(
+      f.sql.some((sql) => sql.includes("current_setting('default_transaction_read_only')")),
+    );
+    assert.ok(f.sql.some((sql) => sql.includes('pg_is_in_recovery()')));
+    assert.ok(
+      !f.sql.some((sql) => /\b(DELETE|UPDATE|INSERT|CREATE)\s+(FROM|INTO|TABLE)\b/u.test(sql)),
+    );
+  } finally {
+    await database.close();
+  }
+});

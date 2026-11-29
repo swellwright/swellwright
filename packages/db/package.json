@@ -17,13 +17,17 @@
   },
   "files": [
     "dist",
-    "prisma"
+    "prisma",
+    "scripts/prisma.mjs",
+    "scripts/prisma-engine.mjs",
+    "prisma.config.mjs",
+    "engine-checksums.json"
   ],
   "scripts": {
     "generate": "node scripts/prisma.mjs generate",
     "build": "node scripts/prisma.mjs generate && tsc -p tsconfig.json",
     "typecheck": "node scripts/prisma.mjs generate && tsc -p tsconfig.json --noEmit",
-    "test": "node --test \"dist/**/*.test.js\"",
+    "test": "node --test \"dist/**/*.test.js\" test/prisma-engine.test.mjs",
     "migrate:deploy": "node --env-file-if-exists=../../.env scripts/prisma.mjs migrate deploy",
     "migrate:dev": "node --env-file-if-exists=../../.env scripts/prisma.mjs migrate dev",
     "migrate:status": "node --env-file-if-exists=../../.env scripts/prisma.mjs migrate status",

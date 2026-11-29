@@ -12,7 +12,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test \"dist/**/*.test.js\"",
+    "test": "node scripts/test.mjs",
     "start": "node dist/main.js",
     "admin": "node --env-file-if-exists=../../.env dist/admin.js",
     "dev": "node --watch --env-file-if-exists=../../.env dist/main.js"

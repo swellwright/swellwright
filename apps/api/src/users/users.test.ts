@@ -175,10 +175,12 @@ describe('inviting a user', { skip: !databaseUrl }, () => {
     assert.equal((await accept('x'.repeat(43))).status, 401);
 
     const expired = await invite(owner, { username: 'late', role: 'observer' });
-    await db.invitation.updateMany({
-      where: { userId: expired.user.id },
-      data: { expiresAt: new Date(Date.now() - 1000) },
-    });
+    await instance.isolated.withOwner((ownerDb) =>
+      ownerDb.invitation.updateMany({
+        where: { userId: expired.user.id },
+        data: { expiresAt: new Date(Date.now() - 1000) },
+      }),
+    );
     assert.equal((await accept(expired.invitation.token)).status, 401);
 
     const first = await invite(owner, { username: 'twice', role: 'observer' });

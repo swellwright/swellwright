@@ -3,14 +3,14 @@ import 'reflect-metadata';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
-import { Database } from '@swellwright/db';
+import { Database, DatabaseNotReadyError } from '@swellwright/db';
 
 import { AuditService } from './audit/audit.service.js';
 import { checkpointKey, checkpointSignatureValid, parseCheckpoint } from './audit/checkpoint.js';
 import { findEventHash, verifyExportText } from './audit/export-file.js';
 import type { RequestMeta } from './auth/context.js';
 import { loadCatalogue } from './artifacts/catalogue.js';
-import { type AppConfig, loadConfig } from './config.js';
+import { type AppConfig, loadStartupConfig } from './config.js';
 import { UsersService } from './users/users.service.js';
 
 /**
@@ -209,7 +209,7 @@ export async function artifactsCheck(config: AppConfig, io: AdminIo): Promise<nu
   return broken === 0 ? 0 : 1;
 }
 
-/** Runs one command against a database. Returns the exit code. */
+/** Command dispatcher for an admitted database; tests also call it with their own fixture. */
 export async function runAdmin(
   args: readonly string[],
   database: Database,
@@ -240,7 +240,47 @@ export async function runAdmin(
   }
 }
 
-async function main(): Promise<void> {
+/** Configured CLI entry point. No command can use this database before runtime admission. */
+export async function runConfiguredAdmin(
+  args: readonly string[],
+  config: AppConfig,
+  io: AdminIo,
+): Promise<number> {
+  const [wanted, ...rest] = args;
+  if (wanted === undefined || wanted === 'help' || wanted === '--help') {
+    io.out(HELP);
+    return wanted === undefined ? 2 : 0;
+  }
+  const authKey = config.authKeyEphemeral ? undefined : config.authKey;
+  if (wanted === 'audit-verify') {
+    // A file needs no database.
+    return auditVerify(rest, io, authKey);
+  }
+  if (wanted === 'artifacts') {
+    return artifactsCheck(config, io);
+  }
+  if (!config.databaseUrl) {
+    io.err('SW_DATABASE_URL is not set: there is no database to work on.');
+    return 2;
+  }
+  let database: Database | undefined;
+  try {
+    database = new Database({ url: config.databaseUrl, poolSize: 2 });
+    await database.assertRuntimeReady();
+    return await runAdmin(args, database, io, authKey);
+  } catch (error) {
+    io.err(
+      error instanceof DatabaseNotReadyError
+        ? `Database startup check failed (${error.code}).`
+        : 'The database command failed.',
+    );
+    return 1;
+  } finally {
+    await database?.close().catch(() => undefined);
+  }
+}
+
+if (process.argv[1] !== undefined && resolve(process.argv[1]) === import.meta.filename) {
   const io: AdminIo = {
     out: (line) => {
       process.stdout.write(`${line}\n`);
@@ -249,40 +289,12 @@ async function main(): Promise<void> {
       process.stderr.write(`${line}\n`);
     },
   };
-  const wanted = process.argv[2];
-  if (wanted === undefined || wanted === 'help' || wanted === '--help') {
+  const args = process.argv.slice(2);
+  if (args[0] === undefined || args[0] === 'help' || args[0] === '--help') {
     io.out(HELP);
-    process.exitCode = wanted === undefined ? 2 : 0;
-    return;
+    process.exitCode = args[0] === undefined ? 2 : 0;
+  } else {
+    const config = loadStartupConfig(process.env, 'admin', io.err);
+    process.exitCode = config ? await runConfiguredAdmin(args, config, io) : 1;
   }
-  const config = loadConfig(process.env, 'admin');
-  const authKey = config.authKeyEphemeral ? undefined : config.authKey;
-  if (wanted === 'audit-verify') {
-    // A file needs no database.
-    process.exitCode = await auditVerify(process.argv.slice(3), io, authKey);
-    return;
-  }
-  if (wanted === 'artifacts') {
-    process.exitCode = await artifactsCheck(config, io);
-    return;
-  }
-  if (!config.databaseUrl) {
-    io.err('SW_DATABASE_URL is not set: there is no database to work on.');
-    process.exitCode = 2;
-    return;
-  }
-  const database = new Database({ url: config.databaseUrl, poolSize: 2 });
-  try {
-    await database.assertReady();
-    process.exitCode = await runAdmin(process.argv.slice(2), database, io, authKey);
-  } catch (error) {
-    io.err(error instanceof Error ? error.message : 'The command failed.');
-    process.exitCode = 1;
-  } finally {
-    await database.close();
-  }
-}
-
-if (process.argv[1] !== undefined && resolve(process.argv[1]) === import.meta.filename) {
-  await main();
 }

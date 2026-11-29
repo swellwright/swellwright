@@ -31,26 +31,20 @@ pnpm run check      # format, lint, typecheck, build and test every package
 python scripts/check-hygiene.py
 ```
 
-Run the first slice locally (Node.js 26 and Docker):
+Run the persistent local stack using the [Compose runbook](deploy/compose/README.md), or run the
+API and web dev servers without a database using the [development guide](docs/en/development.md).
+The DB-free mode does not support persisted sign-in, the vault, or database features.
 
-```bash
-cp .env.example .env
-docker compose -f deploy/compose/docker-compose.dev.yml up -d   # Postgres and Valkey on 127.0.0.1
-pnpm run build
-pnpm run db:migrate:deploy                # create the schema; /ready says not_ready until it is applied
-pnpm --filter @swellwright/api dev        # http://127.0.0.1:3000/api/v1/ready
-pnpm --filter @swellwright/web dev        # http://127.0.0.1:5173, proxies /api to the API
-```
-
-On a new database the API prints a one-time **setup token** to its log. Open the console, enter the token, create the owner and add the authenticator ([ADR 0014](docs/adr/0014-sign-in-with-password-and-authenticator.md)). Set `SW_AUTH_KEY` in `.env` (the comment in `.env.example` shows how to make one) so the authenticator keeps working after a restart.
-
-The integration tests need the same database. Point `SW_TEST_DATABASE_URL` (and `SW_TEST_VALKEY_URL`) at the compose services after `db:migrate:deploy`; without them those tests are skipped, and CI always runs them. The sign-in tests make a schema of their own, so the database needs permission to create schemas. `SW_TEST_DATABASE_POOL=1` makes the tests use one connection each, for a server that cannot run transactions of several connections side by side.
+Use disposable PostgreSQL and Valkey for integration tests, not a deployment's database.
+See the [test fixture contract](packages/db/README.md#everyday-api-test-fixtures) for the
+separate owner and runtime URLs required to reproduce CI's restricted API tests.
+`SW_TEST_DATABASE_POOL=1` is a local fallback that skips parallel connection scenarios.
 
 ### Changing the database schema
 
 The schema is `packages/db/prisma/schema.prisma`, with committed SQL migrations next to it ([ADR 0013](docs/adr/0013-prisma-for-the-data-layer.md)).
 
-1. Edit the schema and run `pnpm run db:migrate:dev -- --name what_changed` (needs the compose database). It writes a new directory under `packages/db/prisma/migrations/`.
+1. Edit the schema and run `pnpm run db:migrate:dev -- --name what_changed` with the owner URL in the environment of that command on a disposable development database. It writes a new directory under `packages/db/prisma/migrations/`.
 2. Read the generated SQL and commit it together with the schema. Never edit or delete a migration that has been merged.
 3. `pnpm run db:schema:check` fails when the schema and the migrations disagree; CI runs it.
 

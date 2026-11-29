@@ -795,8 +795,7 @@ describe('baseline checks over SSH', { skip: !databaseUrl }, () => {
 
   it('closes the runs that were going on when the process stopped, and starts clean', async () => {
     await h.instance.app.get(CheckRunner).idle();
-    const client = h.instance.isolated.database.client;
-    const created = await client.checkRun.create({
+    const created = await h.instance.isolated.database.client.checkRun.create({
       data: {
         serverId,
         serverName: 'checked-1',
@@ -812,7 +811,9 @@ describe('baseline checks over SSH', { skip: !databaseUrl }, () => {
       SW_CHECKS_KEEP_RUNS: '3',
       SW_CHECKS_PARALLELISM: '2',
     });
-    const closed = await client.checkRun.findUniqueOrThrow({ where: { id: created.id } });
+    const closed = await h.instance.isolated.database.client.checkRun.findUniqueOrThrow({
+      where: { id: created.id },
+    });
     assert.equal(closed.state, 'error');
     assert.equal(closed.errorCode, 'interrupted');
     assert.notEqual(closed.finishedAt, null);

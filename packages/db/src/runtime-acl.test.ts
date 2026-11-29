@@ -1,0 +1,369 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { it } from 'node:test';
+
+import {
+  applyRuntimeAcl,
+  assertRuntimeMigrationScope,
+  RUNTIME_MIGRATION_COLUMNS,
+  RUNTIME_TABLE_PRIVILEGES,
+  type RuntimeAclClient,
+} from './runtime-acl.js';
+
+const schema = 'app "fixture"';
+const role = 'app runtime';
+const options = { schema, runtimeRole: role, mode: 'managed' } as const;
+const schemaSql = '"app ""fixture"""';
+const appSql = '"app runtime"';
+const enums = [
+  ...readFileSync(new URL('../prisma/schema.prisma', import.meta.url), 'utf8').matchAll(
+    /^enum \w+ \{[^}]*@@map\("([^"]+)"\)/gmu,
+  ),
+].map((match) => String(match[1]));
+
+function acl(
+  kind: string,
+  name: string,
+  privilege: string,
+  column_name: string | null = null,
+  runtime = true,
+  grantable = false,
+  by_owner = true,
+) {
+  return { kind, name, privilege, column_name, runtime, grantable, by_owner };
+}
+
+function fixture() {
+  const queries: { text: string; values: unknown[] }[] = [];
+  const admission = { owner: true, runtime_safe: true };
+  const expectedTables = Object.keys(RUNTIME_TABLE_PRIVILEGES);
+  const objects = [
+    ...expectedTables.map((name) => ({ kind: 'table', name, valid: true })),
+    { kind: 'table', name: '_prisma_migrations', valid: true },
+    { kind: 'routine', name: 'audit_events_refuse_change', valid: true },
+    { kind: 'trigger', name: 'audit_events_append_only', valid: true },
+    { kind: 'trigger', name: 'audit_events_no_truncate', valid: true },
+  ];
+  const privileges = [
+    acl('schema', schema, 'USAGE'),
+    ...Object.entries(RUNTIME_TABLE_PRIVILEGES).flatMap(([name, rights]) =>
+      rights.map((right) => acl('table', name, right)),
+    ),
+    ...RUNTIME_MIGRATION_COLUMNS.map((column) =>
+      acl('column', '_prisma_migrations', 'SELECT', column),
+    ),
+  ];
+  const before = [
+    acl('column', 'audit_events', 'UPDATE', 'details', false),
+    acl('column', '_prisma_migrations', 'SELECT', 'logs', true, true),
+  ];
+  const rules: typeof objects = [];
+  let unsafeDefaults = false;
+  let coordinator = { extra: false, enums, launch_column: true, history_shape: true };
+  let reads = 0;
+  const client = {
+    query(text: string, values: unknown[] = []) {
+      queries.push({ text, values });
+      let rows: object[] = [];
+      if (text === 'SHOW search_path') rows = [{ search_path: '"$user", public' }];
+      if (text.includes('/* acl: admission */')) rows = [admission];
+      if (text.includes('/* acl: bundled owner */')) rows = [{ owner: admission.owner }];
+      if (text.includes('/* acl: inventory */')) {
+        rows = text.includes('pg_catalog.pg_rewrite') ? [...objects, ...rules] : objects;
+      }
+      if (text.includes('/* acl: defaults */')) rows = [{ unsafe: unsafeDefaults }];
+      if (text.includes('/* acl: coordinator */')) rows = [coordinator];
+      if (text.includes('/* acl: grants */')) rows = reads++ === 0 ? before : privileges;
+      return Promise.resolve({ rows });
+    },
+  } as unknown as RuntimeAclClient;
+  return {
+    client,
+    admission,
+    objects,
+    privileges,
+    before,
+    rules,
+    queries,
+    refuseDefaults: () => {
+      unsafeDefaults = true;
+    },
+    coordinator: (value: Partial<typeof coordinator>) => {
+      coordinator = { ...coordinator, ...value };
+    },
+    mutation: () => queries.find(({ text }) => text.startsWith('REVOKE '))?.text,
+  };
+}
+
+it('accepts a genuinely empty scope only for preflight, and a complete owned catalog for both phases', async () => {
+  const empty = fixture();
+  empty.objects.length = 0;
+  empty.coordinator({ enums: [], history_shape: false, launch_column: false });
+  assert.equal(await assertRuntimeMigrationScope(empty.client, schema, role, 'preflight'), 'empty');
+  await assert.rejects(assertRuntimeMigrationScope(empty.client, schema, role, 'reconcile'), {
+    reason: 'unexpected_catalog',
+  });
+  const full = fixture();
+  assert.equal(
+    await assertRuntimeMigrationScope(full.client, schema, role, 'preflight'),
+    'managed',
+  );
+  assert.equal(
+    await assertRuntimeMigrationScope(full.client, schema, role, 'reconcile'),
+    'managed',
+  );
+  full.coordinator({ launch_column: false });
+  assert.equal(
+    await assertRuntimeMigrationScope(full.client, schema, role, 'preflight'),
+    'pre_launch_attempts',
+  );
+  await assert.rejects(assertRuntimeMigrationScope(full.client, schema, role, 'reconcile'), {
+    reason: 'unexpected_catalog',
+  });
+});
+
+it('allows a missing bundled runtime only for the read-only catalog check', async () => {
+  const f = fixture();
+  f.objects.length = 0;
+  f.admission.runtime_safe = false;
+  f.coordinator({ enums: [], history_shape: false, launch_column: false });
+  assert.equal(
+    await assertRuntimeMigrationScope(f.client, schema, role, 'bundled_preflight'),
+    'empty',
+  );
+  await assert.rejects(assertRuntimeMigrationScope(f.client, schema, role, 'preflight'), {
+    reason: 'unsafe_role',
+  });
+  f.rules.push({ kind: 'rule', name: 'fixture_rule', valid: false });
+  await assert.rejects(assertRuntimeMigrationScope(f.client, schema, role, 'bundled_preflight'), {
+    reason: 'unexpected_catalog',
+  });
+  assert.equal(f.mutation(), undefined);
+});
+
+it('refuses foreign, partial, incompatible history and unexpected catalog rows before use', async () => {
+  for (const change of [
+    (f: ReturnType<typeof fixture>) => {
+      f.objects[0] = { kind: 'table', name: 'users', valid: false };
+    },
+    (f: ReturnType<typeof fixture>) => {
+      f.objects.pop();
+    },
+    (f: ReturnType<typeof fixture>) => {
+      f.objects[0] = { kind: 'relation', name: '_prisma_migrations', valid: true };
+    },
+    (f: ReturnType<typeof fixture>) => {
+      f.rules.push({ kind: 'rule', name: 'fixture_rule', valid: false });
+    },
+    (f: ReturnType<typeof fixture>) => {
+      f.coordinator({ extra: true, history_shape: true });
+    },
+    (f: ReturnType<typeof fixture>) => {
+      f.coordinator({ extra: false, history_shape: false });
+    },
+    (f: ReturnType<typeof fixture>) => {
+      f.coordinator({ enums: [...enums, 'unknown_enum'] });
+    },
+  ]) {
+    const f = fixture();
+    change(f);
+    await assert.rejects(assertRuntimeMigrationScope(f.client, schema, role, 'preflight'), {
+      reason: 'unexpected_catalog',
+    });
+    assert.equal(f.mutation(), undefined);
+  }
+});
+
+it('explicitly covers exactly the Prisma models and keeps audit append-only', async () => {
+  const prisma = await readFile(new URL('../prisma/schema.prisma', import.meta.url), 'utf8');
+  const models = [...prisma.matchAll(/^model \w+ \{([\s\S]*?)^\}/gmu)];
+  assert.equal(models.length, 39);
+  const tables = models.map((model) => /@@map\("([^"]+)"\)/u.exec(model[1] ?? '')?.[1]);
+  assert.deepEqual(Object.keys(RUNTIME_TABLE_PRIVILEGES).sort(), tables.sort());
+  assert.deepEqual(RUNTIME_TABLE_PRIVILEGES['audit_events'], ['SELECT', 'INSERT']);
+  assert.deepEqual(RUNTIME_MIGRATION_COLUMNS, ['migration_name', 'finished_at', 'rolled_back_at']);
+  for (const rights of Object.values(RUNTIME_TABLE_PRIVILEGES)) {
+    assert.ok(rights.every((right) => ['SELECT', 'INSERT', 'UPDATE', 'DELETE'].includes(right)));
+  }
+});
+
+it('reconciles only schema-qualified named objects, including inherited PUBLIC column grants', async () => {
+  const f = fixture();
+  await applyRuntimeAcl(f.client, options);
+  const sql = f.mutation();
+  assert.ok(sql);
+  assert.ok(
+    sql.includes(
+      `REVOKE ALL PRIVILEGES ("details") ON TABLE ${schemaSql}."audit_events" FROM PUBLIC, ${appSql}`,
+    ),
+  );
+  assert.ok(
+    sql.includes(
+      `REVOKE ALL PRIVILEGES ("logs") ON TABLE ${schemaSql}."_prisma_migrations" FROM PUBLIC, ${appSql}`,
+    ),
+  );
+  assert.ok(sql.includes(`GRANT SELECT, INSERT ON TABLE ${schemaSql}."audit_events" TO ${appSql}`));
+  assert.ok(
+    sql.includes(
+      `GRANT SELECT ("migration_name", "finished_at", "rolled_back_at") ON TABLE ${schemaSql}."_prisma_migrations" TO ${appSql}`,
+    ),
+  );
+  assert.ok(
+    sql.includes(
+      `REVOKE ALL PRIVILEGES ON FUNCTION ${schemaSql}."audit_events_refuse_change"() FROM PUBLIC, ${appSql}`,
+    ),
+  );
+  assert.ok(sql.includes(`GRANT USAGE ON SCHEMA ${schemaSql} TO ${appSql}`));
+  assert.doesNotMatch(sql, /ON ALL|GRANT ALL|ALTER DEFAULT|ALTER ROLE|ALTER DATABASE|CASCADE/u);
+  assert.ok(
+    f.queries.some(
+      ({ text, values }) =>
+        text.includes('/* acl: admission */') && values[0] === schema && values[1] === role,
+    ),
+  );
+});
+
+it('accepts fixture mode without migration history and never creates or grants it', async () => {
+  const f = fixture();
+  f.objects.splice(
+    f.objects.findIndex((object) => object.name === '_prisma_migrations'),
+    1,
+  );
+  f.privileges.splice(f.privileges.findIndex((grant) => grant.name === '_prisma_migrations'));
+  f.before.pop();
+  await applyRuntimeAcl(f.client, { ...options, mode: 'fixture' });
+  assert.ok(f.mutation());
+  assert.doesNotMatch(f.mutation() ?? '', /_prisma_migrations/u);
+
+  const managed = fixture();
+  await assert.rejects(applyRuntimeAcl(managed.client, { ...options, mode: 'fixture' }), {
+    reason: 'unexpected_catalog',
+  });
+  assert.equal(managed.mutation(), undefined);
+});
+
+it('refuses unknown, missing or wrongly owned objects, unsafe roles and default ACL before writing', async () => {
+  const cases: [string, (f: ReturnType<typeof fixture>) => void][] = [
+    [
+      'unexpected_catalog',
+      (f) => f.objects.push({ kind: 'table', name: 'other_table', valid: true }),
+    ],
+    [
+      'unexpected_catalog',
+      (f) => f.objects.push({ kind: 'relation', name: 'other_seq', valid: true }),
+    ],
+    [
+      'unexpected_catalog',
+      (f) => f.objects.push({ kind: 'routine', name: 'other_routine', valid: true }),
+    ],
+    [
+      'unexpected_catalog',
+      (f) => {
+        const table = f.objects[0];
+        assert.ok(table);
+        table.valid = false;
+      },
+    ],
+    [
+      'unexpected_catalog',
+      (f) => {
+        f.objects.pop();
+      },
+    ],
+    [
+      'unexpected_catalog',
+      (f) => {
+        f.objects.splice(
+          f.objects.findIndex((object) => object.name === '_prisma_migrations'),
+          1,
+        );
+      },
+    ],
+    [
+      'unsafe_role',
+      (f) => {
+        f.admission.owner = false;
+      },
+    ],
+    [
+      'unsafe_role',
+      (f) => {
+        f.admission.runtime_safe = false;
+      },
+    ],
+    [
+      'unsafe_defaults',
+      (f) => {
+        f.refuseDefaults();
+      },
+    ],
+  ];
+  for (const [reason, edit] of cases) {
+    const f = fixture();
+    edit(f);
+    await assert.rejects(applyRuntimeAcl(f.client, options), { reason });
+    assert.equal(f.mutation(), undefined);
+  }
+});
+
+it('rolls back to its savepoint when effective grants do not match the registry', async () => {
+  const f = fixture();
+  f.privileges.push(acl('table', 'audit_events', 'UPDATE', null, false));
+  await assert.rejects(applyRuntimeAcl(f.client, options), { reason: 'verification_failed' });
+  assert.ok(f.mutation());
+  assert.ok(f.queries.some(({ text }) => text.startsWith('ROLLBACK TO SAVEPOINT ')));
+  assert.ok(f.queries.every(({ text }) => text !== 'COMMIT'));
+});
+
+it('refuses a rewrite-catalog row on a known table before changing ACLs', async () => {
+  const f = fixture();
+  f.rules.push({ kind: 'rule', name: 'inert_fixture', valid: false });
+  await assert.rejects(applyRuntimeAcl(f.client, options), { reason: 'unexpected_catalog' });
+  assert.equal(f.mutation(), undefined);
+});
+
+it('refuses non-owner ACL sources for PUBLIC or runtime before issuing any REVOKE', async () => {
+  for (const source of [
+    acl('schema', schema, 'USAGE', null, false, false, false),
+    acl('table', 'audit_events', 'SELECT', null, true, false, false),
+    acl('column', '_prisma_migrations', 'SELECT', 'migration_name', true, false, false),
+    acl('routine', 'audit_events_refuse_change', 'EXECUTE', null, false, false, false),
+  ]) {
+    const f = fixture();
+    f.before.push(source);
+    await assert.rejects(applyRuntimeAcl(f.client, options), { reason: 'foreign_grantor' });
+    assert.equal(f.mutation(), undefined);
+  }
+});
+
+it('rejects a remaining grant from a non-owner even when the privilege itself is expected', async () => {
+  const f = fixture();
+  const grant = f.privileges.find(({ kind }) => kind === 'column');
+  assert.ok(grant);
+  grant.by_owner = false;
+  await assert.rejects(applyRuntimeAcl(f.client, options), { reason: 'verification_failed' });
+  assert.ok(f.mutation());
+  assert.ok(f.queries.some(({ text }) => text.startsWith('ROLLBACK TO SAVEPOINT ')));
+});
+
+it('checks each ACL row without deduplicating a second grant of an expected privilege', async () => {
+  const f = fixture();
+  const grant = f.privileges[0];
+  assert.ok(grant);
+  f.privileges.push({ ...grant, by_owner: false });
+  await assert.rejects(applyRuntimeAcl(f.client, options), { reason: 'verification_failed' });
+  const query = f.queries.find(({ text }) => text.includes('/* acl: grants */'))?.text;
+  assert.ok(query);
+  assert.doesNotMatch(query, /\bDISTINCT\b/iu);
+});
+
+it('rejects system schemas and PostgreSQL-truncated names before any SQL', async () => {
+  for (const name of ['pg_catalog', 'pg_temp', 'information_schema', 'x'.repeat(64), 'bad\0name']) {
+    const f = fixture();
+    await assert.rejects(applyRuntimeAcl(f.client, { ...options, schema: name }), {
+      reason: 'invalid_scope',
+    });
+    assert.deepEqual(f.queries, []);
+  }
+});

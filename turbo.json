@@ -11,7 +11,18 @@
     },
     "test": {
       "dependsOn": ["build"],
-      "env": ["SW_TEST_DATABASE_URL", "SW_TEST_DATABASE_POOL", "SW_TEST_VALKEY_URL"]
+      "env": [
+        "SW_CI_API_RESULT_FILE",
+        "SW_CI_REQUIRE_API_TESTS",
+        "SW_TEST_DATABASE_URL",
+        "SW_TEST_DATABASE_POOL",
+        "SW_TEST_VALKEY_URL",
+        "SW_TEST_RUNTIME_ACL_DATABASE_URL",
+        "SW_TEST_RUNTIME_DATABASE_URL",
+        "SW_TEST_CONNECT_RUNTIME_URL",
+        "SW_TEST_MIGRATION_OWNER_URL",
+        "SW_TEST_MIGRATION_RUNTIME_URL"
+      ]
     }
   }
 }

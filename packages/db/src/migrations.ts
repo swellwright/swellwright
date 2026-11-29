@@ -2,6 +2,7 @@ import { readdir } from 'node:fs/promises';
 
 import { DatabaseNotReadyError } from './errors.js';
 import type { PrismaClient } from './generated/client.js';
+import { aclIdentifier, MIGRATION_HISTORY_TABLE, type RuntimeAclClient } from './runtime-acl.js';
 
 const MIGRATIONS_DIR = new URL('../prisma/migrations/', import.meta.url);
 const MIGRATION_NAME = /^\d{14}_[a-z0-9_]+$/u;
@@ -19,17 +20,36 @@ interface MigrationRow {
   migration_name: string;
 }
 
-/** Names of the migrations the database has finished applying. An unmigrated database has none. */
-export async function appliedMigrations(client: PrismaClient): Promise<Set<string>> {
+function historyTable(schema: string): string {
+  return `${aclIdentifier(schema)}.${aclIdentifier(MIGRATION_HISTORY_TABLE)}`;
+}
+
+function selectHistory(table: string): string {
+  return `SELECT migration_name FROM ${table}\nWHERE finished_at IS NOT NULL AND rolled_back_at IS NULL`;
+}
+
+/** Names of the migrations the named schema has finished applying. An unmigrated schema has none. */
+export async function appliedMigrations(
+  client: PrismaClient,
+  schema = 'public',
+): Promise<Set<string>> {
+  const name = historyTable(schema);
   const table = await client.$queryRaw<{ present: boolean }[]>`
-    SELECT to_regclass('_prisma_migrations') IS NOT NULL AS present`;
+    SELECT pg_catalog.to_regclass(${name}) IS NOT NULL AS present`;
   if (table[0]?.present !== true) {
     return new Set();
   }
-  const rows = await client.$queryRaw<MigrationRow[]>`
-    SELECT migration_name FROM _prisma_migrations
-    WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL`;
+  const rows = await client.$queryRawUnsafe<MigrationRow[]>(selectHistory(name));
   return new Set(rows.map((row) => row.migration_name));
+}
+
+/** The managed probe already verified this relation and its column ACLs inside its transaction. */
+export async function runtimeMigrations(
+  client: RuntimeAclClient,
+  schema: string,
+): Promise<Set<string>> {
+  const { rows } = await client.query<MigrationRow>(selectHistory(historyTable(schema)));
+  return new Set(rows.map(({ migration_name }) => migration_name));
 }
 
 /**

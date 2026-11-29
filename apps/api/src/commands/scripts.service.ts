@@ -84,17 +84,15 @@ export class ScriptsService implements OnApplicationBootstrap {
     return requireDatabase(this.database).client;
   }
 
-  /** The built-in scripts are made and kept current at start. A database that is not ready yet must not stop the process. */
+  /** Reconcile the built-ins after startup admission; a transient failure is retried on the next start. */
   async onApplicationBootstrap(): Promise<void> {
     if (!this.database) {
       return;
     }
     try {
       await this.seedBuiltins();
-    } catch (error) {
-      this.logger.warn(
-        `could not seed the built-in scripts: ${error instanceof Error ? error.message : 'unknown error'}`,
-      );
+    } catch {
+      this.logger.warn('could not seed the built-in scripts');
     }
   }
 

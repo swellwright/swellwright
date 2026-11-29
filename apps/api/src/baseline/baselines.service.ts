@@ -113,17 +113,15 @@ export class BaselinesService implements OnApplicationBootstrap {
     return requireDatabase(this.database).client;
   }
 
-  /** A database that is not ready yet must not stop the process; the next start tries again. */
+  /** Reconcile the built-ins after startup admission; a transient failure is retried on the next start. */
   async onApplicationBootstrap(): Promise<void> {
     if (!this.database) {
       return;
     }
     try {
       await this.seedBuiltins();
-    } catch (error) {
-      this.logger.warn(
-        `could not seed the built-in baselines: ${error instanceof Error ? error.message : 'unknown error'}`,
-      );
+    } catch {
+      this.logger.warn('could not seed the built-in baselines');
     }
   }
 
@@ -425,9 +423,10 @@ export class BaselinesService implements OnApplicationBootstrap {
     meta: RequestMeta,
   ): Promise<BaselineView> {
     const parsed = request.source === undefined ? undefined : this.parseOrThrow(request.source);
-    await this.db.$transaction(async (tx) => {
+    const database = requireDatabase(this.database);
+    await database.client.$transaction(async (tx) => {
       // One writer per baseline at a time: the version number must not be taken twice.
-      await tx.$executeRaw`SELECT 1 FROM baseline_profiles WHERE id = ${id}::uuid FOR UPDATE`;
+      await tx.$executeRaw`SELECT 1 FROM ${database.schemaIdentifier}."baseline_profiles" WHERE id = ${id}::uuid FOR UPDATE`;
       const profile = await tx.baselineProfile.findUnique({ where: { id } });
       if (!profile) {
         throw new NotFoundException('There is no such baseline.');
