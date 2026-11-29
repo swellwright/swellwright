@@ -1,8 +1,99 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
 import react from '@vitejs/plugin-react';
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
+
+function readFontLicense(root: string, input: string): Buffer {
+  let source: Buffer;
+  try {
+    source = readFileSync(join(root, input));
+  } catch (cause) {
+    throw new Error(`Cannot read required font license: ${input}`, { cause });
+  }
+  if (!source.toString('utf8').trim()) {
+    throw new Error(`Required font license is empty: ${input}`);
+  }
+  return source;
+}
+
+function fontNotices(): Plugin {
+  let root: string;
+  return {
+    name: 'swellwright-font-notices',
+    apply: 'build',
+    configResolved(config) {
+      root = config.root;
+    },
+    buildStart() {
+      const licenses = [
+        ['@fontsource/fira-mono/LICENSE', 'fira-mono.txt'],
+        ['@fontsource/montserrat/LICENSE', 'montserrat.txt'],
+        ['@fontsource/unbounded/LICENSE', 'unbounded.txt'],
+        ['country-flag-emoji-polyfill/LICENSE.md', 'country-flag-emoji-polyfill.md'],
+      ] as const;
+      for (const [input, name] of licenses) {
+        this.emitFile({
+          type: 'asset',
+          fileName: `licenses/${name}`,
+          source: readFontLicense(root, `node_modules/${input}`),
+        });
+      }
+      this.emitFile({
+        type: 'asset',
+        fileName: 'licenses/twemoji-country-flags.txt',
+        source: [
+          'Twemoji Country Flags',
+          'Emoji art copyright Twitter, Inc. and other contributors.',
+          'Source: https://github.com/twitter/twemoji',
+          'Creative Commons Attribution 4.0 International: https://creativecommons.org/licenses/by/4.0/legalcode',
+          'TalkJS packaged a subset of Twemoji Mozilla (https://github.com/mozilla/twemoji-colr)',
+          'as the Twemoji Country Flags font. Swellwright redistributes the packaged font',
+          'without further modification.',
+          '',
+        ].join('\n'),
+      });
+
+      // Monaco 0.56.0 ships this exact font from @vscode/codicons 0.0.46-21.
+      // Re-establish its license and attribution before accepting different bytes.
+      const codicon = readFileSync(
+        join(
+          root,
+          'node_modules/monaco-editor/esm/vs/base/browser/ui/codicons/codicon/codicon.ttf',
+        ),
+      );
+      if (
+        createHash('sha256').update(codicon).digest('hex') !==
+        'cc2472e239e17062e7760af87f8f5997720cc0d94aa014a615c418baaf6333a8'
+      ) {
+        throw new Error('Codicon font SHA-256 changed; verify its license and attribution.');
+      }
+      this.emitFile({
+        type: 'asset',
+        fileName: 'licenses/codicon-cc-by-4.0.txt',
+        source: readFontLicense(root, 'licenses/codicon-cc-by-4.0.txt'),
+      });
+      this.emitFile({
+        type: 'asset',
+        fileName: 'licenses/codicon-attribution.txt',
+        source: [
+          'Codicon — The icon font for Visual Studio Code',
+          'Microsoft Corporation and Codicons contributors.',
+          'Source: https://github.com/microsoft/vscode-codicons',
+          'Font: @vscode/codicons 0.0.46-21, dist/codicon.ttf, from monaco-editor 0.56.0.',
+          'Creative Commons Attribution 4.0 International: https://creativecommons.org/licenses/by/4.0/legalcode',
+          'See codicon-cc-by-4.0.txt for the license, including the disclaimer of warranties.',
+          'Swellwright redistributes the font without modification.',
+          '',
+        ].join('\n'),
+      });
+    },
+  };
+}
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), fontNotices()],
   server: {
     host: '127.0.0.1',
     port: 5173,
