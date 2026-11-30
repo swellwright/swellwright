@@ -20,6 +20,7 @@ import {
   aclIdentifier,
   applyRuntimeAcl,
   assertRuntimeMigrationScope,
+  type ManagedMigrationLayout,
   MIGRATION_HISTORY_TABLE,
   type RuntimeAclClient,
 } from './runtime-acl.js';
@@ -32,6 +33,7 @@ const WRAPPER = fileURLToPath(new URL('../scripts/prisma.mjs', import.meta.url))
 const TRUSTED_PATH = 'SET search_path TO pg_catalog, pg_temp';
 const LAUNCH_ATTEMPTS = '20261128140000_command_launch_attempts';
 const PRE_LAUNCH_ATTEMPTS = '20261126140000_secret_destinations';
+const SNAPSHOT_EQUALITY = '20261129160000_panel_snapshot_equality';
 
 function connection(url: string): pg.Client {
   return new pg.Client({
@@ -125,7 +127,8 @@ async function openOwner(config: MigrationConfig, stop: AbortSignal): Promise<Mi
           config.runtimeRole,
           config.bundledInstallationId === undefined ? 'preflight' : 'bundled_preflight',
         );
-        if (layout === 'pre_launch_attempts') await assertPredecessorChecks(client, config.schema);
+        if (layout !== 'empty' && layout !== 'managed')
+          await assertPredecessorChecks(client, config.schema);
         if (layout !== 'empty') await assertMigrationHistory(client, config.schema, layout);
         await client.query('COMMIT');
       } catch (error) {
@@ -190,13 +193,17 @@ async function openOwner(config: MigrationConfig, stop: AbortSignal): Promise<Mi
 export async function assertMigrationHistory(
   client: RuntimeAclClient,
   schema: string,
-  layout: 'managed' | 'pre_launch_attempts',
+  layout: ManagedMigrationLayout,
 ): Promise<void> {
   let expected = await shippedMigrations();
-  if (layout === 'pre_launch_attempts') {
-    if (expected.at(-1) !== LAUNCH_ATTEMPTS || expected.at(-2) !== PRE_LAUNCH_ATTEMPTS)
+  if (layout !== 'managed') {
+    if (
+      expected.at(-1) !== SNAPSHOT_EQUALITY ||
+      expected.at(-2) !== LAUNCH_ATTEMPTS ||
+      expected.at(-3) !== PRE_LAUNCH_ATTEMPTS
+    )
       throw new Error();
-    expected = expected.slice(0, -1);
+    expected = expected.slice(0, layout === 'pre_launch_attempts' ? -2 : -1);
   }
   const relation = `${aclIdentifier(schema)}.${aclIdentifier(MIGRATION_HISTORY_TABLE)}`;
   const { rows } = await client.query<{ name: string; applied: boolean; checksum: string }>(

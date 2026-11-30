@@ -120,6 +120,7 @@ it('admits only the history matching the known structural layout', async () => {
     })),
   );
   const previous = current.slice(0, -1);
+  const preLaunch = current.slice(0, -2);
   const fake = (rows: typeof current): RuntimeAclClient =>
     ({
       query(text: string) {
@@ -128,9 +129,19 @@ it('admits only the history matching the known structural layout', async () => {
       },
     }) as unknown as RuntimeAclClient;
   await assertMigrationHistory(fake(current), config.schema, 'managed');
-  await assertMigrationHistory(fake(previous), config.schema, 'pre_launch_attempts');
+  await assertMigrationHistory(fake(previous), config.schema, 'pre_snapshot_equality');
+  await assertMigrationHistory(fake(preLaunch), config.schema, 'pre_launch_attempts');
   await assert.rejects(assertMigrationHistory(fake(previous), config.schema, 'managed'));
   await assert.rejects(assertMigrationHistory(fake(current), config.schema, 'pre_launch_attempts'));
+  await assert.rejects(
+    assertMigrationHistory(fake(preLaunch), config.schema, 'pre_snapshot_equality'),
+  );
+  await assert.rejects(
+    assertMigrationHistory(fake(previous), config.schema, 'pre_launch_attempts'),
+  );
+  await assert.rejects(
+    assertMigrationHistory(fake(current), config.schema, 'pre_snapshot_equality'),
+  );
   await assert.rejects(
     assertMigrationHistory(
       fake([...current, { name: 'unexpected_migration', applied: true, checksum: '0'.repeat(64) }]),
@@ -147,7 +158,8 @@ it('admits only the history matching the known structural layout', async () => {
   );
   for (const [layout, rows] of [
     ['managed', current],
-    ['pre_launch_attempts', previous],
+    ['pre_snapshot_equality', previous],
+    ['pre_launch_attempts', preLaunch],
   ] as const) {
     await assert.rejects(
       assertMigrationHistory(

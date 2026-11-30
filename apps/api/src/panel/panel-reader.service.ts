@@ -29,7 +29,7 @@ import {
 import { WindowLimiter } from '../auth/rate-limit.js';
 import { type AppConfig } from '../config.js';
 import { CodedHttpException, RateLimitedException } from '../http.js';
-import { CONFIG } from '../tokens.js';
+import { CONFIG, SNAPSHOT_CLOCK } from '../tokens.js';
 import { type Actor } from '../vault/vault.service.js';
 import { PanelClients } from './clients.js';
 import { type ConnectionRow, tokenInfo, viewOf, warningsOf } from './connection-view.js';
@@ -77,6 +77,8 @@ export interface ChecksRead {
 }
 
 interface Options {
+  /** State reads use the same clock for observations and snapshot scheduling. */
+  readonly clock?: () => number;
   /** Ask the panel again instead of answering from memory. Counts against the refresh limit of the user. */
   readonly refresh?: boolean;
   /** The limit was counted already by the caller (the overview reads many kinds for one refresh). */
@@ -105,6 +107,7 @@ export class PanelReaderService {
     @Inject(PanelService) private readonly panel: PanelService,
     @Inject(PanelClients) private readonly clients: PanelClients,
     @Inject(PanelCache) private readonly cache: PanelCache,
+    @Inject(SNAPSHOT_CLOCK) private readonly snapshotClock: () => number,
   ) {
     this.refreshLimiter = new WindowLimiter(config.panel.refreshRateLimitPerMinute, 60_000);
     this.computedLimiter = new WindowLimiter(config.panel.computedRateLimitPerMinute, 60_000);
@@ -164,7 +167,7 @@ export class PanelReaderService {
     row: ReadConnection,
     key: string,
     actor: Actor | null,
-    loader: (client: PanelReader) => Promise<T>,
+    loader: (client: PanelReader, connection: ReadConnection) => Promise<T>,
     options: Options,
   ): Promise<Read<T>> {
     const ttl = options.cache === false ? 0 : this.config.panel.cacheTtlMs;
@@ -173,7 +176,7 @@ export class PanelReaderService {
         this.limitRefresh(actor);
       }
     } else {
-      const hit = this.cache.fresh(row.id, key, ttl, Date.now());
+      const hit = this.cache.fresh(row.id, key, ttl, (options.clock ?? Date.now)());
       if (hit) {
         return {
           value: hit.value as T,
@@ -197,7 +200,7 @@ export class PanelReaderService {
   private async fetch<T>(
     current: ReadConnection,
     key: string,
-    loader: (client: PanelReader) => Promise<T>,
+    loader: (client: PanelReader, connection: ReadConnection) => Promise<T>,
     options: Options,
   ): Promise<{ value: T; at: number; connection: ReadConnection }> {
     // The token and the address come from the same saved connection, read together (ADR 0051).
@@ -205,7 +208,7 @@ export class PanelReaderService {
     const client = this.clients.create({ baseUrl: row.baseUrl, trustedCa: row.trustedCa }, token);
     let value: T;
     try {
-      value = await loader(client);
+      value = await loader(client, identityOf(row));
     } catch (error) {
       if (error instanceof PanelError) {
         await this.panel.noteReadFailure(row, error);
@@ -220,7 +223,7 @@ export class PanelReaderService {
     } finally {
       client.close();
     }
-    const at = Date.now();
+    const at = (options.clock ?? Date.now)();
     if (options.cache !== false) {
       this.cache.put(row.id, key, value, at);
     }
@@ -456,6 +459,10 @@ export class PanelReaderService {
 
   // ---- everything a snapshot holds ---------------------------------------------------------------------------------
 
+  get maskKeyId(): string {
+    return this.clients.maskKeyId;
+  }
+
   /**
    * Every kind of object a snapshot holds, read through one client (ADR 0043). With `refresh` the panel is asked again
    * (a person's forced read counts against the limit of that person; the background job has no actor and no limit);
@@ -465,13 +472,22 @@ export class PanelReaderService {
     actor: Actor | null,
     refresh: boolean,
     expectedConnectionId?: string,
-  ): Promise<Read<PanelState> & { readonly maskKeyId: string }> {
+  ): Promise<Read<PanelState> & { readonly maskKeyId: string; readonly revision: bigint }> {
     const row = await this.usable();
     if (expectedConnectionId !== undefined && row.id !== expectedConnectionId) {
       throw panelConnectionChanged();
     }
-    const read = await this.loadFrom(row, 'state', actor, (c) => readPanelState(c), { refresh });
-    return { ...read, maskKeyId: this.clients.maskKeyId };
+    const read = await this.loadFrom(
+      row,
+      'state',
+      actor,
+      async (client, connection) => {
+        const revision = await this.panel.reserveSnapshotRead(connection.id);
+        return { value: await readPanelState(client), revision };
+      },
+      { refresh, clock: this.snapshotClock },
+    );
+    return { ...read, ...read.value, maskKeyId: this.maskKeyId };
   }
 
   /** Selects a connection for a local comparison check, before a possible live admission. */

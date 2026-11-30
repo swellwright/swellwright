@@ -153,6 +153,42 @@ it(
 );
 
 it(
+  'does not postpone a scheduled snapshot after a manual diff finds a change',
+  { skip: !databaseUrl },
+  async () => {
+    let now = T0;
+    const fake = await FakePanel.start();
+    const booted = await boot(fake.token, {}, { snapshotClock: () => now });
+    try {
+      await connectTo(booted, fake.url);
+      const original = await takeSnapshot(booted.owner);
+      const service = booted.instance.app.get(PanelSnapshotsService);
+      now += 23 * HOUR;
+      assert.equal(await service.runDue(), 'not_due');
+
+      changeHostAddress(fake.fixtures, 1, '192.0.2.251');
+      const diff = await diffAgainst(booted.owner, original.id, 'live', '&refresh=true');
+      assert.equal(diff.summary.objects.changed, 1);
+      const checked = found((await listSnapshots(booted.owner)).snapshots[0], 'checked snapshot');
+      assert.equal(checked.id, original.id);
+      assert.equal(checked.checkedAt, new Date(now).toISOString());
+      assert.equal(checked.changesSince, 1);
+
+      now += HOUR;
+      assert.equal(await service.runDue(), 'created');
+      const snapshots = await listSnapshots(booted.owner);
+      assert.equal(snapshots.total, 2);
+      const scheduled = found(snapshots.snapshots[0], 'scheduled snapshot');
+      assert.equal(scheduled.kind, 'scheduled');
+      assert.notEqual(scheduled.overallHash, original.overallHash);
+    } finally {
+      await stop(booted.instance);
+      await fake.close();
+    }
+  },
+);
+
+it(
   'does not switch a scheduled read to a replacement selected after it became due',
   { skip: !databaseUrl },
   async (t) => {

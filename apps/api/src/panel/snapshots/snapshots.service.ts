@@ -36,8 +36,9 @@ import { type AppConfig } from '../../config.js';
 import { CodedHttpException, VaultSealedException } from '../../http.js';
 import { CONFIG, DATABASE, SNAPSHOT_CLOCK } from '../../tokens.js';
 import type { Actor } from '../../vault/vault.service.js';
+import { panelConnectionChanged } from '../panel-errors.js';
 import { PanelReaderService } from '../panel-reader.service.js';
-import { PanelService } from '../panel.service.js';
+import { lockPanelConnection, PanelService } from '../panel.service.js';
 import { decodeContent, encodeContent, SNAPSHOT_ENCODING } from './snapshot-storage.js';
 
 /** For this many days the newest snapshot of each (UTC) day is kept, whatever the count says. */
@@ -114,6 +115,35 @@ interface Prepared {
   readonly content: SnapshotContent;
   readonly state: PanelState;
   readonly overallHash: string;
+  readonly kindHashes: ReturnType<typeof kindHashesOf>;
+}
+
+type StateRead = Awaited<ReturnType<PanelReaderService['state']>>;
+
+function sameProjection(row: PanelSnapshot, observation: Prepared): boolean {
+  const coverage = asRecord<PanelSnapshotCoverage>(row.coverage);
+  const hashes = asRecord<string>(row.kindHashes);
+  return (
+    row.maskKeyId === observation.content.maskKeyId &&
+    row.overallHash === observation.overallHash &&
+    PANEL_SNAPSHOT_OBJECT_KINDS.every(
+      (kind) =>
+        coverage[kind] === observation.state.coverage[kind] &&
+        (coverage[kind] !== 'ok' ||
+          (hashes[kind] !== undefined && hashes[kind] === observation.kindHashes[kind])),
+    )
+  );
+}
+
+function isDue(
+  row: PanelSnapshot | null,
+  now: number,
+  interval: number,
+  maskKeyId: string,
+): boolean {
+  if (!row) return true;
+  const evidence = row.maskKeyId === maskKeyId ? row.equalObservedAt : null;
+  return now - Math.max(row.createdAt.getTime(), evidence?.getTime() ?? -Infinity) >= interval;
 }
 
 /**
@@ -175,11 +205,72 @@ export class PanelSnapshotsService {
     return row === null ? null : toSummary(row);
   }
 
-  private latestRow(connectionId: string): Promise<PanelSnapshot | null> {
-    return this.db.panelSnapshot.findFirst({
+  private latestRow(
+    connectionId: string,
+    tx: Prisma.TransactionClient = this.db,
+  ): Promise<PanelSnapshot | null> {
+    return tx.panelSnapshot.findFirst({
       where: { connectionId },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     });
+  }
+
+  /** Serialize only the DB commit decisions; each query after the lock sees committed writers. */
+  private snapshotWrite<T>(write: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+    return this.db.$transaction(
+      async (tx) => {
+        await lockPanelConnection(tx);
+        return write(tx);
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
+  }
+
+  private async currentForWrite(tx: Prisma.TransactionClient, connection: StateRead['connection']) {
+    const current = await tx.panelConnection.findFirst({
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        baseUrl: true,
+        bindingSource: true,
+        state: true,
+        snapshotAppliedRevision: true,
+        snapshotPublishedRevision: true,
+      },
+    });
+    return current?.id === connection.id &&
+      current.baseUrl === connection.baseUrl &&
+      current.bindingSource === 'confirmed' &&
+      current.state !== 'unsupported' &&
+      current.state !== 'pending_check'
+      ? current
+      : null;
+  }
+
+  private async acceptRead(tx: Prisma.TransactionClient, read: StateRead): Promise<void> {
+    const { schemaIdentifier } = requireDatabase(this.database);
+    const advanced = await tx.$executeRaw`
+      UPDATE ${schemaIdentifier}."panel_connections"
+         SET snapshot_applied_revision = ${read.revision}::bigint
+       WHERE id = ${read.connection.id}::uuid
+         AND snapshot_applied_revision < ${read.revision}::bigint
+         AND snapshot_read_revision >= ${read.revision}::bigint`;
+    if (advanced !== 1)
+      throw new Error('The admitted snapshot read revision could not be applied.');
+  }
+
+  /** A live comparison can accept a read without consuming its one publication. */
+  private async publishRead(tx: Prisma.TransactionClient, read: StateRead): Promise<void> {
+    const { schemaIdentifier } = requireDatabase(this.database);
+    const marked = await tx.$executeRaw`
+      UPDATE ${schemaIdentifier}."panel_connections"
+         SET snapshot_published_revision = ${read.revision}::bigint
+       WHERE id = ${read.connection.id}::uuid
+         AND snapshot_applied_revision = ${read.revision}::bigint
+         AND snapshot_read_revision >= ${read.revision}::bigint
+         AND snapshot_published_revision < ${read.revision}::bigint`;
+    if (marked !== 1)
+      throw new Error('The admitted snapshot read revision could not be published.');
   }
 
   private async requireRow(id: string): Promise<PanelSnapshot> {
@@ -217,21 +308,30 @@ export class PanelSnapshotsService {
       );
     }
     const content = buildSnapshotContent(state, maskKeyId);
-    return { content, state, overallHash: overallHashOf(content) };
+    return {
+      content,
+      state,
+      overallHash: overallHashOf(content),
+      kindHashes: kindHashesOf(content),
+    };
   }
 
-  /** Stores a prepared snapshot and records it, in one transaction. */
-  private async store(input: {
-    readonly prepared: Prepared;
-    readonly connection: { readonly id: string; readonly baseUrl: string };
-    readonly kind: PanelSnapshotKind;
-    readonly label: string | null;
-    readonly actor: Actor | null;
-    readonly meta: Pick<RequestMeta, 'ip' | 'requestId'>;
-  }): Promise<PanelSnapshot> {
-    const { prepared, connection, kind, label, actor, meta } = input;
+  /** Stores an encoded snapshot and its audit event in the caller's serialized transaction. */
+  private async store(
+    tx: Prisma.TransactionClient,
+    input: {
+      readonly prepared: Prepared;
+      readonly encoded: Awaited<ReturnType<typeof encodeContent>>;
+      readonly connection: { readonly id: string; readonly baseUrl: string };
+      readonly kind: PanelSnapshotKind;
+      readonly label: string | null;
+      readonly actor: Actor | null;
+      readonly meta: Pick<RequestMeta, 'ip' | 'requestId'>;
+      readonly previousCreatedAt: Date | undefined;
+    },
+  ): Promise<PanelSnapshot> {
+    const { prepared, encoded, connection, kind, label, actor, meta } = input;
     const { content, state } = prepared;
-    const encoded = await encodeContent(content, this.config.panel.snapshotMaxBytes);
     const counts = countsOf(content);
     const objectCount = objectCountOf(content);
     const complete = PANEL_SNAPSHOT_OBJECT_KINDS.every((k) => state.coverage[k] === 'ok');
@@ -248,50 +348,71 @@ export class PanelSnapshotsService {
     for (const k of PANEL_SNAPSHOT_OBJECT_KINDS) {
       details[COUNT_FIELDS[k]] = counts[k];
     }
-    const createdAt = new Date(this.clock());
-    return this.db.$transaction(async (tx) => {
-      const row = await tx.panelSnapshot.create({
-        data: {
-          connectionId: connection.id,
-          panelUrl: connection.baseUrl,
-          label,
-          kind,
-          createdAt,
-          createdById: actor?.id ?? null,
-          createdByName: actor?.name ?? null,
-          panelVersion: state.version.version.slice(0, 64),
-          counts,
-          coverage: state.coverage,
-          objectCount,
-          overallHash: prepared.overallHash,
-          kindHashes: kindHashesOf(content),
-          maskKeyId: content.maskKeyId,
-          rawBytes: encoded.rawBytes,
-          sizeBytes: encoded.data.length,
-          // Taken now, so the panel is the same as the snapshot: nothing has changed since.
-          checkedAt: createdAt,
-          changesSince: 0,
-          content: {
-            create: {
-              encoding: SNAPSHOT_ENCODING,
-              data: new Uint8Array(encoded.data),
-              sha256: encoded.sha256,
-            },
+    // Keep per-connection creation order stable when the system clock ties or moves back.
+    const previousTime = input.previousCreatedAt?.getTime() ?? -Infinity;
+    const createdAt = new Date(Math.max(this.clock(), previousTime + 1));
+    const row = await tx.panelSnapshot.create({
+      data: {
+        connectionId: connection.id,
+        panelUrl: connection.baseUrl,
+        label,
+        kind,
+        createdAt,
+        createdById: actor?.id ?? null,
+        createdByName: actor?.name ?? null,
+        panelVersion: state.version.version.slice(0, 64),
+        counts,
+        coverage: state.coverage,
+        objectCount,
+        overallHash: prepared.overallHash,
+        kindHashes: prepared.kindHashes,
+        maskKeyId: content.maskKeyId,
+        rawBytes: encoded.rawBytes,
+        sizeBytes: encoded.data.length,
+        // Taken now, so the panel is the same as the snapshot: nothing has changed since.
+        checkedAt: createdAt,
+        changesSince: 0,
+        content: {
+          create: {
+            encoding: SNAPSHOT_ENCODING,
+            data: new Uint8Array(encoded.data),
+            sha256: encoded.sha256,
           },
         },
-      });
-      await this.audit.record(
-        {
-          action: 'panel.snapshot.created',
-          outcome: 'success',
-          actor,
-          object: { type: 'panel_snapshot', id: row.id },
-          details,
-          meta,
-        },
-        tx,
-      );
-      return row;
+      },
+    });
+    await this.audit.record(
+      {
+        action: 'panel.snapshot.created',
+        outcome: 'success',
+        actor,
+        object: { type: 'panel_snapshot', id: row.id },
+        details,
+        meta,
+      },
+      tx,
+    );
+    return row;
+  }
+
+  /** Keep UI timestamps and scheduling evidence independent. Only a newer observation can defer a round. */
+  private async recordComparison(
+    tx: Prisma.TransactionClient,
+    row: PanelSnapshot,
+    changesSince: number,
+    equalAt: Date | undefined,
+  ): Promise<void> {
+    const advances =
+      equalAt !== undefined &&
+      equalAt > row.createdAt &&
+      (row.equalObservedAt === null || equalAt > row.equalObservedAt);
+    await tx.panelSnapshot.update({
+      where: { id: row.id },
+      data: {
+        checkedAt: new Date(this.clock()),
+        changesSince,
+        ...(advances && { equalObservedAt: equalAt }),
+      },
     });
   }
 
@@ -303,13 +424,30 @@ export class PanelSnapshotsService {
   ): Promise<PanelSnapshotSummary> {
     const read = await this.reader.state(actor, true);
     const prepared = this.prepare(read.value, read.maskKeyId);
-    const row = await this.store({
-      prepared,
-      connection: read.connection,
-      kind: 'manual',
-      label: request.label ?? null,
-      actor,
-      meta,
+    const encoded = await encodeContent(prepared.content, this.config.panel.snapshotMaxBytes);
+    const row = await this.snapshotWrite(async (tx) => {
+      const connection = await this.currentForWrite(tx, read.connection);
+      if (!connection) throw panelConnectionChanged();
+      if (read.revision <= connection.snapshotAppliedRevision) {
+        throw new CodedHttpException(
+          409,
+          'conflict',
+          'This read or a newer one was already accepted. Take another snapshot.',
+        );
+      }
+      const latest = await this.latestRow(connection.id, tx);
+      await this.acceptRead(tx, read);
+      await this.publishRead(tx, read);
+      return this.store(tx, {
+        prepared,
+        encoded,
+        connection: read.connection,
+        kind: 'manual',
+        label: request.label ?? null,
+        actor,
+        meta,
+        previousCreatedAt: latest?.createdAt,
+      });
     });
     await this.prune(read.connection.id);
     return toSummary(row);
@@ -340,13 +478,10 @@ export class PanelSnapshotsService {
       }
       const latest = await this.latestRow(connection.id);
       const now = this.clock();
-      if (latest) {
-        const last = Math.max(latest.createdAt.getTime(), latest.checkedAt?.getTime() ?? 0);
-        if (now - last < intervalMs) {
-          return 'not_due';
-        }
+      if (!isDue(latest, now, intervalMs, this.reader.maskKeyId)) {
+        return 'not_due';
       }
-      let read: Awaited<ReturnType<PanelReaderService['state']>>;
+      let read: StateRead;
       try {
         read = await this.reader.state(null, true, connection.id);
       } catch (error) {
@@ -363,23 +498,50 @@ export class PanelSnapshotsService {
         throw error;
       }
       const prepared = this.prepare(read.value, read.maskKeyId);
-      if (latest?.overallHash === prepared.overallHash) {
-        await this.db.panelSnapshot.updateMany({
-          where: { id: latest.id, connectionId: read.connection.id },
-          data: { checkedAt: new Date(this.clock()), changesSince: 0 },
+      const encoded =
+        latest && sameProjection(latest, prepared)
+          ? undefined
+          : await encodeContent(prepared.content, this.config.panel.snapshotMaxBytes);
+      const result = await this.snapshotWrite(async (tx): Promise<SnapshotRun> => {
+        if (read.connection.id !== connection.id) return 'unconfigured';
+        const active = await this.currentForWrite(tx, read.connection);
+        if (!active) return 'unconfigured';
+        if (
+          read.revision < active.snapshotAppliedRevision ||
+          read.revision <= active.snapshotPublishedRevision
+        )
+          return 'not_due';
+        const fresh = read.revision > active.snapshotAppliedRevision;
+        const current = await this.latestRow(connection.id, tx);
+        if (
+          current?.id !== latest?.id ||
+          !isDue(current, now, intervalMs, read.maskKeyId) ||
+          (current && Date.parse(read.fetchedAt) < current.createdAt.getTime())
+        )
+          return 'not_due';
+        if (current && sameProjection(current, prepared)) {
+          if (!fresh) return 'not_due';
+          await this.acceptRead(tx, read);
+          await this.recordComparison(tx, current, 0, new Date(read.fetchedAt));
+          return 'unchanged';
+        }
+        if (!encoded) return 'not_due';
+        if (fresh) await this.acceptRead(tx, read);
+        await this.publishRead(tx, read);
+        await this.store(tx, {
+          prepared,
+          encoded,
+          connection: read.connection,
+          kind: 'scheduled',
+          label: null,
+          actor: null,
+          meta: BACKGROUND_META,
+          previousCreatedAt: current?.createdAt,
         });
-        return 'unchanged';
-      }
-      await this.store({
-        prepared,
-        connection: read.connection,
-        kind: 'scheduled',
-        label: null,
-        actor: null,
-        meta: BACKGROUND_META,
+        return 'created';
       });
-      await this.prune(read.connection.id);
-      return 'created';
+      if (result === 'created') await this.prune(read.connection.id);
+      return result;
     } catch (error) {
       this.logger.warn(
         `the scheduled snapshot of the panel failed: ${error instanceof Error ? error.message : 'unknown error'}`,
@@ -422,7 +584,7 @@ export class PanelSnapshotsService {
       if (keep.has(row.id)) {
         continue;
       }
-      const gone = await this.db.$transaction(async (tx) => {
+      const gone = await this.snapshotWrite(async (tx) => {
         const result = await tx.panelSnapshot.deleteMany({ where: { id: row.id, connectionId } });
         if (result.count === 1) {
           await this.audit.record(
@@ -452,7 +614,7 @@ export class PanelSnapshotsService {
   // ---- deleting ----------------------------------------------------------------------------------------------------
 
   async delete(actor: Actor, id: string, meta: RequestMeta): Promise<void> {
-    await this.db.$transaction(async (tx) => {
+    await this.snapshotWrite(async (tx) => {
       const row = await tx.panelSnapshot.findUnique({ where: { id } });
       if (!row) {
         throw new NotFoundException('There is no such snapshot.');
@@ -506,14 +668,16 @@ export class PanelSnapshotsService {
     const from = await this.requireRow(id);
     let toContent: SnapshotContent;
     let to: PanelDiffSide;
-    const live = query.against === PANEL_DIFF_AGAINST_LIVE;
-    if (live) {
+    let live: { read: StateRead; prepared: Prepared; wasLatest: boolean } | undefined;
+    if (query.against === PANEL_DIFF_AGAINST_LIVE) {
       const connection = await this.reader.selectConnection();
       if (connection.id !== from.connectionId) {
         throw this.otherPanel();
       }
+      const wasLatest = (await this.latestRow(connection.id))?.id === from.id;
       const read = await this.reader.state(actor, query.refresh === 'true', connection.id);
       const prepared = this.prepare(read.value, read.maskKeyId);
+      live = { read, prepared, wasLatest };
       toContent = prepared.content;
       to = {
         type: 'live',
@@ -541,10 +705,26 @@ export class PanelSnapshotsService {
       notes.push({ code: 'panel_version_differs' });
     }
     if (live) {
+      const { read, prepared, wasLatest } = live;
       const { added, removed, changed } = outcome.summary.objects;
-      await this.db.panelSnapshot.updateMany({
-        where: { id: from.id, connectionId: from.connectionId },
-        data: { checkedAt: new Date(this.clock()), changesSince: added + removed + changed },
+      await this.snapshotWrite(async (tx) => {
+        const connection = await this.currentForWrite(tx, read.connection);
+        if (read.connection.id !== from.connectionId || !connection) {
+          throw this.otherPanel();
+        }
+        if (read.revision < connection.snapshotAppliedRevision) return;
+        const row = await tx.panelSnapshot.findUnique({ where: { id: from.id } });
+        if (!row) return;
+        const fresh = read.revision > connection.snapshotAppliedRevision;
+        if (fresh) await this.acceptRead(tx, read);
+        const equalAt =
+          fresh &&
+          wasLatest &&
+          sameProjection(row, prepared) &&
+          (await this.latestRow(read.connection.id, tx))?.id === row.id
+            ? new Date(read.fetchedAt)
+            : undefined;
+        await this.recordComparison(tx, row, added + removed + changed, equalAt);
       });
     }
     return { from: this.sideOf(from), to, ...outcome, notes };

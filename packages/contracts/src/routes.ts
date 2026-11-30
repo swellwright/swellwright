@@ -2180,11 +2180,17 @@ export const createPanelSnapshotRoute = defineRoute({
   path: '/panel/snapshots',
   tags: ['panel'],
   summary: 'Take a snapshot of the panel now',
-  description: `Reads every kind of object the token may read (nodes, hosts, config profiles with their configuration, squads, subscription templates and settings, snippets, node plugins, infrastructure billing) from the panel itself, not from the memory of this server, masks every secret, and keeps the result compressed, with a hash per object and one for the whole. A kind the token cannot read is left out and said so in \`coverage\`. Counts as one forced read of the panel for the rate limit. Recorded as \`panel.snapshot.created\` (counts and hashes, never an object). Afterwards the retention policy removes what is beyond \`SW_PANEL_SNAPSHOT_KEEP\` snapshots of the admitted connection, except the newest of each of the last 14 days. 413 \`snapshot_too_large\` when the content passes the size limit. ${SNAPSHOT_ERRORS}`,
+  description: `Reads every kind of object the token may read (nodes, hosts, config profiles with their configuration, squads, subscription templates and settings, snippets, node plugins, infrastructure billing) from the panel itself, not from the memory of this server, masks every secret, and keeps the result compressed, with a hash per object and one for the whole. A kind the token cannot read is left out and said so in \`coverage\`. Counts as one forced read of the panel for the rate limit. Recorded as \`panel.snapshot.created\` (counts and hashes, never an object). Afterwards the retention policy removes what is beyond \`SW_PANEL_SNAPSHOT_KEEP\` snapshots of the admitted connection, except the newest of each of the last 14 days. 409 \`conflict\` without a snapshot or creation event when the same or a newer read was already accepted; take another snapshot to get a new read. 413 \`snapshot_too_large\` when the content passes the size limit. ${SNAPSHOT_ERRORS}`,
   auth: 'session',
   permission: 'panel:write',
   request: { body: CreatePanelSnapshotRequestSchema },
-  responses: { 201: { description: 'The snapshot.', schema: PanelSnapshotSummarySchema } },
+  responses: {
+    201: { description: 'The snapshot.', schema: PanelSnapshotSummarySchema },
+    409: {
+      description: 'The read was superseded or already accepted, or the connection is not usable.',
+      schema: ApiErrorSchema,
+    },
+  },
 });
 
 export const getPanelSnapshotRoute = defineRoute({
@@ -2222,7 +2228,7 @@ export const diffPanelSnapshotRoute = defineRoute({
   path: '/panel/snapshots/{id}/diff',
   tags: ['panel'],
   summary: 'What differs between a snapshot and the live panel or another snapshot',
-  description: `Seen from the snapshot in the path to \`against\`. Objects are matched by uuid (a snippet by name) and compared field by field; an array of objects is matched by its natural key (\`tag\`, \`uuid\`, \`name\`) where it has one, an array that is a set is compared without regard to order, runtime state and timestamps are left out, and a list of clients is only counted. A secret that was rotated shows as changed with \`masked: true\`, never as a value. "No differences" is a result (\`identical: true\`). With \`against=live\` the snapshot must belong to the current confirmed connection ID; a matching URL alone does not authorize a live comparison (409 \`snapshot_other_panel\`, no request sent). The panel can then be read through the cache (\`refresh=true\` asks it again; rate limited per user), and the result is kept on that snapshot. A comparison between stored snapshots does not call the panel. ${SNAPSHOT_ERRORS} 404 when a snapshot does not exist.`,
+  description: `Seen from the snapshot in the path to \`against\`. Objects are matched by uuid (a snippet by name) and compared field by field; an array of objects is matched by its natural key (\`tag\`, \`uuid\`, \`name\`) where it has one, an array that is a set is compared without regard to order, runtime state and timestamps are left out, and a list of clients is only counted. A secret that was rotated shows as changed with \`masked: true\`, never as a value. "No differences" is a result (\`identical: true\`). With \`against=live\` the snapshot must belong to the current confirmed connection ID; a matching URL alone does not authorize a live comparison (409 \`snapshot_other_panel\`, no request sent). The panel can then be read through the cache (\`refresh=true\` asks it again; rate limited per user). A result older than an already accepted observation is returned but does not replace the saved comparison. A comparison between stored snapshots does not call the panel. ${SNAPSHOT_ERRORS} 404 when a snapshot does not exist.`,
   auth: 'any',
   permission: 'panel:read',
   request: { params: PanelSnapshotParamsSchema, query: PanelDiffQuerySchema },

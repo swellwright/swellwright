@@ -45,8 +45,12 @@ import {
 } from './panel-errors.js';
 import { tokenExpiry } from './token-expiry.js';
 
-/** An arbitrary constant: one transaction at a time may replace or remove the connection. */
+/** An arbitrary constant: serializes replacement/removal and snapshot commits. */
 const PANEL_LOCK_KEY = 7_761_244;
+
+export async function lockPanelConnection(tx: Prisma.TransactionClient): Promise<void> {
+  await tx.$executeRaw`SELECT pg_catalog.pg_advisory_xact_lock(${PANEL_LOCK_KEY})`;
+}
 
 const WITH_SECRET = {
   tokenSecret: { select: { id: true, name: true } },
@@ -102,6 +106,20 @@ export class PanelService {
       include: WITH_SECRET,
     });
     return row;
+  }
+
+  /** One short write before the external read. A cache hit does not acquire a revision. */
+  async reserveSnapshotRead(connectionId: string): Promise<bigint> {
+    const database = requireDatabase(this.database);
+    // An internal counter is not a modification of the connection view's updatedAt.
+    const [reserved] = await database.client.$queryRaw<{ revision: bigint }[]>`
+      UPDATE ${database.schemaIdentifier}."panel_connections"
+         SET snapshot_read_revision = snapshot_read_revision + 1
+       WHERE id = ${connectionId}::uuid AND binding_source = 'confirmed'
+         AND state NOT IN ('unsupported', 'pending_check')
+       RETURNING snapshot_read_revision AS revision`;
+    if (!reserved) throw panelConnectionChanged();
+    return reserved.revision;
   }
 
   /** The connection, or the answer "nothing is connected" (409). */
@@ -163,7 +181,7 @@ export class PanelService {
     tokenSecretId: string;
     bindingSource: string;
   } | null> {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${PANEL_LOCK_KEY})`;
+    await lockPanelConnection(tx);
     const current = await tx.panelConnection.findFirst({
       orderBy: { createdAt: 'desc' },
       select: {
@@ -512,6 +530,8 @@ export class PanelService {
     const now = new Date();
     const capabilities = capabilitiesOf(probe, now);
     const write = async (tx: Prisma.TransactionClient): Promise<ConnectionRow> => {
+      // A concurrent probe must not make the connection unsupported during a snapshot commit.
+      await tx.$executeRaw`SELECT pg_catalog.pg_advisory_xact_lock_shared(${PANEL_LOCK_KEY})`;
       const updated = await tx.panelConnection.update({
         where: { id: row.id },
         data: {
@@ -617,7 +637,7 @@ export class PanelService {
 
   async disconnect(actor: Actor, expectedConnectionId: string, meta: RequestMeta): Promise<void> {
     await this.db.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${PANEL_LOCK_KEY})`;
+      await lockPanelConnection(tx);
       const rows = await tx.panelConnection.findMany({
         select: { id: true, baseUrl: true },
         orderBy: { createdAt: 'desc' },

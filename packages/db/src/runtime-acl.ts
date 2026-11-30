@@ -214,6 +214,105 @@ const COORDINATOR = `/* acl: coordinator */
      WHERE c.relname = 'command_run_targets' AND c.relkind = 'r'
        AND a.attname = 'launch_attempted_at' AND a.attnum > 0 AND NOT a.attisdropped
   ),
+  snapshot AS (
+    SELECT c.oid FROM pg_catalog.pg_class c JOIN scope s ON s.oid = c.relnamespace
+     WHERE c.relname = 'panel_snapshots' AND c.relkind = 'r' AND c.relpersistence = 'p'
+       AND c.relowner = (SELECT oid FROM actor) AND NOT c.relispartition
+       AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i
+                        WHERE i.inhrelid = c.oid OR i.inhparent = c.oid)
+  ),
+  snapshot_columns AS (
+    SELECT a.attnum, a.attname::text AS name, a.atttypid, a.atttypmod,
+           a.attnotnull, a.attidentity, a.attgenerated, a.atthasmissing,
+           pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS def
+      FROM snapshot s JOIN pg_catalog.pg_attribute a ON a.attrelid = s.oid
+      LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+     WHERE a.attnum > 0 AND NOT a.attisdropped
+  ),
+  snapshot_expected(name, type, modifier, required, def) AS (
+    VALUES ('id', 'pg_catalog.uuid'::pg_catalog.regtype::oid, -1, true, NULL::text),
+           ('connection_id', 'pg_catalog.uuid'::pg_catalog.regtype::oid, -1, false, NULL),
+           ('panel_url', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 2052, true, NULL),
+           ('label', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 104, false, NULL),
+           ('kind', (SELECT oid FROM types WHERE typname = 'panel_snapshot_kind' AND typtype = 'e'), -1, true, NULL),
+           ('created_at', 'pg_catalog.timestamptz'::pg_catalog.regtype::oid, 3, true, 'CURRENT_TIMESTAMP'),
+           ('created_by_id', 'pg_catalog.uuid'::pg_catalog.regtype::oid, -1, false, NULL),
+           ('created_by_name', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 68, false, NULL),
+           ('panel_version', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 68, false, NULL),
+           ('counts', 'pg_catalog.jsonb'::pg_catalog.regtype::oid, -1, true, NULL),
+           ('coverage', 'pg_catalog.jsonb'::pg_catalog.regtype::oid, -1, true, NULL),
+           ('object_count', 'pg_catalog.int4'::pg_catalog.regtype::oid, -1, true, NULL),
+           ('overall_hash', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 68, true, NULL),
+           ('kind_hashes', 'pg_catalog.jsonb'::pg_catalog.regtype::oid, -1, true, NULL),
+           ('mask_key_id', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 20, true, NULL),
+           ('raw_bytes', 'pg_catalog.int4'::pg_catalog.regtype::oid, -1, true, NULL),
+           ('size_bytes', 'pg_catalog.int4'::pg_catalog.regtype::oid, -1, true, NULL),
+           ('checked_at', 'pg_catalog.timestamptz'::pg_catalog.regtype::oid, 3, false, NULL),
+           ('changes_since', 'pg_catalog.int4'::pg_catalog.regtype::oid, -1, false, NULL)
+  ),
+  snapshot_constraints AS (
+    SELECT c.* FROM snapshot s JOIN pg_catalog.pg_constraint c ON c.conrelid = s.oid
+  ),
+  equality AS (SELECT * FROM snapshot_columns WHERE name = 'equal_observed_at'),
+  -- The pending migration updates this relation even when none of its revision columns exist yet.
+  panel_connection AS (
+    SELECT c.oid FROM pg_catalog.pg_class c JOIN scope s ON s.oid = c.relnamespace
+     WHERE c.relname = 'panel_connections' AND c.relkind = 'r' AND c.relpersistence = 'p'
+       AND c.relowner = (SELECT oid FROM actor) AND NOT c.relispartition
+       AND c.relam = (SELECT oid FROM pg_catalog.pg_am WHERE amname = 'heap' AND amtype = 't')
+       AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
+       AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i
+                        WHERE i.inhrelid = c.oid OR i.inhparent = c.oid)
+  ),
+  connection_columns AS (
+    SELECT a.attnum, a.attname::text AS name, a.atttypid, a.atttypmod, a.attnotnull,
+           a.attidentity, a.attgenerated, a.atthasmissing,
+           CASE WHEN a.attname = 'binding_source' AND a.atttypid = 'pg_catalog.varchar'::pg_catalog.regtype
+                THEN a.attmissingval::text END AS missing_value,
+           a.attcollation = t.typcollation AS default_collation,
+           pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS def
+      FROM panel_connection p JOIN pg_catalog.pg_attribute a ON a.attrelid = p.oid
+      JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+      LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+     WHERE a.attnum > 0 AND NOT a.attisdropped
+  ),
+  connection_expected(name, type, modifier, required, def) AS (
+    VALUES ('id', 'pg_catalog.uuid'::pg_catalog.regtype::oid, -1, true, NULL::text),
+           ('base_url', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 2052, true, NULL),
+           ('token_secret_id', 'pg_catalog.uuid'::pg_catalog.regtype::oid, -1, true, NULL),
+           ('state', (SELECT oid FROM types WHERE typname = 'panel_connection_state' AND typtype = 'e'), -1, true, NULL),
+           ('panel_version', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 68, false, NULL),
+           ('capabilities', 'pg_catalog.jsonb'::pg_catalog.regtype::oid, -1, false, NULL),
+           ('trusted_ca', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 20004, false, NULL),
+           ('token_expires_at', 'pg_catalog.timestamptz'::pg_catalog.regtype::oid, 3, false, NULL),
+           ('last_checked_at', 'pg_catalog.timestamptz'::pg_catalog.regtype::oid, 3, false, NULL),
+           ('last_error_code', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 68, false, NULL),
+           ('last_error_message', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 504, false, NULL),
+           ('created_by_id', 'pg_catalog.uuid'::pg_catalog.regtype::oid, -1, false, NULL),
+           ('created_at', 'pg_catalog.timestamptz'::pg_catalog.regtype::oid, 3, true, 'CURRENT_TIMESTAMP'),
+           ('updated_at', 'pg_catalog.timestamptz'::pg_catalog.regtype::oid, 3, true, NULL),
+           ('binding_source', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 20, true, '''migration''::character varying')
+  ),
+  connection_constraints AS (
+    SELECT c.* FROM panel_connection p JOIN pg_catalog.pg_constraint c ON c.conrelid = p.oid
+  ),
+  connection_indexes AS (
+    SELECT r.relname, a.attname, i.indisprimary, i.indisunique, i.indexrelid,
+           (r.relam = (SELECT oid FROM pg_catalog.pg_am WHERE amname = 'btree' AND amtype = 'i')
+            AND i.indnkeyatts = 1 AND i.indnatts = 1 AND i.indisvalid AND i.indisready
+            AND i.indislive AND i.indimmediate AND NOT i.indisexclusion AND NOT i.indnullsnotdistinct
+            AND i.indoption[0] = 0 AND i.indcollation[0] = 0
+            AND o.opcname = 'uuid_ops' AND o.opcmethod = r.relam
+            AND o.opcnamespace = 'pg_catalog'::pg_catalog.regnamespace) AS valid
+      FROM panel_connection p JOIN pg_catalog.pg_index i ON i.indrelid = p.oid
+      JOIN pg_catalog.pg_class r ON r.oid = i.indexrelid
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = p.oid AND a.attnum = i.indkey[0]
+      JOIN pg_catalog.pg_opclass o ON o.oid = i.indclass[0]
+  ),
+  revision_columns AS (
+    SELECT * FROM connection_columns
+     WHERE name IN ('snapshot_read_revision', 'snapshot_applied_revision', 'snapshot_published_revision')
+  ),
   expected(name, type, modifier, required, def) AS (
     VALUES ('id', 'pg_catalog.varchar'::pg_catalog.regtype, 40, true, NULL::text),
            ('checksum', 'pg_catalog.varchar'::pg_catalog.regtype, 68, true, NULL),
@@ -259,6 +358,74 @@ const COORDINATOR = `/* acl: coordinator */
     (SELECT ARRAY(SELECT t.typname::text FROM types t WHERE t.typtype = 'e' ORDER BY t.typname))
       AS enums,
     EXISTS (SELECT 1 FROM launch) AS launch_column,
+    EXISTS (SELECT 1 FROM equality) AS equality_column,
+    (SELECT count(*)::int FROM revision_columns) AS revision_columns,
+    NOT EXISTS (
+      SELECT 1 FROM revision_columns r
+       WHERE r.atttypid <> 'pg_catalog.int8'::pg_catalog.regtype OR r.atttypmod <> -1
+          OR NOT r.attnotnull OR r.attidentity <> '' OR r.attgenerated <> '' OR r.atthasmissing
+          OR NOT r.default_collation OR r.def IS DISTINCT FROM '0'
+    ) AS revisions_valid,
+    (EXISTS (SELECT 1 FROM panel_connection)
+      AND (SELECT count(*) FROM connection_columns) = 15 + (SELECT count(*) FROM revision_columns)
+      AND NOT EXISTS (
+        SELECT 1 FROM connection_expected e LEFT JOIN connection_columns c USING (name)
+         WHERE c.name IS NULL OR c.atttypid IS DISTINCT FROM e.type OR c.atttypmod <> e.modifier
+            OR c.attnotnull <> e.required OR c.attidentity <> '' OR c.attgenerated <> ''
+            OR NOT c.default_collation OR c.def IS DISTINCT FROM e.def
+            OR (c.atthasmissing AND (c.name <> 'binding_source' OR c.missing_value IS DISTINCT FROM '{migration}'))
+      ) AND (SELECT count(*) FROM connection_constraints) = 3 AND NOT EXISTS (
+        SELECT 1 FROM connection_constraints c
+         WHERE c.connamespace <> (SELECT oid FROM scope) OR NOT c.convalidated
+            OR NOT c.conislocal OR c.coninhcount <> 0 OR c.conparentid <> 0
+            OR c.condeferrable OR c.condeferred
+      ) AND EXISTS (
+        SELECT 1 FROM connection_constraints c WHERE c.conname = 'panel_connections_pkey'
+           AND c.contype = 'p' AND c.connoinherit
+           AND c.conkey = ARRAY(SELECT a.attnum FROM connection_columns a WHERE a.name = 'id')
+           AND EXISTS (
+             SELECT 1 FROM connection_indexes i WHERE i.indexrelid = c.conindid
+                AND i.valid AND i.relname = c.conname AND i.attname = 'id'
+                AND i.indisprimary AND i.indisunique
+           )
+      ) AND EXISTS (
+        SELECT 1 FROM connection_constraints c
+         JOIN pg_catalog.pg_class s ON s.oid = c.confrelid
+         JOIN pg_catalog.pg_attribute a ON a.attrelid = s.oid AND a.attname = 'id'
+               AND a.attnum > 0 AND NOT a.attisdropped
+        WHERE c.conname = 'panel_connections_token_secret_id_fkey'
+          AND c.contype = 'f' AND c.connoinherit
+          AND c.confupdtype = 'c' AND c.confdeltype = 'r' AND c.confmatchtype = 's'
+          AND s.relname = 'secrets' AND s.relnamespace = (SELECT oid FROM scope) AND s.relkind = 'r'
+          AND c.conkey = ARRAY(SELECT a.attnum FROM connection_columns a WHERE a.name = 'token_secret_id')
+          AND c.confkey = ARRAY[a.attnum]
+      ) AND EXISTS (
+        SELECT 1 FROM connection_constraints c WHERE c.conname = 'panel_connections_binding_source_check'
+           AND c.contype = 'c' AND NOT c.connoinherit
+           AND c.conkey = ARRAY(SELECT a.attnum FROM connection_columns a WHERE a.name = 'binding_source')
+           AND pg_catalog.pg_get_expr(c.conbin, c.conrelid, false) =
+               '((binding_source)::text = ANY ((ARRAY[''confirmed''::character varying, ''migration''::character varying])::text[]))'
+      ) AND (SELECT count(*) FROM connection_indexes) = 2 AND EXISTS (
+        SELECT 1 FROM connection_indexes i WHERE i.relname = 'panel_connections_token_secret_id_idx'
+           AND i.valid AND i.attname = 'token_secret_id' AND NOT i.indisprimary AND NOT i.indisunique
+      )) AS panel_connection_shape,
+    ((SELECT count(*) FROM snapshot_columns WHERE name <> 'equal_observed_at') = 19
+      AND NOT EXISTS (
+        SELECT 1 FROM snapshot_expected e LEFT JOIN snapshot_columns c USING (name)
+         WHERE c.name IS NULL OR c.atttypid IS DISTINCT FROM e.type OR c.atttypmod <> e.modifier
+            OR c.attnotnull <> e.required OR c.attidentity <> '' OR c.attgenerated <> ''
+            OR c.def IS DISTINCT FROM e.def
+      ) AND NOT EXISTS (
+        SELECT 1 FROM equality c WHERE c.atttypid <> 'pg_catalog.timestamptz'::pg_catalog.regtype
+           OR c.atttypmod <> 3 OR c.attnotnull OR c.attidentity <> '' OR c.attgenerated <> ''
+           OR c.def IS NOT NULL OR c.atthasmissing
+      ) AND (SELECT count(*) FROM snapshot_constraints) = 1 AND EXISTS (
+        SELECT 1 FROM snapshot_constraints c WHERE c.conname = 'panel_snapshots_pkey'
+           AND c.contype = 'p' AND c.connamespace = (SELECT oid FROM scope)
+           AND c.convalidated AND c.conislocal AND c.coninhcount = 0 AND c.conparentid = 0
+           AND NOT c.condeferrable AND NOT c.condeferred
+           AND c.conkey = ARRAY(SELECT a.attnum FROM snapshot_columns a WHERE a.name = 'id')
+      )) AS snapshot_shape,
     ((SELECT count(*) FROM columns) = 8 AND NOT EXISTS (
       SELECT 1 FROM expected e LEFT JOIN columns c USING (name)
        WHERE c.name IS NULL OR c.atttypid <> e.type OR c.atttypmod <> e.modifier
@@ -497,12 +664,14 @@ function isSystemSchema(schema: string): boolean {
 }
 
 /** Refuse an unowned scope, an unsafe role or explicit defaults before Prisma creates anything. */
+export type ManagedMigrationLayout = 'pre_launch_attempts' | 'pre_snapshot_equality' | 'managed';
+
 export async function assertRuntimeMigrationScope(
   client: RuntimeAclClient,
   schema: string,
   role: string,
   phase: 'preflight' | 'bundled_preflight' | 'reconcile',
-): Promise<'empty' | 'pre_launch_attempts' | 'managed'> {
+): Promise<'empty' | ManagedMigrationLayout> {
   const names = [schema, role] as const;
   const admitted =
     phase === 'bundled_preflight'
@@ -524,6 +693,11 @@ export async function assertRuntimeMigrationScope(
     extra: boolean;
     enums: string[];
     launch_column: boolean;
+    equality_column: boolean;
+    revision_columns: number;
+    revisions_valid: boolean;
+    panel_connection_shape: boolean;
+    snapshot_shape: boolean;
     history_shape: boolean;
   }>(COORDINATOR, [schema]);
   const reject = () =>
@@ -536,11 +710,20 @@ export async function assertRuntimeMigrationScope(
   assertCatalog(inventory, 'managed');
   if (
     !scope.history_shape ||
+    !scope.snapshot_shape ||
+    !scope.revisions_valid ||
+    !scope.panel_connection_shape ||
+    scope.revision_columns !== (scope.equality_column ? 3 : 0) ||
     !sameNames(scope.enums, COORDINATOR_ENUMS) ||
-    (phase === 'reconcile' && !scope.launch_column)
+    (scope.equality_column && !scope.launch_column) ||
+    (phase === 'reconcile' && !scope.equality_column)
   )
     throw reject();
-  return scope.launch_column ? 'managed' : 'pre_launch_attempts';
+  return scope.equality_column
+    ? 'managed'
+    : scope.launch_column
+      ? 'pre_snapshot_equality'
+      : 'pre_launch_attempts';
 }
 
 function sameNames(actual: readonly string[], expected: readonly string[]): boolean {

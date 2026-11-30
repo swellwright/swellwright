@@ -60,7 +60,17 @@ function fixture() {
   ];
   const rules: typeof objects = [];
   let unsafeDefaults = false;
-  let coordinator = { extra: false, enums, launch_column: true, history_shape: true };
+  let coordinator = {
+    extra: false,
+    enums,
+    launch_column: true,
+    equality_column: true,
+    revision_columns: 3,
+    revisions_valid: true,
+    panel_connection_shape: true,
+    snapshot_shape: true,
+    history_shape: true,
+  };
   let reads = 0;
   const client = {
     query(text: string, values: unknown[] = []) {
@@ -113,7 +123,19 @@ it('accepts a genuinely empty scope only for preflight, and a complete owned cat
     await assertRuntimeMigrationScope(full.client, schema, role, 'reconcile'),
     'managed',
   );
-  full.coordinator({ launch_column: false });
+  full.coordinator({ equality_column: false, revision_columns: 0 });
+  assert.equal(
+    await assertRuntimeMigrationScope(full.client, schema, role, 'preflight'),
+    'pre_snapshot_equality',
+  );
+  await assert.rejects(assertRuntimeMigrationScope(full.client, schema, role, 'reconcile'), {
+    reason: 'unexpected_catalog',
+  });
+  full.coordinator({ launch_column: false, equality_column: true, revision_columns: 3 });
+  await assert.rejects(assertRuntimeMigrationScope(full.client, schema, role, 'preflight'), {
+    reason: 'unexpected_catalog',
+  });
+  full.coordinator({ equality_column: false, revision_columns: 0 });
   assert.equal(
     await assertRuntimeMigrationScope(full.client, schema, role, 'preflight'),
     'pre_launch_attempts',
@@ -121,6 +143,49 @@ it('accepts a genuinely empty scope only for preflight, and a complete owned cat
   await assert.rejects(assertRuntimeMigrationScope(full.client, schema, role, 'reconcile'), {
     reason: 'unexpected_catalog',
   });
+});
+
+it('refuses unexpected snapshot column shapes even if the history and marker layout look valid', async () => {
+  const f = fixture();
+  for (const equality_column of [true, false]) {
+    f.coordinator({
+      equality_column,
+      revision_columns: equality_column ? 3 : 0,
+      snapshot_shape: false,
+    });
+    await assert.rejects(assertRuntimeMigrationScope(f.client, schema, role, 'preflight'), {
+      reason: 'unexpected_catalog',
+    });
+  }
+});
+
+it('refuses mixed or drifted revision columns before Prisma', async () => {
+  for (const bad of [
+    { equality_column: true, revision_columns: 1, revisions_valid: true },
+    { equality_column: true, revision_columns: 2, revisions_valid: true },
+    { equality_column: false, revision_columns: 2, revisions_valid: true },
+    { equality_column: true, revision_columns: 3, revisions_valid: false },
+  ]) {
+    const f = fixture();
+    f.coordinator(bad);
+    await assert.rejects(assertRuntimeMigrationScope(f.client, schema, role, 'preflight'), {
+      reason: 'unexpected_catalog',
+    });
+  }
+});
+
+it('requires a trusted panel connection write target independently of the revision columns', async () => {
+  for (const layout of [
+    { launch_column: false, equality_column: false, revision_columns: 0 },
+    { launch_column: true, equality_column: false, revision_columns: 0 },
+    { launch_column: true, equality_column: true, revision_columns: 3 },
+  ]) {
+    const f = fixture();
+    f.coordinator({ ...layout, panel_connection_shape: false });
+    await assert.rejects(assertRuntimeMigrationScope(f.client, schema, role, 'preflight'), {
+      reason: 'unexpected_catalog',
+    });
+  }
 });
 
 it('allows a missing bundled runtime only for the read-only catalog check', async () => {
