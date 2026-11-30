@@ -126,6 +126,23 @@ function browserNotices(): Plugin {
         fileName: 'licenses/react-runtime-mit.txt',
         source: reactRuntime,
       });
+      const reactQuery = require.resolve('@tanstack/react-query/package.json');
+      const queryCore = createRequire(reactQuery).resolve('@tanstack/query-core/package.json');
+      const queryLicense = readFileSync(join(dirname(reactQuery), 'LICENSE'));
+      const coreLicense = readFileSync(join(dirname(queryCore), 'LICENSE'));
+      if (!queryLicense.toString('utf8').trim()) {
+        throw new Error('Required browser notice is empty: tanstack-query-mit.txt');
+      }
+      if (!queryLicense.equals(coreLicense)) {
+        throw new Error(
+          'The TanStack Query license texts differ; review their notices separately.',
+        );
+      }
+      this.emitFile({
+        type: 'asset',
+        fileName: 'licenses/tanstack-query-mit.txt',
+        source: queryLicense,
+      });
       const notices = [
         [join(monaco, 'LICENSE'), 'monaco-editor-mit.txt'],
         [join(monaco, 'ThirdPartyNotices.txt'), 'monaco-editor-third-party-notices.txt'],
