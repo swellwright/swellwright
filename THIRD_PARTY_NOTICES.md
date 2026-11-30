@@ -42,7 +42,9 @@ The Codicon font bundled by `monaco-editor` 0.56.0 is from [Microsoft Corporatio
 
 ## Icon sets of `react-icons` (MIT)
 
-The navigation and the header controls use a few glyphs from the Phosphor (`react-icons/pi`, MIT, Phosphor Icons) and Heroicons v1 (`react-icons/hi`, MIT, Refactoring UI Inc.) sets, as the Remnawave panel does, through the `react-icons` package (MIT). Only the imported icons are bundled.
+The navigation, the tables and the header controls use glyphs from the Phosphor (`react-icons/pi`, MIT, Phosphor Icons), Heroicons v1 (`react-icons/hi`, MIT, Refactoring UI Inc.) and Tabler Icons (`react-icons/tb`, MIT, Paweł Kuna) sets, as the Remnawave panel does, through the `react-icons` 5.7.0 package (MIT, kamijin_fanta). Only the imported icons are bundled, and a test keeps the application to these three sets.
+
+The web build ships the package's own `LICENSE` byte for byte as `dist/licenses/react-icons-mit.txt`. The package does not contain the licenses of the icon sets themselves, so `apps/web/licenses/heroicons-v1-mit.txt` and `apps/web/licenses/phosphor-icons-mit.txt` are the `LICENSE` files of [Heroicons at the commit `b6de579`](https://github.com/tailwindlabs/heroicons/blob/b6de5792d3d53ff81c71b1b8283463aad622e0e3/LICENSE) and of [Phosphor core at `2b75f3a`](https://github.com/phosphor-icons/core/blob/2b75f3ad12b420c9504ef05df8d2564a28f8500e/LICENSE), the commits that [react-icons 5.7.0 builds from](https://github.com/react-icons/react-icons/blob/v5.7.0/packages/react-icons/src/icons/index.ts), and are copied to `dist/licenses/` unchanged. The Tabler set at its commit `6d128ed` has the text that `dist/licenses/tabler-icons-react-mit.txt` already carries.
 
 ## Remnawave panel frontend (AGPL-3.0-only)
 

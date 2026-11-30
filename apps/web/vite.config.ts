@@ -148,6 +148,12 @@ function browserNotices(): Plugin {
         [join(monaco, 'ThirdPartyNotices.txt'), 'monaco-editor-third-party-notices.txt'],
         [join(transitions, 'LICENSE'), 'react-transition-group-bsd-3-clause.txt'],
         [join(root, 'node_modules/@tabler/icons-react/LICENSE'), 'tabler-icons-react-mit.txt'],
+        [join(root, 'node_modules/react-icons/LICENSE'), 'react-icons-mit.txt'],
+        // react-icons 5.7.0 bundles Heroicons v1 (hi) and Phosphor (pi) from the upstream commits named in
+        // its generator; their license texts are not in the package. The Tabler set (tb) has the same text
+        // as tabler-icons-react-mit.txt.
+        [join(root, 'licenses/heroicons-v1-mit.txt'), 'heroicons-v1-mit.txt'],
+        [join(root, 'licenses/phosphor-icons-mit.txt'), 'phosphor-icons-mit.txt'],
       ] as const;
       for (const [input, name] of notices) {
         const source = readFileSync(input);
