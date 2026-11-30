@@ -73,6 +73,8 @@ The script editor and the command box of the console are Monaco, as the code edi
 
 - `monaco-editor` 0.56.0 (MIT, Copyright (c) Microsoft Corporation), with `dompurify` (MPL-2.0 OR Apache-2.0, Cure53 and contributors; the newest 3.4.18 by an override, because Monaco pins 3.4.8, which has advisories) and `marked` 14.0.0 (MIT, Christopher Jeffrey and contributors). Its own third-party notices ship in the package (`ThirdPartyNotices.txt`).
 - `@monaco-editor/react` 4.7.0 and `@monaco-editor/loader` 1.7.0 (MIT, Suren Atoyan), `state-local` 1.0.7 (MIT, Suren Atoyan): the React wrapper and its loader, which is told to use the bundled Monaco and never loads the one from the CDN.
+
+The web build copies Monaco's MIT license and upstream `ThirdPartyNotices.txt` to `dist/licenses/`. The upstream notice covers the whole Monaco package, not just the modules selected by this application. The same directory includes the BSD 3-Clause license of `react-transition-group` 4.4.5, included through `@mantine/notifications` (React Community and Facebook, Inc.).
 - The editor's dark theme and options are adapted from the panel's `src/shared/constants/monaco-theme/*` (AGPL-3.0-only) in `apps/web/src/commands/monaco-theme.ts` and its setup from `src/shared/utils/setup-monaco/setup-monaco.ts` in `monaco-setup.ts`; the bar of selected rows of the servers table from `src/features/dashboard/hosts/multi-select-hosts/multi-select-hosts.feature.tsx`.
 
 ## SSH layer (`packages/ssh`)
