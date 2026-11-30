@@ -25,3 +25,6 @@ registry
 plugins
 scripts
 **/*.md
+# The one Markdown file the image carries: the root third-party notices (copied to /app). Root-relative, so no other
+# THIRD_PARTY_NOTICES.md and no other Markdown file comes back into the context.
+!THIRD_PARTY_NOTICES.md

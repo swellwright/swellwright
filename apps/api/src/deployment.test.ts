@@ -4,7 +4,15 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -96,6 +104,126 @@ describe('the container image', () => {
       [],
       `the image copies packages that the server does not use: ${extra.join(', ')}`,
     );
+  });
+});
+
+/** The text of the CI step of the image job that checks the notice bytes in the running image. */
+function imageStepText(): string {
+  const ci = read('.github/workflows/ci.yml');
+  const start = ci.indexOf('- name: Verify selected web notice bytes in the running image');
+  assert.notEqual(start, -1);
+  const next = ci.indexOf('\n      - name:', start + 1);
+  return ci.slice(start, next === -1 ? undefined : next);
+}
+
+/**
+ * The policy of the build-context rules for the root legal documents, over the active lines of a `.dockerignore`
+ * (text in, a list of violations out). It is a plain check of the written rules, not a simulation of Docker's matcher:
+ * after the broad Markdown exclusion the only active line is the root-relative exception for the notices, and nothing
+ * mentions `LICENSE` (no Markdown extension, so it is never excluded) or excludes everything.
+ */
+function dockerignoreViolations(text: string): string[] {
+  const active = text
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line !== '' && !line.startsWith('#'));
+  const violations: string[] = [];
+  const markdown = active.indexOf('**/*.md');
+  if (markdown === -1) {
+    violations.push('the broad Markdown exclusion is missing');
+  } else if (active.slice(markdown + 1).join('\n') !== '!THIRD_PARTY_NOTICES.md') {
+    violations.push(
+      'after the Markdown exclusion the only active line must be !THIRD_PARTY_NOTICES.md',
+    );
+  }
+  if (active.some((line) => /LICENSE/iu.test(line))) {
+    violations.push('LICENSE needs no rule: it is not Markdown');
+  }
+  if (active.some((line) => ['*', '**', '**/*', '/*'].includes(line))) {
+    violations.push('a catch-all exclusion would hide the root documents');
+  }
+  return violations;
+}
+
+describe('the legal documents of the repository root in the image', () => {
+  const dockerfile = read('Dockerfile');
+  const runtime = dockerfile.slice(dockerfile.indexOf('FROM base AS runtime'));
+  const ignoreFile = read('.dockerignore');
+
+  // Layer: the written build-context rules (text policy; the Docker build in CI is the only proof of a real context).
+  it('has exactly the one narrow exception after the broad Markdown exclusion', () => {
+    assert.deepEqual(dockerignoreViolations(ignoreFile), []);
+  });
+
+  // Layer: the same policy on inert inputs. Each variant is the real file with one change.
+  it('rejects any other exception, a missing exception, a LICENSE rule or a catch-all', () => {
+    for (const extra of [
+      '!packages/engine/README.md',
+      '!README.md',
+      '!/README.md',
+      '!docs/**',
+      '!**/*.md',
+      '!apps/web/THIRD_PARTY_NOTICES.md',
+    ]) {
+      assert.notDeepEqual(
+        dockerignoreViolations(`${ignoreFile.trimEnd()}\n${extra}\n`),
+        [],
+        `${extra} must be refused`,
+      );
+    }
+    assert.notDeepEqual(
+      dockerignoreViolations(ignoreFile.replace('!THIRD_PARTY_NOTICES.md\n', '')),
+      [],
+    );
+    assert.notDeepEqual(
+      dockerignoreViolations(ignoreFile.replace('**/*.md\n', '').replace(/^!THIRD.*\n/mu, '')),
+      [],
+    );
+    assert.notDeepEqual(dockerignoreViolations(`${ignoreFile.trimEnd()}\nLICENSE\n`), []);
+    assert.notDeepEqual(dockerignoreViolations(`${ignoreFile.trimEnd()}\n!LICENSE\n`), []);
+    assert.notDeepEqual(dockerignoreViolations(`${ignoreFile.trimEnd()}\n**\n`), []);
+    // The exception placed before the exclusion would be overridden by it.
+    assert.notDeepEqual(
+      dockerignoreViolations(
+        ignoreFile
+          .replace(/^!THIRD.*\n/mu, '')
+          .replace('**/*.md\n', '!THIRD_PARTY_NOTICES.md\n**/*.md\n'),
+      ),
+      [],
+    );
+  });
+
+  // Layer: the Dockerfile recipe, read as text (not a built image).
+  it('copies exactly those two files from the context into /app of the runtime stage', () => {
+    const copies = [...runtime.matchAll(/^COPY (?!--from)(.+)$/gmu)].map((match) => match[1] ?? '');
+    const legal = copies.filter((args) => /\b(?:LICENSE|THIRD_PARTY_NOTICES\.md)\b/u.test(args));
+    assert.deepEqual(legal, ['--chmod=0444 LICENSE THIRD_PARTY_NOTICES.md ./']);
+    assert.match(runtime, /^WORKDIR \/app$/mu);
+    // Before the switch to the unprivileged user, so that the files are owned and readable like the rest of /app.
+    assert.ok(
+      runtime.indexOf('COPY --chmod=0444 LICENSE THIRD_PARTY_NOTICES.md ./') <
+        runtime.indexOf('USER node'),
+    );
+  });
+
+  // Layer: the CI step, read as text (it runs only in the image job).
+  it('is checked by the existing image step with the hashes of the same checkout', () => {
+    const step = imageStepText();
+    // The selected web notice check is unchanged.
+    assert.match(step, /apps\/web\/scripts\/check-image-notices\.mjs\)"/u);
+    assert.match(step, /'image-notices: 7\/7'/u);
+    // The new check: the hashes come from the checkout being built, not from a pinned expectation.
+    assert.match(step, /sha256sum < LICENSE/u);
+    assert.match(step, /sha256sum < THIRD_PARTY_NOTICES\.md/u);
+    assert.match(
+      step,
+      /timeout 30s docker compose exec -T swellwright env -i \\\n\s+\/usr\/local\/bin\/node --input-type=module - \/app "\$license_sha" "\$notices_sha" < apps\/web\/scripts\/check-image-root-notices\.mjs\)"/u,
+    );
+    assert.match(step, /'image-root-notices: 2\/2'/u);
+    // No pipeline after the hashing: its exit status would be masked (the shell fixture below proves the behavior).
+    assert.doesNotMatch(step, /sha256sum[^\n]*\|/u);
+    assert.doesNotMatch(step, /sha256sum[^\n]*\b[0-9a-f]{64}\b/u);
+    assert.doesNotMatch(step, /[^\w][0-9a-f]{64}[^\w]/u);
   });
 });
 
@@ -335,6 +463,101 @@ function operatorFixture(stub: string) {
   };
   return { records, run, cleanup };
 }
+
+// Layer: the real `run:` block of the image step, executed in a real shell. `sha256sum`, `docker` and `timeout` are
+// stand-ins in a temporary directory: no container, no network, no Docker.
+describe(
+  'the image step for the root notices (real shell, stand-in commands)',
+  {
+    skip: shell === undefined,
+  },
+  () => {
+    const licenseHash = 'a'.repeat(64);
+    const noticesHash = 'b'.repeat(64);
+
+    function runStep(failShaAt: number | undefined) {
+      assert.ok(shell);
+      const work = mkdtempSync(join(tmpdir(), 'sw-image-step-'));
+      try {
+        mkdirSync(join(work, 'records'));
+        mkdirSync(join(work, 'apps/web/scripts'), { recursive: true });
+        for (const file of [
+          'LICENSE',
+          'THIRD_PARTY_NOTICES.md',
+          'apps/web/scripts/check-image-notices.mjs',
+          'apps/web/scripts/check-image-root-notices.mjs',
+        ]) {
+          writeFileSync(join(work, file), 'inert\n');
+        }
+        // The k-th call prints a valid "<hash>  -" line; the call number `failShaAt` then exits 42 anyway.
+        const stubs: Record<string, string> = {
+          sha256sum: [
+            'n=$(cat records/sha-calls 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > records/sha-calls',
+            'cat > /dev/null',
+            `if [ "$n" = 1 ]; then printf '%s  -\\n' ${licenseHash}; else printf '%s  -\\n' ${noticesHash}; fi`,
+            'if [ "$n" = "${STUB_SHA_FAIL_AT:-0}" ]; then exit 42; fi',
+          ].join('\n'),
+          timeout: 'shift\nexec "$@"',
+          docker: [
+            'case " $* " in',
+            "  *' /app/web/licenses '*) echo 'image-notices: 7/7' ;;",
+            "  *) printf '%s\\n' \"$*\" >> records/root-calls; echo 'image-root-notices: 2/2' ;;",
+            'esac',
+          ].join('\n'),
+        };
+        for (const [name, body] of Object.entries(stubs)) {
+          writeFileSync(join(work, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+        }
+        const marker = '        run: |\n';
+        const step = imageStepText();
+        const script = step
+          .slice(step.indexOf(marker) + marker.length)
+          .split('\n')
+          .map((line) => (line.startsWith('          ') ? line.slice(10) : line))
+          .join('\n');
+        writeFileSync(join(work, 'step.sh'), script);
+        const result = spawnSync(shell.shell, ['-e', './step.sh'], {
+          cwd: work,
+          env: {
+            PATH: [work, ...shell.extraPath, '/usr/bin', '/bin'].join(delimiter),
+            ...(failShaAt === undefined ? {} : { STUB_SHA_FAIL_AT: String(failShaAt) }),
+            ...(process.env['SystemRoot'] === undefined
+              ? {}
+              : { SystemRoot: process.env['SystemRoot'] }),
+          },
+          encoding: 'utf8',
+          timeout: 10_000,
+        });
+        const rootCalls = join(work, 'records/root-calls');
+        return {
+          result,
+          rootCalls: existsSync(rootCalls) ? readFileSync(rootCalls, 'utf8') : '',
+        };
+      } finally {
+        rmSync(work, { recursive: true, force: true });
+      }
+    }
+
+    it('passes the hashes of the checkout to the verifier and prints both markers', () => {
+      const { result, rootCalls } = runStep(undefined);
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stdout, /^image-notices: 7\/7$/mu);
+      assert.match(result.stdout, /^image-root-notices: 2\/2$/mu);
+      assert.ok(rootCalls.includes(`- /app ${licenseHash} ${noticesHash}`), rootCalls);
+    });
+
+    for (const call of [1, 2]) {
+      it(`fails closed when hashing call ${String(call)} prints a valid line but exits 42`, () => {
+        const { result, rootCalls } = runStep(call);
+        assert.ifError(result.error);
+        assert.equal(result.status, 42, result.stderr);
+        assert.doesNotMatch(result.stdout, /image-root-notices/u);
+        assert.equal(rootCalls, '', 'the verifier is never run after a failed hashing');
+      });
+    }
+  },
+);
 
 describe('Compose operator scripts', { skip: shell === undefined }, () => {
   for (const scenario of [
