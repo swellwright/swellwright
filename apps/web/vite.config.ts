@@ -93,6 +93,29 @@ function fontNotices(): Plugin {
   };
 }
 
+/**
+ * Reads `file` from the installed package `name` that owns the resolved module `entry`.
+ * Some of these packages do not export their package.json, so the manifest is found by
+ * walking up from the entry, never by relying on the pnpm store layout.
+ */
+function readPackageLicense(entry: string | undefined, name: string | undefined, file: string) {
+  if (!entry || !name) throw new Error('Missing package entry for a required browser notice');
+  let directory = dirname(entry);
+  for (let depth = 0; depth < 8; depth += 1) {
+    let owner: string | undefined;
+    try {
+      owner = (
+        JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8')) as { name?: string }
+      ).name;
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause;
+    }
+    if (owner === name) return readFileSync(join(directory, file));
+    directory = dirname(directory);
+  }
+  throw new Error(`Cannot find the ${name} package above ${entry}: ${file} is required`);
+}
+
 function browserNotices(): Plugin {
   let root: string;
   return {
@@ -165,6 +188,39 @@ function browserNotices(): Plugin {
         type: 'asset',
         fileName: 'licenses/mantine-mit.txt',
         source: mantineLicense,
+      });
+      // motion imports framer-motion, which imports motion-dom and motion-utils; motion-dom
+      // imports motion-utils as well. Follow that chain from the real importer and ship the
+      // shared text only when all four copies (motion-utils by both paths) are identical.
+      const motionEntry = require.resolve('motion/react');
+      const frameEntry = createRequire(motionEntry).resolve('framer-motion');
+      const domEntry = createRequire(frameEntry).resolve('motion-dom');
+      const motionLicenses = [
+        [motionEntry, 'motion'],
+        [domEntry, 'motion-dom'],
+        [createRequire(frameEntry).resolve('motion-utils'), 'motion-utils'],
+        [createRequire(domEntry).resolve('motion-utils'), 'motion-utils'],
+      ].map(([entry, name]) => readPackageLicense(entry, name, 'LICENSE.md'));
+      const motionLicense = motionLicenses[0];
+      if (!motionLicense?.toString('utf8').trim()) {
+        throw new Error('Required browser notice is empty: motion-mit.txt');
+      }
+      if (motionLicenses.some((text) => !motionLicense.equals(text))) {
+        throw new Error('The Motion license texts differ; review their notices separately.');
+      }
+      this.emitFile({
+        type: 'asset',
+        fileName: 'licenses/motion-mit.txt',
+        source: motionLicense,
+      });
+      const frameLicense = readPackageLicense(frameEntry, 'framer-motion', 'LICENSE.md');
+      if (!frameLicense.toString('utf8').trim()) {
+        throw new Error('Required browser notice is empty: framer-motion-mit.txt');
+      }
+      this.emitFile({
+        type: 'asset',
+        fileName: 'licenses/framer-motion-mit.txt',
+        source: frameLicense,
       });
       const notices = [
         [join(monaco, 'LICENSE'), 'monaco-editor-mit.txt'],
