@@ -114,6 +114,7 @@ function browserNotices(): Plugin {
         [join(monaco, 'LICENSE'), 'monaco-editor-mit.txt'],
         [join(monaco, 'ThirdPartyNotices.txt'), 'monaco-editor-third-party-notices.txt'],
         [join(transitions, 'LICENSE'), 'react-transition-group-bsd-3-clause.txt'],
+        [join(root, 'node_modules/@tabler/icons-react/LICENSE'), 'tabler-icons-react-mit.txt'],
       ] as const;
       for (const [input, name] of notices) {
         const source = readFileSync(input);
