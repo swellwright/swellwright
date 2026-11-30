@@ -69,7 +69,7 @@ The console uses the libraries the Remnawave panel renders its tables, entrances
 - `@kastov/mantine-datatable` 9.3.4 (MIT, Ionut-Cristian Florescu, a Mantine data table): the page-level lists, as the panel's Hosts and Nodes (the Servers page). It imports only `@mantine/core`, `@mantine/hooks`, `clsx` and React. Its cells, filters, controls and sort helper are adapted from the panel's `src/shared/ui/datatable` in `packages/ui/src/datatable.tsx`.
 - `react-country-flag` 3.1.0 (MIT, Dan Alloway): the flag of a country in its emoji mode, as in the panel's Nodes table (`packages/ui/src/country-flag.tsx`). Its picture mode loads images from a CDN and is not used.
 - `@mantine/code-highlight` 9.5.2 (MIT, Mantine): the details of the 500 page.
-- `@mantine/dates` 9.5.2, `dayjs` 1.11.23 and `clsx` 2.1.1 (MIT): peers of the table package; `dayjs` (MIT, iamkun) also formats the dates of the console, as in the panel.
+- `@mantine/dates` 9.5.2, `dayjs` 1.11.23 and `clsx` 2.1.1 (MIT): peers of the table package; `dayjs` (MIT, iamkun) also formats the dates of the console, as in the panel. The web build ships its original license at `licenses/dayjs-mit.txt`.
 
 ## Browser runtime (MIT)
 

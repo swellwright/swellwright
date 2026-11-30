@@ -56,6 +56,13 @@ it('ships the full MIT text for React Query and its Query Core dependency', () =
   }
 });
 
+it('ships the original MIT license for the bundled Day.js runtime', () => {
+  const source = readFileSync(join(web, 'node_modules/dayjs/LICENSE'));
+  assert.match(source.toString('utf8'), /^MIT License\r?\n/u);
+  assert.match(source.toString('utf8'), /^Copyright \(c\) 2018-present, iamkun\r?$/mu);
+  assert.deepEqual(readFileSync(join(notices, 'dayjs-mit.txt')), source);
+});
+
 it('ships the shared original MIT text for the eight bundled Mantine packages', () => {
   const shipped = readFileSync(join(notices, 'mantine-mit.txt'));
   const direct = [
