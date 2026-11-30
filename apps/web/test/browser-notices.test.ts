@@ -32,3 +32,16 @@ it('ships the complete MIT license for the Tabler React icons', () => {
   assert.match(source.toString('utf8'), /^MIT License/u);
   assert.deepEqual(readFileSync(join(notices, 'tabler-icons-react-mit.txt')), source);
 });
+
+it('ships the full shared MIT text for React, React DOM and its Scheduler dependency', () => {
+  const fromReactDom = createRequire(require.resolve('react-dom'));
+  const scheduler = dirname(fromReactDom.resolve('scheduler/package.json'));
+  const output = readFileSync(join(notices, 'react-runtime-mit.txt'));
+  for (const input of [
+    join(web, 'node_modules/react/LICENSE'),
+    join(web, 'node_modules/react-dom/LICENSE'),
+    join(scheduler, 'LICENSE'),
+  ]) {
+    assert.deepEqual(output, readFileSync(input), input);
+  }
+});
