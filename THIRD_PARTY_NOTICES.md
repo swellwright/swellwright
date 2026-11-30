@@ -82,6 +82,12 @@ The bundle also includes `@tanstack/react-query` and its `@tanstack/query-core`
 dependency (both 5.107.1). The build checks that their installed MIT texts match
 and ships the complete text in `dist/licenses/tanstack-query-mit.txt`.
 
+The build also ships `dist/licenses/mantine-mit.txt` for the bundled Mantine
+9.5.2 packages: `@mantine/code-highlight`, `@mantine/core`, `@mantine/dates`,
+`@mantine/hooks`, `@mantine/modals`, `@mantine/notifications`, `@mantine/nprogress`,
+and `@mantine/store`. It checks that all seven direct packages and the store
+resolved by each of its two importers carry the same complete MIT text.
+
 ## Code editor (MIT)
 
 The script editor and the command box of the console are Monaco, as the code editors of the Remnawave panel (ADR 0038). They are ordinary dependencies at the versions the panel pins, bundled with the console (nothing is fetched from a CDN):

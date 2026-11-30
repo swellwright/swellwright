@@ -143,6 +143,29 @@ function browserNotices(): Plugin {
         fileName: 'licenses/tanstack-query-mit.txt',
         source: queryLicense,
       });
+      const mantineLicense = readFileSync(join(root, 'node_modules/@mantine/core/LICENSE'));
+      const nprogressRequire = createRequire(require.resolve('@mantine/nprogress'));
+      // The pinned store exports its cjs/index.cjs entry, not package.json.
+      // Resolve it from both importers in case they get different installed copies.
+      const mantineLicenses = [
+        ...['code-highlight', 'dates', 'hooks', 'modals', 'notifications', 'nprogress'].map(
+          (name) => join(root, 'node_modules', '@mantine', name, 'LICENSE'),
+        ),
+        ...[notificationsRequire, nprogressRequire].map((importer) =>
+          join(dirname(importer.resolve('@mantine/store')), '..', 'LICENSE'),
+        ),
+      ];
+      if (!mantineLicense.toString('utf8').trim()) {
+        throw new Error('Required browser notice is empty: mantine-mit.txt');
+      }
+      if (mantineLicenses.some((input) => !mantineLicense.equals(readFileSync(input)))) {
+        throw new Error('The Mantine license texts differ; review their notices separately.');
+      }
+      this.emitFile({
+        type: 'asset',
+        fileName: 'licenses/mantine-mit.txt',
+        source: mantineLicense,
+      });
       const notices = [
         [join(monaco, 'LICENSE'), 'monaco-editor-mit.txt'],
         [join(monaco, 'ThirdPartyNotices.txt'), 'monaco-editor-third-party-notices.txt'],
