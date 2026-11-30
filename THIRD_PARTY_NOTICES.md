@@ -76,6 +76,10 @@ The web build includes `react` 19.2.8, `react-dom` 19.2.8 and React DOM's
 the build checks that they match and ships the complete text in
 `dist/licenses/react-runtime-mit.txt`.
 
+The bundle also includes `@tanstack/react-query` and its `@tanstack/query-core`
+dependency (both 5.107.1). The build checks that their installed MIT texts match
+and ships the complete text in `dist/licenses/tanstack-query-mit.txt`.
+
 ## Code editor (MIT)
 
 The script editor and the command box of the console are Monaco, as the code editors of the Remnawave panel (ADR 0038). They are ordinary dependencies at the versions the panel pins, bundled with the console (nothing is fetched from a CDN):

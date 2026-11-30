@@ -45,3 +45,12 @@ it('ships the full shared MIT text for React, React DOM and its Scheduler depend
     assert.deepEqual(output, readFileSync(input), input);
   }
 });
+
+it('ships the full MIT text for React Query and its Query Core dependency', () => {
+  const reactQuery = require.resolve('@tanstack/react-query/package.json');
+  const queryCore = createRequire(reactQuery).resolve('@tanstack/query-core/package.json');
+  const output = readFileSync(join(notices, 'tanstack-query-mit.txt'));
+  for (const manifest of [reactQuery, queryCore]) {
+    assert.deepEqual(output, readFileSync(join(dirname(manifest), 'LICENSE')));
+  }
+});
