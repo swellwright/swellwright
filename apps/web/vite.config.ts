@@ -110,6 +110,22 @@ function browserNotices(): Plugin {
         notificationsRequire.resolve('react-transition-group/package.json'),
       );
       const monaco = join(root, 'node_modules', 'monaco-editor');
+      const reactRuntime = readFileSync(join(root, 'node_modules/react/LICENSE'));
+      const fromReactDom = createRequire(require.resolve('react-dom'));
+      const scheduler = dirname(fromReactDom.resolve('scheduler/package.json'));
+      const reactDomLicense = readFileSync(join(root, 'node_modules/react-dom/LICENSE'));
+      const schedulerLicense = readFileSync(join(scheduler, 'LICENSE'));
+      if (!reactRuntime.toString('utf8').trim()) {
+        throw new Error('Required browser notice is empty: react-runtime-mit.txt');
+      }
+      if (!reactRuntime.equals(reactDomLicense) || !reactRuntime.equals(schedulerLicense)) {
+        throw new Error('The React runtime license texts differ; review their notices separately.');
+      }
+      this.emitFile({
+        type: 'asset',
+        fileName: 'licenses/react-runtime-mit.txt',
+        source: reactRuntime,
+      });
       const notices = [
         [join(monaco, 'LICENSE'), 'monaco-editor-mit.txt'],
         [join(monaco, 'ThirdPartyNotices.txt'), 'monaco-editor-third-party-notices.txt'],

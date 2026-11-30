@@ -69,6 +69,13 @@ The console uses the libraries the Remnawave panel renders its tables, entrances
 - `@mantine/code-highlight` 9.5.2 (MIT, Mantine): the details of the 500 page.
 - `@mantine/dates` 9.5.2, `dayjs` 1.11.23 and `clsx` 2.1.1 (MIT): peers of the table package; `dayjs` (MIT, iamkun) also formats the dates of the console, as in the panel.
 
+## Browser runtime (MIT)
+
+The web build includes `react` 19.2.8, `react-dom` 19.2.8 and React DOM's
+`scheduler` 0.27.0 dependency. Their installed MIT license texts are identical;
+the build checks that they match and ships the complete text in
+`dist/licenses/react-runtime-mit.txt`.
+
 ## Code editor (MIT)
 
 The script editor and the command box of the console are Monaco, as the code editors of the Remnawave panel (ADR 0038). They are ordinary dependencies at the versions the panel pins, bundled with the console (nothing is fetched from a CDN):
