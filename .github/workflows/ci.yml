@@ -357,6 +357,21 @@ jobs:
             exit 1
           fi
           printf '%s\n' "$result"
+          # The two root legal documents: the reference hashes come from this checkout (the one that was built),
+          # so a legitimate change to the documents needs no edit here. Same container, same empty environment.
+          # Capture first (no pipeline: a failing sha256sum must stop the step even if it printed a line), then cut
+          # the hash off the "<hash>  -" line.
+          license_sum="$(sha256sum < LICENSE)"
+          notices_sum="$(sha256sum < THIRD_PARTY_NOTICES.md)"
+          license_sha="${license_sum%% *}"
+          notices_sha="${notices_sum%% *}"
+          root_result="$(timeout 30s docker compose exec -T swellwright env -i \
+            /usr/local/bin/node --input-type=module - /app "$license_sha" "$notices_sha" < apps/web/scripts/check-image-root-notices.mjs)"
+          if [ "$root_result" != 'image-root-notices: 2/2' ]; then
+            echo 'The image root notice checker did not confirm both documents.' >&2
+            exit 1
+          fi
+          printf '%s\n' "$root_result"
       - name: Stop and remove the stack
         if: always()
         run: |

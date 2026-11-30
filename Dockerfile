@@ -117,6 +117,9 @@ COPY --from=build /app/packages/ssh/dist ./packages/ssh/dist
 # when it starts; `node apps/api/dist/admin.js artifacts` does the same from outside.
 COPY --from=build /app/artifacts ./artifacts
 COPY --from=build /app/apps/web/dist ./web
+# The legal documents of the repository root travel with the image, exactly as they are in the build context
+# (read-only for everyone, owned by root like the rest of /app; the image CI compares their bytes).
+COPY --chmod=0444 LICENSE THIRD_PARTY_NOTICES.md ./
 USER node
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
