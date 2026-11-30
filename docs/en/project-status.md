@@ -32,16 +32,25 @@ historical records remain readable under existing access controls.
 The [PostgreSQL role split](../adr/0052-postgresql-owner-and-runtime-roles.md) keeps the
 owner out of the API and admits a separate runtime login on startup. The
 [Compose runbook](../../deploy/compose/README.md) is the source for first launch,
-maintenance, and restore. A disposable fresh launch was verified; full restricted
-API, existing-volume upgrade, and logical restore acceptance remain separate gates.
+maintenance, and restore. PR #86 merged as `9008acc` after all 14 CI checks passed
+on `817cb76`. On a separate disposable Linux setup with PostgreSQL 17 and Valkey,
+the full API suite passed under the restricted runtime role (1,409/1,409, no
+skips or TODOs). Disposable tests of the shipped Compose setup verified a fresh
+launch, a cutover from a populated owner-only deployment that preserved the
+original volume, and logical backup and restore into a new volume with verification
+of the pre-cutover audit checkpoint. Physical restore and direct TLS to an
+external PostgreSQL server were not tested. This was not a production deployment
+or acceptance of phase 4.
 
 ## Before phase 4
 
 1. The engine core is decided: [ADR 0048](../adr/0048-engine-core.md), accepted on
    2026-11-25 (runs and locks in PostgreSQL only, a lease with a fence token, and the loop
-   in the API process because the vault key lives there). Still open: policies P-001
-   through P-016 get an ADR of their own before any code enforces approvals. Follow-ups
-   also include operator access to `panel:console`, restricted SSH admin keys, snapshot
+   in the API process because the vault key lives there). [ADR 0054](../adr/0054-m4-policy-admission-and-recovery.md)
+   records the accepted design for policies P-001 through P-016, action admission,
+   recovery after an uncertain effect, and rollback limits. Enforcement and acceptance
+   tests are still pending. Follow-ups also include operator access to `panel:console`,
+   restricted SSH admin keys, snapshot
    retention and how a separate worker process would get secrets. Built so far: the pure
    core in `packages/engine`: the state tables of a run and of a step (the run diagram in
    `docs/en/architecture.md` is checked against the table by a test), resource locks in one
