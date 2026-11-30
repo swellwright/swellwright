@@ -56,6 +56,28 @@ it('ships the full MIT text for React Query and its Query Core dependency', () =
   }
 });
 
+it('ships the shared original MIT text for the eight bundled Mantine packages', () => {
+  const shipped = readFileSync(join(notices, 'mantine-mit.txt'));
+  const direct = [
+    '@mantine/code-highlight',
+    '@mantine/core',
+    '@mantine/dates',
+    '@mantine/hooks',
+    '@mantine/modals',
+    '@mantine/notifications',
+    '@mantine/nprogress',
+  ];
+  assert.match(shipped.toString('utf8'), /^MIT License/u);
+  for (const name of direct) {
+    assert.deepEqual(shipped, readFileSync(join(web, 'node_modules', name, 'LICENSE')), name);
+  }
+  for (const owner of ['@mantine/notifications', '@mantine/nprogress']) {
+    const dependency = createRequire(require.resolve(owner));
+    const store = dirname(dirname(dependency.resolve('@mantine/store')));
+    assert.deepEqual(shipped, readFileSync(join(store, 'LICENSE')), `${owner} -> @mantine/store`);
+  }
+});
+
 it('ships the react-icons package license without altering its bytes', () => {
   const source = readFileSync(join(web, 'node_modules/react-icons/LICENSE'));
   assert.match(source.toString('utf8'), /^Copyright 2018 kamijin_fanta/u);
