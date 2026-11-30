@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { it } from 'node:test';
@@ -53,4 +54,37 @@ it('ships the full MIT text for React Query and its Query Core dependency', () =
   for (const manifest of [reactQuery, queryCore]) {
     assert.deepEqual(output, readFileSync(join(dirname(manifest), 'LICENSE')));
   }
+});
+
+it('ships the react-icons package license without altering its bytes', () => {
+  const source = readFileSync(join(web, 'node_modules/react-icons/LICENSE'));
+  assert.match(source.toString('utf8'), /^Copyright 2018 kamijin_fanta/u);
+  assert.deepEqual(readFileSync(join(notices, 'react-icons-mit.txt')), source);
+});
+
+it('ships the upstream MIT texts of the Heroicons and Phosphor sets pinned by react-icons 5.7.0', () => {
+  for (const [name, digest] of [
+    ['heroicons-v1-mit.txt', '75523ddd65d9620bea09f84e89d0c373b4205a3708b8a1e9f9598a5438a3e641'],
+    ['phosphor-icons-mit.txt', 'b5b1f1da112d18ea2147decfd48ddc1bf2b5aeb6c265381579340e95b15a2bb2'],
+  ] as const) {
+    const shipped = readFileSync(join(notices, name));
+    assert.equal(createHash('sha256').update(shipped).digest('hex'), digest, name);
+    assert.deepEqual(shipped, readFileSync(join(web, 'licenses', name)), name);
+  }
+});
+
+it('keeps the application on the react-icons sets whose licenses are shipped', () => {
+  // A new set needs its own upstream license and attribution before it may be bundled.
+  const found = new Set<string>();
+  for (const root of [join(web, 'src'), join(web, '../../packages/ui/src')]) {
+    for (const entry of readdirSync(root, { recursive: true, withFileTypes: true })) {
+      if (!entry.isFile() || !/\.[cm]?[jt]sx?$/u.test(entry.name)) continue;
+      const text = readFileSync(join(entry.parentPath, entry.name), 'utf8');
+      for (const [, iconSet] of text.matchAll(/['"]react-icons\/([a-z0-9]+)['"]/gu)) {
+        assert.ok(iconSet);
+        found.add(iconSet);
+      }
+    }
+  }
+  assert.deepEqual([...found].sort(), ['hi', 'pi', 'tb']);
 });
