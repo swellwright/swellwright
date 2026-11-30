@@ -826,6 +826,11 @@ model PanelConnection {
   /// `confirmed`: saved by a person who manages secrets. `migration`: carried over by the upgrade that made the saved
   /// connection the approved destination of its token (ADR 0051).
   bindingSource    String               @default("migration") @map("binding_source") @db.VarChar(16)
+  /// Issued before each actual snapshot read and accepted by its first committed consumer, respectively.
+  snapshotReadRevision    BigInt @default(0) @map("snapshot_read_revision")
+  snapshotAppliedRevision BigInt @default(0) @map("snapshot_applied_revision")
+  /// Latest revision for which a snapshot and its creation event were committed.
+  snapshotPublishedRevision BigInt @default(0) @map("snapshot_published_revision")
   createdAt        DateTime             @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt        DateTime             @updatedAt @map("updated_at") @db.Timestamptz(3)
 
@@ -877,33 +882,34 @@ enum PanelSnapshotKind {
 /// retains the admitted connection ID for live comparison and scheduling. The history survives replacement, so there
 /// is no foreign key; the URL is only a label for grouping local history, not an identity.
 model PanelSnapshot {
-  id            String            @id @default(uuid(7)) @db.Uuid
-  connectionId  String?           @map("connection_id") @db.Uuid
+  id              String            @id @default(uuid(7)) @db.Uuid
+  connectionId    String?           @map("connection_id") @db.Uuid
   /// The address of the panel it was taken from (normalised, as `PanelConnection.baseUrl`).
-  panelUrl      String            @map("panel_url") @db.VarChar(2048)
-  label         String?           @db.VarChar(100)
-  kind          PanelSnapshotKind
-  createdAt     DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
+  panelUrl        String            @map("panel_url") @db.VarChar(2048)
+  label           String?           @db.VarChar(100)
+  kind            PanelSnapshotKind
+  createdAt       DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
   /// Who took it; null for the background job. No foreign key, like the audit chain; the name is the one at that time.
-  createdById   String?           @map("created_by_id") @db.Uuid
-  createdByName String?           @map("created_by_name") @db.VarChar(64)
-  panelVersion  String?           @map("panel_version") @db.VarChar(64)
+  createdById     String?           @map("created_by_id") @db.Uuid
+  createdByName   String?           @map("created_by_name") @db.VarChar(64)
+  panelVersion    String?           @map("panel_version") @db.VarChar(64)
   /// Objects per kind (0 for a kind that is not covered), and per kind whether it was read: `ok`, `denied`, `failed`.
-  counts        Json
-  coverage      Json
-  objectCount   Int               @map("object_count")
+  counts          Json
+  coverage        Json
+  objectCount     Int               @map("object_count")
   /// SHA-256 over the (id, hash) pairs of every covered object, and the same per kind.
-  overallHash   String            @map("overall_hash") @db.VarChar(64)
-  kindHashes    Json              @map("kind_hashes")
+  overallHash     String            @map("overall_hash") @db.VarChar(64)
+  kindHashes      Json              @map("kind_hashes")
   /// A public identifier of the key that made the fingerprints of the masks (see ADR 0043).
-  maskKeyId     String            @map("mask_key_id") @db.VarChar(16)
+  maskKeyId       String            @map("mask_key_id") @db.VarChar(16)
   /// The size of the content as JSON and as stored (gzip).
-  rawBytes      Int               @map("raw_bytes")
-  sizeBytes     Int               @map("size_bytes")
+  rawBytes        Int               @map("raw_bytes")
+  sizeBytes       Int               @map("size_bytes")
   /// When the panel was last compared with this snapshot (the background job or a comparison with the live panel), and
   /// how many objects differed then; 0 when the panel was found the same.
-  checkedAt     DateTime?         @map("checked_at") @db.Timestamptz(3)
-  changesSince  Int?              @map("changes_since")
+  checkedAt       DateTime?         @map("checked_at") @db.Timestamptz(3)
+  equalObservedAt DateTime?         @map("equal_observed_at") @db.Timestamptz(3)
+  changesSince    Int?              @map("changes_since")
 
   content PanelSnapshotContent?
 

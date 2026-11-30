@@ -197,9 +197,20 @@ One dedicated owner session sets a trusted search path before inspecting the cat
 or acquiring a database-wide advisory mutex without waiting. Preflight is read-only.
 It checks the authenticated database, ownership, runtime role policy, owner defaults
 and the managed catalog before reading migration history. Supported starting layouts
-are an empty schema, the current catalog, and its immediate predecessor through
-`20261126140000_secret_destinations` (before the `launch_attempted_at` column).
-On that predecessor, preflight also compares all five `command_run_targets`
+are an empty schema, the current catalog, the predecessor through
+`20261128140000_command_launch_attempts` (before `equal_observed_at`), and the
+previously supported layout through `20261126140000_secret_destinations`
+(before `launch_attempted_at`). Each populated layout requires exactly the
+matching set of successfully applied SQL checksums. The catalog check verifies
+the `panel_snapshots` column definitions, primary key and absence of other local
+constraints. Independently it verifies the permanent, owner-managed
+`panel_connections` write target, including its columns, known indexes and
+constraints (the primary key, token foreign key and canonical binding-source
+check). The three revision columns must be present together or absent together
+as determined by the migration history. The equality and revision columns
+must not carry an `atthasmissing` value, even
+when the current default expression matches the declared schema. On both
+predecessors, preflight also compares all five `command_run_targets`
 CHECK constraints against their PostgreSQL 17 canonical expressions and metadata
 using the target relation's catalog OID under the trusted search path.
 An older, partial, unfamiliar or failed migration history is not adopted; arrange
@@ -252,9 +263,14 @@ the coordinator and its real production ports directly (not the PID-1 CLI). It r
 `SW_TEST_MIGRATION_OWNER_URL` and `SW_TEST_MIGRATION_RUNTIME_URL` for a separate
 disposable PostgreSQL 17 database and a preinstalled pinned engine; the owner must
 be able to create and remove the test schema. Run it in a disposable test job.
-The upgrade case prepares a populated predecessor with the pinned native engine
-and original migration prefix, then checks refusal before deploy for an inert
-extra CHECK and verifies the real launch-attempt backfill.
+The upgrade cases prepare both populated predecessors with the pinned native
+engine and unchanged migrations. They verify refusal before deploy for
+unexpected CHECK constraints, a changed binding-source check, a nonpermanent
+write target, a column not backed by matching migration history, a wrong
+checksum, and a fast-default missing value no longer visible
+as a default in the catalog. They also verify the launch-attempt backfill
+and that upgrading snapshot history leaves `equal_observed_at` null and
+starts existing connections' read revisions at zero.
 For bundled acceptance, start a new stock disposable cluster for each run of
 `dist/bundled-provisioning.integration.test.js`, with `SW_TEST_BUNDLED_OWNER_URL`,
 `SW_TEST_BUNDLED_RUNTIME_URL`, and `SW_TEST_BUNDLED_LAYOUT=fresh` or `populated`.

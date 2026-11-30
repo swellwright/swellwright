@@ -84,6 +84,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - Brand assets (animated banner, workflow and overview diagrams, logo, social preview), English and Russian README, support policy, release-notes categories; a single-tone cyan mark (`LogoMark`, `packages/ui`) used everywhere, replacing the earlier two-tone, filled badge style.
 
 ### Fixed
+- Manual panel comparisons that find a change no longer postpone scheduled snapshots. Scheduling uses the original time of a matching observation with the same coverage, masking key, and connection. A delayed panel read cannot overwrite a newer accepted comparison or publish an obsolete snapshot.
 - Serialize baseline edits on the row in the configured PostgreSQL schema, including non-public schemas.
 - Require a matching script identity when collecting detached SSH output, cancelling a step or cleaning up its files. An unconfirmed command outcome remains lost rather than being reported as stopped.
 - Keep the new session token separate from second-factor verification and enrollment recovery codes. The proof transaction receives only the token hash; the cookie is set after commit (ADR 0049).
