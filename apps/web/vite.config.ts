@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
 
 import react from '@vitejs/plugin-react';
 import { defineConfig, type Plugin } from 'vite';
@@ -92,8 +93,41 @@ function fontNotices(): Plugin {
   };
 }
 
+function browserNotices(): Plugin {
+  let root: string;
+  return {
+    name: 'swellwright-browser-notices',
+    apply: 'build',
+    configResolved(config) {
+      root = config.root;
+    },
+    generateBundle() {
+      const require = createRequire(join(root, 'package.json'));
+      // Resolve from the importer that brings in the transition library, not from
+      // the workspace root or from pnpm's store layout.
+      const notificationsRequire = createRequire(require.resolve('@mantine/notifications'));
+      const transitions = dirname(
+        notificationsRequire.resolve('react-transition-group/package.json'),
+      );
+      const monaco = join(root, 'node_modules', 'monaco-editor');
+      const notices = [
+        [join(monaco, 'LICENSE'), 'monaco-editor-mit.txt'],
+        [join(monaco, 'ThirdPartyNotices.txt'), 'monaco-editor-third-party-notices.txt'],
+        [join(transitions, 'LICENSE'), 'react-transition-group-bsd-3-clause.txt'],
+      ] as const;
+      for (const [input, name] of notices) {
+        const source = readFileSync(input);
+        if (!source.toString('utf8').trim()) {
+          throw new Error(`Required browser notice is empty: ${name}`);
+        }
+        this.emitFile({ type: 'asset', fileName: `licenses/${name}`, source });
+      }
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), fontNotices()],
+  plugins: [react(), fontNotices(), browserNotices()],
   server: {
     host: '127.0.0.1',
     port: 5173,
