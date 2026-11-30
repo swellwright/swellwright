@@ -26,3 +26,9 @@ it('ships the complete BSD notice for the transition library used by notificatio
   assert.match(source.toString('utf8'), /^BSD 3-Clause License/u);
   assert.deepEqual(readFileSync(join(notices, 'react-transition-group-bsd-3-clause.txt')), source);
 });
+
+it('ships the complete MIT license for the Tabler React icons', () => {
+  const source = readFileSync(join(web, 'node_modules/@tabler/icons-react/LICENSE'));
+  assert.match(source.toString('utf8'), /^MIT License/u);
+  assert.deepEqual(readFileSync(join(notices, 'tabler-icons-react-mit.txt')), source);
+});

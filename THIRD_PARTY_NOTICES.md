@@ -6,6 +6,8 @@ Material that is included in the repository or bundled in the application, and m
 
 The icon shapes inside `docs/en/design/wireframes/*.svg` are taken from [Tabler Icons](https://github.com/tabler/tabler-icons) (outline set). The same icon set is used by the Remnawave panel.
 
+The web build also includes icons from `@tabler/icons-react` 3.46.0. It ships the package's original MIT license in `dist/licenses/tabler-icons-react-mit.txt`.
+
 ```text
 MIT License
 
