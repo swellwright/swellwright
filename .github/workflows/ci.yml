@@ -346,6 +346,17 @@ jobs:
           # The built-in artifacts are in the image and every file is what its manifest says (ADR 0039).
           docker compose exec -T swellwright node apps/api/dist/admin.js artifacts | tee "$RUNNER_TEMP/artifacts.txt"
           grep -Eq '^node-installer +[0-9]+\.[0-9]+\.[0-9]+ +ok ' "$RUNNER_TEMP/artifacts.txt"
+      - name: Verify selected web notice bytes in the running image
+        run: |
+          set -eu
+          # Use the same nonroot, read-only container; do not pass its environment to Node.
+          result="$(timeout 30s docker compose exec -T swellwright env -i \
+            /usr/local/bin/node --input-type=module - /app/web/licenses < apps/web/scripts/check-image-notices.mjs)"
+          if [ "$result" != 'image-notices: 7/7' ]; then
+            echo 'The image notice checker did not confirm all selected files.' >&2
+            exit 1
+          fi
+          printf '%s\n' "$result"
       - name: Stop and remove the stack
         if: always()
         run: |
