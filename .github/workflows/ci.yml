@@ -372,6 +372,20 @@ jobs:
             exit 1
           fi
           printf '%s\n' "$root_result"
+      - name: Verify the five SSH dependency license files in the running image
+        run: |
+          set -eu
+          # A sentinel preserves trailing newlines in the output comparison. Append it only on success.
+          result="$(
+            timeout --kill-after=5s 30s docker compose exec -T swellwright env -i \
+              /usr/local/bin/node --input-type=module - /app < packages/ssh/scripts/check-image-ssh-notices.mjs &&
+              printf '.'
+          )"
+          if [ "$result" != "$(printf 'image-ssh-notices: 5/5\n.')" ]; then
+            echo 'The image SSH notice checker did not confirm all five files.' >&2
+            exit 1
+          fi
+          printf 'image-ssh-notices: 5/5\n'
       - name: Stop and remove the stack
         if: always()
         run: |
