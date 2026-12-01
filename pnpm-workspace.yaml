@@ -26,3 +26,8 @@ overrides:
   # development dependency that only the tests of packages/remnawave load, pins zod 4.4.3 exactly; its schemas use the Zod 4 API
   # that 4.6.7 keeps, and the tests that feed them the fixtures of the fake panel pass with it (ADR 0041).
   "@remnawave/backend-contract>zod": 4.6.7
+  # cross-spawn is raised from 7.0.6 to 7.1.0 (a security-maintenance update). eslint 10.15.0 and foreground-child 3.3.1 (used by the
+  # Prisma tooling) accept ^7.0.6, and 7.1.0 keeps the engine range and the dependencies of 7.0.6. The version-qualified parents
+  # limit the pin to those two edges; drop the entries when their parents require cross-spawn 7.1.0 or newer.
+  "eslint@10.15.0>cross-spawn": 7.1.0
+  "foreground-child@3.3.1>cross-spawn": 7.1.0
