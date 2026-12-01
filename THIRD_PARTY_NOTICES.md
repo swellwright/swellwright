@@ -104,6 +104,12 @@ and `utils`, `react-dom` imports `dom`, `dom` imports `core`, and `dom`, `core` 
 import `utils`), checks that all seven resolved copies match and ships the text in
 `dist/licenses/floating-ui-mit.txt`.
 
+The bundle also includes the application's direct i18n dependencies `i18next` 26.7.2
+(MIT, Copyright (c) 2011-present i18next) and `react-i18next` 17.1.13 (MIT, Copyright
+(c) 2015-present i18next). Their installed license texts differ, so the build ships
+each byte for byte as `dist/licenses/i18next-mit.txt` and
+`dist/licenses/react-i18next-mit.txt`.
+
 ## Code editor (MIT)
 
 The script editor and the command box of the console are Monaco, as the code editors of the Remnawave panel (ADR 0038). They are ordinary dependencies at the versions the panel pins, bundled with the console (nothing is fetched from a CDN):

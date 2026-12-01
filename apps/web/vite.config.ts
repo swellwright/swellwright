@@ -261,6 +261,9 @@ function browserNotices(): Plugin {
         [join(root, 'node_modules/@tabler/icons-react/LICENSE'), 'tabler-icons-react-mit.txt'],
         [join(root, 'node_modules/dayjs/LICENSE'), 'dayjs-mit.txt'],
         [join(root, 'node_modules/react-icons/LICENSE'), 'react-icons-mit.txt'],
+        // Both are direct dependencies of the application with their own MIT texts.
+        [join(root, 'node_modules/i18next/LICENSE'), 'i18next-mit.txt'],
+        [join(root, 'node_modules/react-i18next/LICENSE'), 'react-i18next-mit.txt'],
         // react-icons 5.7.0 bundles Heroicons v1 (hi) and Phosphor (pi) from the upstream commits named in
         // its generator; their license texts are not in the package. The Tabler set (tb) has the same text
         // as tabler-icons-react-mit.txt.
