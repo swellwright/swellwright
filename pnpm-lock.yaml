@@ -8,6 +8,8 @@ overrides:
   '@prisma/config>effect': 3.22.4
   dompurify: 3.4.18
   '@remnawave/backend-contract>zod': 4.6.7
+  eslint@10.15.0>cross-spawn: 7.1.0
+  foreground-child@3.3.1>cross-spawn: 7.1.0
 
 importers:
 
@@ -1420,8 +1422,8 @@ packages:
   country-flag-emoji-polyfill@0.1.10:
     resolution: {integrity: sha512-5O50p2mq/d8+4AfHz3monRQaBA4TIQ0XcKqJUhCYR6SMsLqlO4m8f87og6R1D68Z1sNXGkjLkcEccuzC6T9i5g==}
 
-  cross-spawn@7.0.6:
-    resolution: {integrity: sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==}
+  cross-spawn@7.1.0:
+    resolution: {integrity: sha512-/PHUIV1x/hZLpJN8KmyV2aYkT8pll4RjQ59TmhwkL/9B4HdOtlBQ2pos6iB2cfVRzpGHk3HXlRa8sdVYrPjIYw==}
     engines: {node: '>= 8'}
 
   csstype@3.2.3:
@@ -3869,7 +3871,7 @@ snapshots:
 
   country-flag-emoji-polyfill@0.1.10: {}
 
-  cross-spawn@7.0.6:
+  cross-spawn@7.1.0:
     dependencies:
       path-key: 3.1.1
       shebang-command: 2.0.0
@@ -4034,7 +4036,7 @@ snapshots:
       '@humanwhocodes/retry': 0.4.3
       '@types/estree': 1.0.10
       ajv: 6.15.0
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.0
       debug: 4.4.3
       escape-string-regexp: 4.0.0
       eslint-scope: 9.1.2
@@ -4182,7 +4184,7 @@ snapshots:
 
   foreground-child@3.3.1:
     dependencies:
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.0
       signal-exit: 4.1.0
 
   forwarded@0.2.0: {}
