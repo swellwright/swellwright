@@ -1,7 +1,7 @@
 # ADR 0055: Immutable copy-intent records
 
-Status: accepted for the internal store; not connected to any product path. The migration is a candidate until it has
-passed `db:schema:check` and the populated-predecessor upgrade on a disposable PostgreSQL 17 (see Verification).
+Status: accepted and implemented for the internal store; not connected to any product path. The PostgreSQL 17 schema
+check and populated-predecessor upgrade passed in PR #124 (see Verification).
 
 ## Context
 
@@ -83,18 +83,35 @@ has been dropped, and such a database is refused.
 
 ## Verification
 
-Run on the embedded PostgreSQL 17.5 stand (single connection) and with synthetic fakes: the invariant (parent-only, wrong
-role, wrong key, missing receipt, cross-role claim, restricted deletes), recovery and the audit binding (a mutation of
-every bound field, decoy events), `READ COMMITTED` and `synchronous_commit` of the transaction, the `fsync` refusal
-before any write, the lost-reply contract, and the catalog (every wall dropped or changed, one at a time). **Not run:**
-anything that needs several PostgreSQL backends or a restricted login (concurrent writers, a waiting writer that must see
-the latest revision, crashes of processes at an observed barrier, the runtime's readiness refusal), the populated
-predecessor upgrade with the pinned Prisma engine, a cluster started with `fsync=off`, and `db:schema:check`.
+### Initial embedded and synthetic checks
 
-Prisma cannot express `DEFERRABLE`: the schema declares the three reverse relations with their columns and RESTRICT, and
-the migration adds the deferral. Whether `prisma migrate diff` from a database that has them reports no difference with
-the pinned engine is **not established** (it needs a disposable PostgreSQL 17); until `db:schema:check` passes on one, the
-store stays offline, and the runtime attestation (which checks deferrability) is not to be weakened to make it pass.
+The initial checks used embedded PostgreSQL 17.5 (PGlite, single connection) and synthetic fakes. They covered the
+invariant (parent-only, wrong role, wrong key, missing receipt, cross-role claim, restricted deletes), recovery and the
+audit binding (a mutation of every bound field, decoy events), `READ COMMITTED` and `synchronous_commit` of the
+transaction, refusal before any write when `fsync` is reported off, the lost-reply contract, and the catalog (one
+catalog change at a time). That run did not exercise cases requiring several PostgreSQL backends or
+a restricted login (concurrent writers, a waiting writer that must see the latest revision, process deaths at an
+observed barrier, the runtime's readiness refusal), the populated-predecessor upgrade with the pinned Prisma engine,
+a server started with `fsync=off`, or `db:schema:check`.
+
+### PostgreSQL 17 CI for PR #124
+
+[PR #124](https://github.com/swellwright/swellwright/pull/124) passed all 14 checks on head
+`1b0b9e7124cfd77683c8ff034f5897b4a623148a` and landed as squash commit
+[`7462a2d`](https://github.com/swellwright/swellwright/commit/7462a2d732f1535fa7986e307bd9dd7cc230f0b6).
+The [build job](https://github.com/swellwright/swellwright/actions/runs/46717580269/job/142893799237) recorded:
+
+- `db:schema:check` passed with the pinned Prisma engine and reported `No difference detected.` Prisma cannot express
+  `DEFERRABLE`; the migration adds deferral to the three reverse relations, and runtime attestation remains responsible
+  for checking it.
+- The populated-predecessor migration test passed. This does not establish that every admitted predecessor layout was
+  exercised.
+- Separate tests passed for a real writer process killed before commit and for one killed after commit but before the
+  application returned a response.
+
+The second process-death test did not interrupt the PostgreSQL connection between sending `COMMIT` and receiving its
+acknowledgment. That wire-level case and refusal on a native PostgreSQL server started with `fsync=off` remain
+unverified. A bound SFTP adapter and integration with product callers remain open.
 
 ## Consequences
 
