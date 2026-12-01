@@ -25,6 +25,8 @@ const notices = [
   'tanstack-query-mit.txt',
   'codicon-cc-by-4.0.txt',
   'codicon-attribution.txt',
+  'i18next-mit.txt',
+  'react-i18next-mit.txt',
 ] as const;
 
 function run(root: string) {
@@ -61,7 +63,7 @@ it('verifies selected files without imposing a complete notice inventory', () =>
     const result = run(root);
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout.trim(), 'image-notices: 7/7');
+    assert.equal(result.stdout.trim(), 'image-notices: 9/9');
     assert.equal(result.stderr, '');
   });
 });
@@ -90,6 +92,19 @@ it('rejects empty, oversized or changed bytes, including another valid notice', 
     copyFileSync(join(web, 'dist/licenses/codicon-attribution.txt'), filename);
     copyFileSync(join(root, 'heroicons-v1-mit.txt'), join(root, 'phosphor-icons-mit.txt'));
     rejects(root, 'phosphor-icons-mit.txt', 'digest-mismatch');
+  });
+});
+
+it('rejects the two i18next licenses when their bytes are exchanged', () => {
+  withNotices((root) => {
+    const first = join(root, 'i18next-mit.txt');
+    const second = join(root, 'react-i18next-mit.txt');
+    const firstBytes = readFileSync(first);
+    writeFileSync(first, readFileSync(second));
+    writeFileSync(second, firstBytes);
+    rejects(root, 'i18next-mit.txt', 'digest-mismatch');
+    copyFileSync(join(web, 'dist/licenses/i18next-mit.txt'), first);
+    rejects(root, 'react-i18next-mit.txt', 'digest-mismatch');
   });
 });
 
