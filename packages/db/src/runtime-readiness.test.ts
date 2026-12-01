@@ -45,6 +45,8 @@ function fixture() {
       column_name: column,
     })),
   ].map((row) => ({ ...row, by_owner: true, runtime: true, grantable: false }));
+  // What the catalog says about the two copy-intent tables, as the attestation reads it.
+  const copy = { copy_tables: 3, copy_shape: true };
   const names: string[] = [];
   let hang = false;
   let fail = false;
@@ -63,6 +65,10 @@ function fixture() {
       }
       if (text.includes('/* acl: inventory */')) return Promise.resolve({ rows: objects });
       if (text.includes('/* acl: grants */')) return Promise.resolve({ rows: grants });
+      if (text.includes('/* acl: copy shape */')) {
+        assert.deepEqual(values, [schema, '410']);
+        return Promise.resolve({ rows: [copy] });
+      }
       if (text.includes('/* acl: defaults */'))
         return Promise.resolve({ rows: [{ unsafe: false }] });
       if (text.includes('SELECT migration_name')) {
@@ -79,6 +85,7 @@ function fixture() {
     sql,
     releases,
     role,
+    copy,
     objects,
     grants,
     names,
@@ -138,6 +145,33 @@ it('refuses unsafe login and excess ACLs and preserves migration reason codes', 
     assert.ok(audit);
     f.grants.push({ ...audit, privilege: 'UPDATE' });
     await assert.rejects(database.assertRuntimeReady(), { code: 'DATABASE_ACL_INVALID' });
+  } finally {
+    await database.close();
+  }
+});
+
+it('attests the copy-intent catalog and refuses a missing or changed one even when history and grants are right', async (t) => {
+  t.mock.method(Database.prototype, 'assertReady', () => Promise.resolve());
+  const f = fixture();
+  f.names.push(...(await shippedMigrations()));
+  t.mock.method(pg.Pool.prototype, 'connect', () => Promise.resolve(f.client));
+  const database = new Database({ url, schema });
+  try {
+    await database.assertRuntimeReady();
+    assert.ok(f.sql.some((text) => text.includes('/* acl: copy shape */')));
+    for (const bad of [
+      { copy_shape: false },
+      { copy_tables: 2 },
+      { copy_tables: 0 },
+      { copy_tables: 4 },
+    ]) {
+      Object.assign(f.copy, { copy_tables: 3, copy_shape: true }, bad);
+      await assert.rejects(database.assertRuntimeReady(), { code: 'DATABASE_ACL_INVALID' });
+    }
+    // The attestation runs after the history check: a pending migration still says so first.
+    Object.assign(f.copy, { copy_tables: 0, copy_shape: false });
+    f.names.length = 0;
+    await assert.rejects(database.assertRuntimeReady(), { code: 'MIGRATIONS_PENDING' });
   } finally {
     await database.close();
   }

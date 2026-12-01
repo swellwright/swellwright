@@ -789,6 +789,105 @@ model ServerArtifact {
   @@map("server_artifacts")
 }
 
+/// The original, immutable intent to place one copy of an artifact version on a server (ADR 0055). It is written before
+/// anything is sent and never changed: there is no state, no expiry and no release in this table, because a missing
+/// `ServerArtifact` row does not prove a missing copy. It holds the stable action, the destination and access revisions
+/// the intent was admitted against, the execution identity it expects (`expectedUid`; `destination` is the scope) and
+/// what is to be placed. The namespace names the physical space whose two entry keys (`ArtifactCopyHold`) are held.
+/// No foreign key to the server, the access entry or the user: deleting those never frees a held entry. There is no
+/// backfill: a copy that predates this table has no attempt.
+///
+/// The database, not the writer, enforces that an attempt exists only with its two exact held entries and its receipt:
+/// the three relations to `ArtifactCopyHold` and `ArtifactCopyReceipt` below are DEFERRABLE INITIALLY DEFERRED
+/// foreign keys in the migration (Prisma cannot express that), so the attempt is written first and the entries and the
+/// receipt follow in the same transaction, and a commit without them fails.
+model ArtifactCopyAttempt {
+  id                     String              @id @default(uuid(7)) @db.Uuid
+  /// The caller's stable name of the action. One action, one attempt: a retry names the same one.
+  actionId               String              @unique @map("action_id") @db.Uuid
+  serverId               String              @map("server_id") @db.Uuid
+  /// The SSH destination revision of the server the intent was admitted against.
+  sshDestinationRevision Int                 @map("ssh_destination_revision")
+  /// The scope: the user's home or the root-owned system directory.
+  destination            ArtifactDestination
+  /// The access entry and its binding revision for a user copy; both null for a system copy.
+  accessId               String?             @map("access_id") @db.Uuid
+  accessBindingRevision  Int?                @map("access_binding_revision")
+  /// The numeric user id the copy is expected to be placed by (0 for the system directory).
+  expectedUid            Int                 @map("expected_uid")
+  name                   String              @db.VarChar(64)
+  version                String              @db.VarChar(32)
+  file                   String              @map("file_name") @db.VarChar(128)
+  mode                   Int
+  size                   Int
+  sha256                 String              @db.VarChar(64)
+  /// The canonical physical namespace both held entries live in.
+  namespace              String              @db.VarChar(255)
+  /// The two roles are constants (a CHECK holds them), so the foreign keys below name an entry by role as well.
+  finalRole              String              @default("final") @map("final_role") @db.VarChar(8)
+  /// The two entry keys the attempt was made with: the original, immutable names of its final place and of its
+  /// witness. The held entries must exist under exactly these keys and roles for the attempt to commit.
+  finalKey               String              @map("final_key") @db.VarChar(512)
+  witnessRole            String              @default("witness") @map("witness_role") @db.VarChar(8)
+  witnessKey             String              @map("witness_key") @db.VarChar(512)
+  /// The user who asked. No foreign key, like the audit chain.
+  reservedById           String?             @map("reserved_by_id") @db.Uuid
+  reservedAt             DateTime            @default(now()) @map("reserved_at") @db.Timestamptz(3)
+
+  holds       ArtifactCopyHold[]    @relation("HoldAttempt")
+  finalHold   ArtifactCopyHold      @relation("AttemptFinalHold", fields: [id, finalRole, namespace, finalKey], references: [attemptId, role, namespace, entryKey], onDelete: Restrict, onUpdate: Restrict, map: "artifact_copy_attempts_final_hold_fkey")
+  witnessHold ArtifactCopyHold      @relation("AttemptWitnessHold", fields: [id, witnessRole, namespace, witnessKey], references: [attemptId, role, namespace, entryKey], onDelete: Restrict, onUpdate: Restrict, map: "artifact_copy_attempts_witness_hold_fkey")
+  receipt     ArtifactCopyReceipt   @relation("AttemptReceipt", fields: [id], references: [attemptId], onDelete: Restrict, onUpdate: Restrict, map: "artifact_copy_attempts_receipt_fkey")
+  receiptFor  ArtifactCopyReceipt?  @relation("ReceiptAttempt")
+
+  /// A logical slot is held by one attempt for as long as the attempt exists, which is for ever in this slice.
+  @@unique([serverId, name, version])
+  /// Lets a held entry name the namespace of its attempt, so the two cannot disagree.
+  @@unique([id, namespace])
+  @@map("artifact_copy_attempts")
+}
+
+/// One of the two physical entries an attempt holds: the `final` place of the copy and the `witness` that proves what
+/// was placed. The pair (namespace, entry key) is the one registry of physical keys: it is unique across both roles and
+/// across attempts, so a key is held by exactly one attempt in exactly one role. Immutable; no release.
+model ArtifactCopyHold {
+  attemptId String   @map("attempt_id") @db.Uuid
+  /// `final` or `witness`.
+  role      String   @db.VarChar(8)
+  namespace String   @db.VarChar(255)
+  /// The canonical key of the entry inside the namespace, as the caller named it when the attempt was made.
+  entryKey  String   @map("entry_key") @db.VarChar(512)
+  heldAt    DateTime @default(now()) @map("held_at") @db.Timestamptz(3)
+
+  attempt    ArtifactCopyAttempt   @relation("HoldAttempt", fields: [attemptId, namespace], references: [id, namespace], onDelete: Restrict, onUpdate: Restrict, map: "artifact_copy_holds_attempt_id_namespace_fkey")
+  finalOf    ArtifactCopyAttempt[] @relation("AttemptFinalHold")
+  witnessOf  ArtifactCopyAttempt[] @relation("AttemptWitnessHold")
+
+  @@id([attemptId, role])
+  @@unique([namespace, entryKey])
+  /// The target of the attempt's foreign keys: the entry of exactly this attempt, role, namespace and key.
+  @@unique([attemptId, role, namespace, entryKey])
+  @@map("artifact_copy_holds")
+}
+
+/// The receipt of a reservation: the audit event the reservation wrote (by its exact sequence number, unique) and the
+/// digest of the full original binding that the event also carries. An attempt cannot commit without it, and recovery
+/// accepts an attempt as the original only if the event and the digest agree with every field of the record. Written
+/// last in the transaction; immutable. It proves nothing against code that can write as the runtime SQL principal.
+model ArtifactCopyReceipt {
+  attemptId     String   @id @map("attempt_id") @db.Uuid
+  /// The sequence number of the `artifact.copy.reserved` event of this attempt in the audit chain.
+  auditSeq      BigInt   @unique @map("audit_seq")
+  /// `v1:` and the SHA-256 (hex) of the canonical encoding of the whole binding.
+  bindingDigest String   @map("binding_digest") @db.VarChar(67)
+  recordedAt    DateTime @default(now()) @map("recorded_at") @db.Timestamptz(3)
+
+  attempt    ArtifactCopyAttempt  @relation("ReceiptAttempt", fields: [attemptId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "artifact_copy_receipts_attempt_id_fkey")
+  receiptOf  ArtifactCopyAttempt? @relation("AttemptReceipt")
+
+  @@map("artifact_copy_receipts")
+}
+
 /// What the last check of a panel connection found (ADR 0041). There is no `unconfigured` here: that is a missing row.
 enum PanelConnectionState {
   connected

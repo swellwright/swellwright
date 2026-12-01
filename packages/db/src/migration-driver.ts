@@ -34,6 +34,13 @@ const TRUSTED_PATH = 'SET search_path TO pg_catalog, pg_temp';
 const LAUNCH_ATTEMPTS = '20261128140000_command_launch_attempts';
 const PRE_LAUNCH_ATTEMPTS = '20261126140000_secret_destinations';
 const SNAPSHOT_EQUALITY = '20261129160000_panel_snapshot_equality';
+const COPY_ATTEMPTS = '20261201000000_artifact_copy_attempts';
+/** Migrations a predecessor layout lacks at the end of the shipped history, newest first. */
+const PREDECESSOR_TAIL: Readonly<Record<Exclude<ManagedMigrationLayout, 'managed'>, number>> = {
+  pre_artifact_copy_attempts: 1,
+  pre_snapshot_equality: 2,
+  pre_launch_attempts: 3,
+};
 
 function connection(url: string): pg.Client {
   return new pg.Client({
@@ -198,12 +205,13 @@ export async function assertMigrationHistory(
   let expected = await shippedMigrations();
   if (layout !== 'managed') {
     if (
-      expected.at(-1) !== SNAPSHOT_EQUALITY ||
-      expected.at(-2) !== LAUNCH_ATTEMPTS ||
-      expected.at(-3) !== PRE_LAUNCH_ATTEMPTS
+      expected.at(-1) !== COPY_ATTEMPTS ||
+      expected.at(-2) !== SNAPSHOT_EQUALITY ||
+      expected.at(-3) !== LAUNCH_ATTEMPTS ||
+      expected.at(-4) !== PRE_LAUNCH_ATTEMPTS
     )
       throw new Error();
-    expected = expected.slice(0, layout === 'pre_launch_attempts' ? -2 : -1);
+    expected = expected.slice(0, -PREDECESSOR_TAIL[layout]);
   }
   const relation = `${aclIdentifier(schema)}.${aclIdentifier(MIGRATION_HISTORY_TABLE)}`;
   const { rows } = await client.query<{ name: string; applied: boolean; checksum: string }>(
