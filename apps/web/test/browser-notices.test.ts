@@ -157,6 +157,28 @@ it('ships the shared MIT text for the five bundled Floating UI packages', () => 
   }
 });
 
+it('ships the original MIT texts of i18next and react-i18next, which differ from each other', () => {
+  const i18next = readFileSync(join(web, 'node_modules/i18next/LICENSE'));
+  const reactI18next = readFileSync(join(web, 'node_modules/react-i18next/LICENSE'));
+  const shippedI18next = readFileSync(join(notices, 'i18next-mit.txt'));
+  const shippedReact = readFileSync(join(notices, 'react-i18next-mit.txt'));
+  assert.match(shippedI18next.toString('utf8'), /^The MIT License \(MIT\)/u);
+  assert.match(shippedReact.toString('utf8'), /^The MIT License \(MIT\)/u);
+  assert.notDeepEqual(shippedI18next, shippedReact);
+  assert.equal(shippedI18next.length, 1082);
+  assert.equal(shippedReact.length, 1083);
+  assert.equal(
+    createHash('sha256').update(shippedI18next).digest('hex'),
+    '1cd0a2b02a6cc40ef8ee16310d13eeffdd7b5de4a562fd3ee7c921d8eb54f60a',
+  );
+  assert.equal(
+    createHash('sha256').update(shippedReact).digest('hex'),
+    '29b8ae456ef442e53a98df183ad088cf98c2ece73aa84c462330c43e665b8ab2',
+  );
+  assert.deepEqual(shippedI18next, i18next);
+  assert.deepEqual(shippedReact, reactI18next);
+});
+
 it('ships the react-icons package license without altering its bytes', () => {
   const source = readFileSync(join(web, 'node_modules/react-icons/LICENSE'));
   assert.match(source.toString('utf8'), /^Copyright 2018 kamijin_fanta/u);
