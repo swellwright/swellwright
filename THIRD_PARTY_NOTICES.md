@@ -88,6 +88,14 @@ The build also ships `dist/licenses/mantine-mit.txt` for the bundled Mantine
 and `@mantine/store`. It checks that all seven direct packages and the store
 resolved by each of its two importers carry the same complete MIT text.
 
+The bundle also includes Motion: `motion` 12.42.2, `framer-motion` 12.43.0,
+`motion-dom` 12.43.0 and `motion-utils` 12.39.0 (all MIT). The texts of `motion`,
+`motion-dom` and `motion-utils` (Motion B.V.) are identical; the build follows the
+dependency chain from `motion`, checks that all four copies match (`motion-utils` as
+resolved by both `framer-motion` and `motion-dom`) and ships the text in
+`dist/licenses/motion-mit.txt`. `framer-motion` (Framer B.V.) carries a different
+text, which is shipped separately in `dist/licenses/framer-motion-mit.txt`.
+
 ## Code editor (MIT)
 
 The script editor and the command box of the console are Monaco, as the code editors of the Remnawave panel (ADR 0038). They are ordinary dependencies at the versions the panel pins, bundled with the console (nothing is fetched from a CDN):

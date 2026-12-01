@@ -63,6 +63,51 @@ it('ships the original MIT license for the bundled Day.js runtime', () => {
   assert.deepEqual(readFileSync(join(notices, 'dayjs-mit.txt')), source);
 });
 
+/** Directory of the installed package `name` that owns the module `entry` resolves to. */
+function packageRoot(entry: string, name: string): string {
+  let directory = dirname(entry);
+  for (let depth = 0; depth < 8; depth += 1) {
+    try {
+      const manifest = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8')) as {
+        name?: string;
+      };
+      if (manifest.name === name) return directory;
+    } catch {
+      // No manifest in this directory: keep walking up.
+    }
+    directory = dirname(directory);
+  }
+  throw new Error(`No ${name} package manifest above ${entry}`);
+}
+
+it('ships the Motion MIT texts: one shared text for motion, motion-dom and motion-utils, one for framer-motion', () => {
+  const motion = packageRoot(require.resolve('motion/react'), 'motion');
+  const framerEntry = createRequire(require.resolve('motion/react')).resolve('framer-motion');
+  const framer = packageRoot(framerEntry, 'framer-motion');
+  const domEntry = createRequire(framerEntry).resolve('motion-dom');
+  const dom = packageRoot(domEntry, 'motion-dom');
+  // motion-utils is imported by framer-motion and by motion-dom; check both paths.
+  const utils = [framerEntry, domEntry].map((entry) =>
+    packageRoot(createRequire(entry).resolve('motion-utils'), 'motion-utils'),
+  );
+  const shared = readFileSync(join(notices, 'motion-mit.txt'));
+  const framerText = readFileSync(join(notices, 'framer-motion-mit.txt'));
+  assert.match(shared.toString('utf8'), /^The MIT License \(MIT\)/u);
+  assert.notDeepEqual(shared, framerText);
+  assert.equal(
+    createHash('sha256').update(shared).digest('hex'),
+    '1bf0dc3f7727723e5a032ed12164a47cf92c05204cb1a3485f123c24e2833ed1',
+  );
+  assert.equal(
+    createHash('sha256').update(framerText).digest('hex'),
+    '5ff46083b88563822b0560dd6221ab89d2f74bc97a52d4c97a75020fd62c6f32',
+  );
+  for (const directory of [motion, dom, ...utils]) {
+    assert.deepEqual(shared, readFileSync(join(directory, 'LICENSE.md')), directory);
+  }
+  assert.deepEqual(framerText, readFileSync(join(framer, 'LICENSE.md')));
+});
+
 it('ships the shared original MIT text for the eight bundled Mantine packages', () => {
   const shipped = readFileSync(join(notices, 'mantine-mit.txt'));
   const direct = [
