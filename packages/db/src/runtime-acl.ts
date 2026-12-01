@@ -21,6 +21,9 @@ const CRUD = Object.freeze(['SELECT', 'INSERT', 'UPDATE', 'DELETE'] as const);
 /** Reviewed against Prisma (including nested writes). No wildcard or fallback for a new table. */
 export const RUNTIME_TABLE_PRIVILEGES: Readonly<Record<string, readonly Dml[]>> = Object.freeze({
   api_tokens: CRUD,
+  artifact_copy_attempts: APPEND,
+  artifact_copy_holds: APPEND,
+  artifact_copy_receipts: APPEND,
   audit_events: APPEND,
   auth_mfa_source_failures: CRUD,
   auth_password_source_failures: CRUD,
@@ -188,6 +191,216 @@ const DEFAULTS = `/* acl: defaults */
       AND a.grantee IN (0, (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $2))
   ) AS unsafe`;
 
+// The three immutable copy-intent tables (ADR 0055) are absent in every predecessor layout and exact in the current one:
+// columns, CHECK expressions, primary keys, every unique index, and the foreign keys with their referenced columns,
+// actions and deferrability (the three reverse keys from the attempt are what the database enforces: no commit of an
+// attempt without its two exact entries and its receipt). The same definition serves the migration coordinator (as the
+// schema owner) and the runtime login's own read-only attestation, so a runtime never trusts tables whose walls were
+// dropped while history and grants still look right. Needs the CTEs `scope`, `actor` (the owner) and `types` around it.
+const COPY_CTES = `
+  copy_relations AS (
+    SELECT c.oid, c.relname::text AS name,
+           (c.relkind = 'r' AND c.relpersistence = 'p' AND c.relowner = (SELECT oid FROM actor)
+            AND NOT c.relispartition
+            AND c.relam = (SELECT oid FROM pg_catalog.pg_am WHERE amname = 'heap' AND amtype = 't')
+            AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
+            AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i
+                             WHERE i.inhrelid = c.oid OR i.inhparent = c.oid)) AS valid
+      FROM pg_catalog.pg_class c JOIN scope s ON s.oid = c.relnamespace
+     WHERE c.relname IN ('artifact_copy_attempts', 'artifact_copy_holds', 'artifact_copy_receipts')
+  ),
+  copy_columns AS (
+    SELECT r.name AS rel, a.attname::text AS name, a.attnum, a.atttypid, a.atttypmod, a.attnotnull,
+           a.attidentity, a.attgenerated, a.atthasmissing,
+           a.attcollation = t.typcollation AS default_collation,
+           pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS def
+      FROM copy_relations r JOIN pg_catalog.pg_attribute a ON a.attrelid = r.oid
+      JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+      LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+     WHERE a.attnum > 0 AND NOT a.attisdropped
+  ),
+  copy_expected_columns(rel, name, type, modifier, required, def) AS (
+    VALUES ('artifact_copy_attempts', 'id', 'pg_catalog.uuid'::pg_catalog.regtype::oid, -1, true, NULL::text),
+           ('artifact_copy_attempts', 'action_id', 'pg_catalog.uuid'::pg_catalog.regtype::oid, -1, true, NULL),
+           ('artifact_copy_attempts', 'server_id', 'pg_catalog.uuid'::pg_catalog.regtype::oid, -1, true, NULL),
+           ('artifact_copy_attempts', 'ssh_destination_revision', 'pg_catalog.int4'::pg_catalog.regtype::oid, -1, true, NULL),
+           ('artifact_copy_attempts', 'destination', (SELECT oid FROM types WHERE typname = 'artifact_destination' AND typtype = 'e'), -1, true, NULL),
+           ('artifact_copy_attempts', 'access_id', 'pg_catalog.uuid'::pg_catalog.regtype::oid, -1, false, NULL),
+           ('artifact_copy_attempts', 'access_binding_revision', 'pg_catalog.int4'::pg_catalog.regtype::oid, -1, false, NULL),
+           ('artifact_copy_attempts', 'expected_uid', 'pg_catalog.int4'::pg_catalog.regtype::oid, -1, true, NULL),
+           ('artifact_copy_attempts', 'name', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 68, true, NULL),
+           ('artifact_copy_attempts', 'version', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 36, true, NULL),
+           ('artifact_copy_attempts', 'file_name', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 132, true, NULL),
+           ('artifact_copy_attempts', 'mode', 'pg_catalog.int4'::pg_catalog.regtype::oid, -1, true, NULL),
+           ('artifact_copy_attempts', 'size', 'pg_catalog.int4'::pg_catalog.regtype::oid, -1, true, NULL),
+           ('artifact_copy_attempts', 'sha256', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 68, true, NULL),
+           ('artifact_copy_attempts', 'namespace', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 259, true, NULL),
+           ('artifact_copy_attempts', 'final_role', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 12, true, '''final''::character varying'),
+           ('artifact_copy_attempts', 'final_key', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 516, true, NULL),
+           ('artifact_copy_attempts', 'witness_role', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 12, true, '''witness''::character varying'),
+           ('artifact_copy_attempts', 'witness_key', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 516, true, NULL),
+           ('artifact_copy_attempts', 'reserved_by_id', 'pg_catalog.uuid'::pg_catalog.regtype::oid, -1, false, NULL),
+           ('artifact_copy_attempts', 'reserved_at', 'pg_catalog.timestamptz'::pg_catalog.regtype::oid, 3, true, 'CURRENT_TIMESTAMP'),
+           ('artifact_copy_holds', 'attempt_id', 'pg_catalog.uuid'::pg_catalog.regtype::oid, -1, true, NULL),
+           ('artifact_copy_holds', 'role', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 12, true, NULL),
+           ('artifact_copy_holds', 'namespace', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 259, true, NULL),
+           ('artifact_copy_holds', 'entry_key', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 516, true, NULL),
+           ('artifact_copy_holds', 'held_at', 'pg_catalog.timestamptz'::pg_catalog.regtype::oid, 3, true, 'CURRENT_TIMESTAMP'),
+           ('artifact_copy_receipts', 'attempt_id', 'pg_catalog.uuid'::pg_catalog.regtype::oid, -1, true, NULL),
+           ('artifact_copy_receipts', 'audit_seq', 'pg_catalog.int8'::pg_catalog.regtype::oid, -1, true, NULL),
+           ('artifact_copy_receipts', 'binding_digest', 'pg_catalog.varchar'::pg_catalog.regtype::oid, 71, true, NULL),
+           ('artifact_copy_receipts', 'recorded_at', 'pg_catalog.timestamptz'::pg_catalog.regtype::oid, 3, true, 'CURRENT_TIMESTAMP')
+  ),
+  copy_indexes AS (
+    SELECT r.name AS rel, ic.relname::text AS name, i.indexrelid, i.indrelid, i.indisprimary, i.indisunique,
+           i.indnkeyatts, i.indnatts,
+           (ic.relam = (SELECT oid FROM pg_catalog.pg_am WHERE amname = 'btree' AND amtype = 'i')
+            AND ic.relowner = (SELECT oid FROM actor) AND ic.relkind = 'i'
+            AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate AND NOT i.indisexclusion
+            AND NOT i.indnullsnotdistinct AND i.indpred IS NULL AND i.indexprs IS NULL) AS plain
+      FROM copy_relations r JOIN pg_catalog.pg_index i ON i.indrelid = r.oid
+      JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+  ),
+  copy_index_keys AS (
+    SELECT i.indexrelid, k.ord, a.attname::text AS col,
+           (k.opt = 0 AND k.coll = a.attcollation AND o.opcdefault
+            AND o.opcmethod = (SELECT oid FROM pg_catalog.pg_am WHERE amname = 'btree' AND amtype = 'i')) AS ok
+      FROM pg_catalog.pg_index i
+      JOIN copy_indexes ci ON ci.indexrelid = i.indexrelid
+      CROSS JOIN LATERAL ROWS FROM (pg_catalog.unnest(i.indkey::int2[]), pg_catalog.unnest(i.indclass::oid[]),
+                                    pg_catalog.unnest(i.indcollation::oid[]), pg_catalog.unnest(i.indoption::int2[]))
+        WITH ORDINALITY AS k(attnum, opcls, coll, opt, ord)
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+      JOIN pg_catalog.pg_opclass o ON o.oid = k.opcls
+  ),
+  copy_expected_indexes(rel, name, primary_key, cols) AS (
+    VALUES ('artifact_copy_attempts', 'artifact_copy_attempts_pkey', true, ARRAY['id']),
+           ('artifact_copy_attempts', 'artifact_copy_attempts_action_id_key', false, ARRAY['action_id']),
+           ('artifact_copy_attempts', 'artifact_copy_attempts_server_id_name_version_key', false,
+            ARRAY['server_id', 'name', 'version']),
+           ('artifact_copy_attempts', 'artifact_copy_attempts_id_namespace_key', false, ARRAY['id', 'namespace']),
+           ('artifact_copy_holds', 'artifact_copy_holds_pkey', true, ARRAY['attempt_id', 'role']),
+           ('artifact_copy_holds', 'artifact_copy_holds_namespace_entry_key_key', false,
+            ARRAY['namespace', 'entry_key']),
+           ('artifact_copy_holds', 'artifact_copy_holds_attempt_id_role_namespace_entry_key_key', false,
+            ARRAY['attempt_id', 'role', 'namespace', 'entry_key']),
+           ('artifact_copy_receipts', 'artifact_copy_receipts_pkey', true, ARRAY['attempt_id']),
+           ('artifact_copy_receipts', 'artifact_copy_receipts_audit_seq_key', false, ARRAY['audit_seq'])
+  ),
+  copy_constraints AS (
+    SELECT r.name AS rel, c.conname::text AS conname, c.contype::text AS kind, c.connamespace, c.convalidated,
+           c.conislocal, c.coninhcount, c.conparentid, c.condeferrable, c.condeferred, c.connoinherit,
+           c.confupdtype::text AS on_update, c.confdeltype::text AS on_delete, c.confmatchtype::text AS matching,
+           (SELECT i.name FROM copy_indexes i WHERE i.indexrelid = c.conindid) AS index_name,
+           (SELECT rr.name FROM copy_relations rr WHERE rr.oid = c.confrelid) AS ref_rel,
+           ARRAY(SELECT a.attname::text
+                   FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY k(attnum, ord)
+                   JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+                  ORDER BY k.ord) AS cols_ordered,
+           ARRAY(SELECT a.attname::text FROM pg_catalog.pg_attribute a
+                  WHERE a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey) ORDER BY a.attname) AS cols_sorted,
+           CASE WHEN c.contype = 'f' THEN
+             ARRAY(SELECT a.attname::text
+                     FROM pg_catalog.unnest(c.confkey) WITH ORDINALITY k(attnum, ord)
+                     JOIN pg_catalog.pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.attnum
+                    ORDER BY k.ord) END AS ref_cols,
+           pg_catalog.pg_get_expr(c.conbin, c.conrelid, false) AS expr
+      FROM copy_relations r JOIN pg_catalog.pg_constraint c ON c.conrelid = r.oid
+  ),
+  copy_expected_constraints(rel, name, kind, cols, expr, ref_rel, ref_cols, index_name, is_deferrable, is_deferred) AS (
+    VALUES ('artifact_copy_attempts', 'artifact_copy_attempts_pkey', 'p', ARRAY['id'], NULL::text,
+            NULL::text, NULL::text[], 'artifact_copy_attempts_pkey', false, false),
+           ('artifact_copy_attempts', 'artifact_copy_attempts_binding_check', 'c',
+            ARRAY['access_binding_revision', 'access_id', 'destination', 'expected_uid', 'ssh_destination_revision'],
+            '((ssh_destination_revision > 0) AND (expected_uid >= 0) AND ((((destination)::text = ''user''::text) AND (access_id IS NOT NULL) AND (access_binding_revision IS NOT NULL) AND (access_binding_revision > 0)) OR (((destination)::text = ''system''::text) AND (access_id IS NULL) AND (access_binding_revision IS NULL) AND (expected_uid = 0))))',
+            NULL, NULL, NULL, false, false),
+           ('artifact_copy_attempts', 'artifact_copy_attempts_artifact_check', 'c',
+            ARRAY['file_name', 'mode', 'name', 'sha256', 'size', 'version'],
+            '(((name)::text ~ ''^[a-z]([a-z0-9-]{0,62}[a-z0-9])?$''::text) AND ((version)::text ~ ''^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$''::text) AND ((file_name)::text ~ ''^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$''::text) AND ((file_name)::text !~ ''\\.\\.''::text) AND ((sha256)::text ~ ''^[0-9a-f]{64}$''::text) AND ((size >= 1) AND (size <= 1073741824)) AND ((mode >= 1) AND (mode <= 511)) AND ((mode & 2) = 0))',
+            NULL, NULL, NULL, false, false),
+           ('artifact_copy_attempts', 'artifact_copy_attempts_namespace_check', 'c', ARRAY['namespace'],
+            '(((namespace)::text ~ ''^/''::text) AND ((namespace)::text !~ ''[[:cntrl:]]''::text))',
+            NULL, NULL, NULL, false, false),
+           ('artifact_copy_attempts', 'artifact_copy_attempts_keys_check', 'c', ARRAY['final_key', 'witness_key'],
+            '(((final_key)::text <> (witness_key)::text) AND ((final_key)::text <> ''''::text) AND ((witness_key)::text <> ''''::text) AND ((final_key)::text !~ ''[[:cntrl:]]''::text) AND ((witness_key)::text !~ ''[[:cntrl:]]''::text))',
+            NULL, NULL, NULL, false, false),
+           ('artifact_copy_attempts', 'artifact_copy_attempts_roles_check', 'c', ARRAY['final_role', 'witness_role'],
+            '(((final_role)::text = ''final''::text) AND ((witness_role)::text = ''witness''::text))',
+            NULL, NULL, NULL, false, false),
+           ('artifact_copy_attempts', 'artifact_copy_attempts_final_hold_fkey', 'f',
+            ARRAY['id', 'final_role', 'namespace', 'final_key'], NULL,
+            'artifact_copy_holds', ARRAY['attempt_id', 'role', 'namespace', 'entry_key'],
+            'artifact_copy_holds_attempt_id_role_namespace_entry_key_key', true, true),
+           ('artifact_copy_attempts', 'artifact_copy_attempts_witness_hold_fkey', 'f',
+            ARRAY['id', 'witness_role', 'namespace', 'witness_key'], NULL,
+            'artifact_copy_holds', ARRAY['attempt_id', 'role', 'namespace', 'entry_key'],
+            'artifact_copy_holds_attempt_id_role_namespace_entry_key_key', true, true),
+           ('artifact_copy_attempts', 'artifact_copy_attempts_receipt_fkey', 'f', ARRAY['id'], NULL,
+            'artifact_copy_receipts', ARRAY['attempt_id'], 'artifact_copy_receipts_pkey', true, true),
+           ('artifact_copy_holds', 'artifact_copy_holds_pkey', 'p', ARRAY['attempt_id', 'role'], NULL,
+            NULL, NULL, 'artifact_copy_holds_pkey', false, false),
+           ('artifact_copy_holds', 'artifact_copy_holds_role_check', 'c', ARRAY['role'],
+            '((role)::text = ANY ((ARRAY[''final''::character varying, ''witness''::character varying])::text[]))',
+            NULL, NULL, NULL, false, false),
+           ('artifact_copy_holds', 'artifact_copy_holds_entry_key_check', 'c', ARRAY['entry_key'],
+            '(((entry_key)::text <> ''''::text) AND ((entry_key)::text !~ ''[[:cntrl:]]''::text))',
+            NULL, NULL, NULL, false, false),
+           ('artifact_copy_holds', 'artifact_copy_holds_attempt_id_namespace_fkey', 'f',
+            ARRAY['attempt_id', 'namespace'], NULL,
+            'artifact_copy_attempts', ARRAY['id', 'namespace'], 'artifact_copy_attempts_id_namespace_key', false, false),
+           ('artifact_copy_receipts', 'artifact_copy_receipts_pkey', 'p', ARRAY['attempt_id'], NULL,
+            NULL, NULL, 'artifact_copy_receipts_pkey', false, false),
+           ('artifact_copy_receipts', 'artifact_copy_receipts_digest_check', 'c', ARRAY['binding_digest'],
+            '((binding_digest)::text ~ ''^v1:[0-9a-f]{64}$''::text)', NULL, NULL, NULL, false, false),
+           ('artifact_copy_receipts', 'artifact_copy_receipts_seq_check', 'c', ARRAY['audit_seq'],
+            '(audit_seq > 0)', NULL, NULL, NULL, false, false),
+           ('artifact_copy_receipts', 'artifact_copy_receipts_attempt_id_fkey', 'f', ARRAY['attempt_id'], NULL,
+            'artifact_copy_attempts', ARRAY['id'], 'artifact_copy_attempts_pkey', false, false)
+  )`;
+
+const COPY_SHAPE = `((SELECT count(*) FROM copy_relations) = 3
+      AND NOT EXISTS (SELECT 1 FROM copy_relations WHERE NOT valid)
+      AND (SELECT count(*) FROM copy_columns) = 30
+      AND NOT EXISTS (
+        SELECT 1 FROM copy_expected_columns e
+          LEFT JOIN copy_columns c ON c.rel = e.rel AND c.name = e.name
+         WHERE c.name IS NULL OR c.atttypid IS DISTINCT FROM e.type OR c.atttypmod <> e.modifier
+            OR c.attnotnull <> e.required OR c.attidentity <> '' OR c.attgenerated <> ''
+            OR c.atthasmissing OR NOT c.default_collation OR c.def IS DISTINCT FROM e.def
+      )
+      AND (SELECT count(*) FROM copy_constraints) = 17
+      AND NOT EXISTS (
+        SELECT 1 FROM copy_constraints c
+          LEFT JOIN copy_expected_constraints e ON e.rel = c.rel AND e.name = c.conname
+         WHERE e.name IS NULL OR c.kind <> e.kind
+            OR (CASE WHEN c.kind IN ('p', 'f') THEN c.cols_ordered ELSE c.cols_sorted END) IS DISTINCT FROM e.cols
+            OR c.expr IS DISTINCT FROM e.expr OR c.connamespace <> (SELECT oid FROM scope)
+            OR NOT c.convalidated OR NOT c.conislocal OR c.coninhcount <> 0 OR c.conparentid <> 0
+            OR c.condeferrable IS DISTINCT FROM e.is_deferrable OR c.condeferred IS DISTINCT FROM e.is_deferred
+            OR c.connoinherit <> (c.kind <> 'c')
+            OR c.index_name IS DISTINCT FROM e.index_name
+            OR (c.kind = 'f' AND (c.on_update <> 'r' OR c.on_delete <> 'r' OR c.matching <> 's'
+                OR c.ref_rel IS DISTINCT FROM e.ref_rel OR c.ref_cols IS DISTINCT FROM e.ref_cols))
+      )
+      AND (SELECT count(*) FROM copy_indexes) = 9
+      AND NOT EXISTS (
+        SELECT 1 FROM copy_indexes i
+          LEFT JOIN copy_expected_indexes e ON e.rel = i.rel AND e.name = i.name
+         WHERE e.name IS NULL OR NOT i.plain OR NOT i.indisunique
+            OR i.indisprimary IS DISTINCT FROM e.primary_key
+            OR i.indnkeyatts <> cardinality(e.cols) OR i.indnatts <> i.indnkeyatts
+            OR ARRAY(SELECT k.col FROM copy_index_keys k WHERE k.indexrelid = i.indexrelid ORDER BY k.ord)
+               IS DISTINCT FROM e.cols
+            OR EXISTS (SELECT 1 FROM copy_index_keys k WHERE k.indexrelid = i.indexrelid AND NOT k.ok)
+      ))`;
+
+const COPY_ATTESTATION = `/* acl: copy shape */
+  WITH scope AS (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = $1),
+  actor AS (SELECT $2::pg_catalog.oid AS oid),
+  types AS (SELECT t.* FROM pg_catalog.pg_type t JOIN scope s ON t.typnamespace = s.oid),
+  ${COPY_CTES}
+  SELECT (SELECT count(*)::int FROM copy_relations) AS copy_tables, ${COPY_SHAPE} AS copy_shape`;
+
 // The coordinator checks additional objects before handing the schema to Prisma. Keep this
 // separate from the A/B runtime policy, which also serves history-free SQL fixtures.
 const COORDINATOR = `/* acl: coordinator */
@@ -313,6 +526,7 @@ const COORDINATOR = `/* acl: coordinator */
     SELECT * FROM connection_columns
      WHERE name IN ('snapshot_read_revision', 'snapshot_applied_revision', 'snapshot_published_revision')
   ),
+  ${COPY_CTES},
   expected(name, type, modifier, required, def) AS (
     VALUES ('id', 'pg_catalog.varchar'::pg_catalog.regtype, 40, true, NULL::text),
            ('checksum', 'pg_catalog.varchar'::pg_catalog.regtype, 68, true, NULL),
@@ -426,6 +640,8 @@ const COORDINATOR = `/* acl: coordinator */
            AND NOT c.condeferrable AND NOT c.condeferred
            AND c.conkey = ARRAY(SELECT a.attnum FROM snapshot_columns a WHERE a.name = 'id')
       )) AS snapshot_shape,
+    (SELECT count(*)::int FROM copy_relations) AS copy_tables,
+    ${COPY_SHAPE} AS copy_shape,
     ((SELECT count(*) FROM columns) = 8 AND NOT EXISTS (
       SELECT 1 FROM expected e LEFT JOIN columns c USING (name)
        WHERE c.name IS NULL OR c.atttypid <> e.type OR c.atttypmod <> e.modifier
@@ -521,9 +737,15 @@ function grantKey(
   return JSON.stringify([kind, name, privilege, column]);
 }
 
-function assertCatalog(inventory: readonly InventoryRow[], mode: RuntimeAclOptions['mode']): void {
+function assertCatalog(
+  inventory: readonly InventoryRow[],
+  mode: RuntimeAclOptions['mode'],
+  absent: readonly string[] = [],
+): void {
   const missing = new Set([
-    ...Object.keys(RUNTIME_TABLE_PRIVILEGES).map((name) => objectKey('table', name)),
+    ...Object.keys(RUNTIME_TABLE_PRIVILEGES)
+      .filter((name) => !absent.includes(name))
+      .map((name) => objectKey('table', name)),
     ...(mode === 'managed' ? [objectKey('table', HISTORY)] : []),
     objectKey('routine', AUDIT_ROUTINE),
     ...AUDIT_TRIGGERS.map((name) => objectKey('trigger', name)),
@@ -598,6 +820,28 @@ function assertGrants(grants: readonly GrantRow[], expected: Set<string>): void 
   }
 }
 
+/**
+ * The runtime's own read-only look at the copy-intent tables: the same exact catalog the migration coordinator demands
+ * (columns, CHECK expressions, keys, every unique index, the restricting foreign key), read from `pg_catalog` alone.
+ * It exists because history, inventory and grants can all look right while a wall of these immutable records is gone.
+ */
+export async function assertCopyCatalog(
+  client: RuntimeAclClient,
+  schema: string,
+  ownerOid: string,
+): Promise<void> {
+  const { rows } = await client.query<{ copy_tables: number; copy_shape: boolean }>(
+    COPY_ATTESTATION,
+    [schema, ownerOid],
+  );
+  if (rows[0]?.copy_tables !== COPY_TABLES.length || !rows[0].copy_shape) {
+    throw new RuntimeAclError(
+      'unexpected_catalog',
+      'The copy-intent tables do not match the migrated catalog.',
+    );
+  }
+}
+
 /** Verify as the runtime login in the caller's read-only transaction. No owner connection or repair. */
 export async function assertRuntimeAcl(
   client: RuntimeAclClient,
@@ -655,6 +899,10 @@ export async function assertRuntimeAcl(
   // Distinguish pending/ahead versions before evaluating the full inventory for this version.
   await checkHistory();
   assertCatalog(inventory, 'managed');
+  if (login.owner_oid === null) {
+    throw new RuntimeAclError('unexpected_catalog', 'Expected an owner-managed schema.');
+  }
+  await assertCopyCatalog(client, schema, login.owner_oid);
   await assertDefaults(client, names, login.owner_oid);
   assertGrants(grants, expectedGrants(schema, 'managed'));
 }
@@ -664,7 +912,15 @@ function isSystemSchema(schema: string): boolean {
 }
 
 /** Refuse an unowned scope, an unsafe role or explicit defaults before Prisma creates anything. */
-export type ManagedMigrationLayout = 'pre_launch_attempts' | 'pre_snapshot_equality' | 'managed';
+export type ManagedMigrationLayout =
+  'pre_launch_attempts' | 'pre_snapshot_equality' | 'pre_artifact_copy_attempts' | 'managed';
+
+/** Tables created by the newest migration; every predecessor layout lacks both. */
+const COPY_TABLES: readonly string[] = [
+  'artifact_copy_attempts',
+  'artifact_copy_holds',
+  'artifact_copy_receipts',
+];
 
 export async function assertRuntimeMigrationScope(
   client: RuntimeAclClient,
@@ -698,6 +954,8 @@ export async function assertRuntimeMigrationScope(
     revisions_valid: boolean;
     panel_connection_shape: boolean;
     snapshot_shape: boolean;
+    copy_tables: number;
+    copy_shape: boolean;
     history_shape: boolean;
   }>(COORDINATOR, [schema]);
   const reject = () =>
@@ -707,23 +965,30 @@ export async function assertRuntimeMigrationScope(
     );
   if (scope?.extra !== false) throw reject();
   if (phase !== 'reconcile' && inventory.length === 0 && scope.enums.length === 0) return 'empty';
-  assertCatalog(inventory, 'managed');
+  // Both copy tables or neither: the newest migration is atomic, so a half-present pair is drift.
+  const copyHeld = inventory.some(({ name }) => COPY_TABLES.includes(name));
+  assertCatalog(inventory, 'managed', copyHeld ? [] : COPY_TABLES);
   if (
     !scope.history_shape ||
     !scope.snapshot_shape ||
     !scope.revisions_valid ||
     !scope.panel_connection_shape ||
+    scope.copy_tables !== (copyHeld ? COPY_TABLES.length : 0) ||
+    (copyHeld && !scope.copy_shape) ||
     scope.revision_columns !== (scope.equality_column ? 3 : 0) ||
     !sameNames(scope.enums, COORDINATOR_ENUMS) ||
     (scope.equality_column && !scope.launch_column) ||
-    (phase === 'reconcile' && !scope.equality_column)
+    (copyHeld && !scope.equality_column) ||
+    (phase === 'reconcile' && !copyHeld)
   )
     throw reject();
-  return scope.equality_column
+  return copyHeld
     ? 'managed'
-    : scope.launch_column
-      ? 'pre_snapshot_equality'
-      : 'pre_launch_attempts';
+    : scope.equality_column
+      ? 'pre_artifact_copy_attempts'
+      : scope.launch_column
+        ? 'pre_snapshot_equality'
+        : 'pre_launch_attempts';
 }
 
 function sameNames(actual: readonly string[], expected: readonly string[]): boolean {

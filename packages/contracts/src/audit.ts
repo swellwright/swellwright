@@ -83,6 +83,7 @@ export const AUDIT_ACTIONS = [
   'artifact.verified',
   'artifact.removed',
   'artifact.broken',
+  'artifact.copy.reserved',
   'panel.connected',
   'panel.disconnected',
   'panel.tested',

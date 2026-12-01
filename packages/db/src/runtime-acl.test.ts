@@ -12,6 +12,11 @@ import {
 } from './runtime-acl.js';
 
 const schema = 'app "fixture"';
+const COPY_TABLES = [
+  'artifact_copy_attempts',
+  'artifact_copy_holds',
+  'artifact_copy_receipts',
+] as const;
 const role = 'app runtime';
 const options = { schema, runtimeRole: role, mode: 'managed' } as const;
 const schemaSql = '"app ""fixture"""';
@@ -69,6 +74,8 @@ function fixture() {
     revisions_valid: true,
     panel_connection_shape: true,
     snapshot_shape: true,
+    copy_tables: 3,
+    copy_shape: true,
     history_shape: true,
   };
   let reads = 0;
@@ -99,6 +106,14 @@ function fixture() {
     refuseDefaults: () => {
       unsafeDefaults = true;
     },
+    /** A predecessor catalog: the newest migration's two tables do not exist yet. */
+    withoutCopyTables: () => {
+      for (const name of COPY_TABLES) {
+        const index = objects.findIndex((object) => object.name === name);
+        if (index >= 0) objects.splice(index, 1);
+      }
+      coordinator = { ...coordinator, copy_tables: 0 };
+    },
     coordinator: (value: Partial<typeof coordinator>) => {
       coordinator = { ...coordinator, ...value };
     },
@@ -123,6 +138,15 @@ it('accepts a genuinely empty scope only for preflight, and a complete owned cat
     await assertRuntimeMigrationScope(full.client, schema, role, 'reconcile'),
     'managed',
   );
+  // Every predecessor layout lacks the two copy tables; none of them is accepted for reconcile.
+  full.withoutCopyTables();
+  assert.equal(
+    await assertRuntimeMigrationScope(full.client, schema, role, 'preflight'),
+    'pre_artifact_copy_attempts',
+  );
+  await assert.rejects(assertRuntimeMigrationScope(full.client, schema, role, 'reconcile'), {
+    reason: 'unexpected_catalog',
+  });
   full.coordinator({ equality_column: false, revision_columns: 0 });
   assert.equal(
     await assertRuntimeMigrationScope(full.client, schema, role, 'preflight'),
@@ -145,9 +169,56 @@ it('accepts a genuinely empty scope only for preflight, and a complete owned cat
   });
 });
 
+it('refuses a half-present, drifted or mismatched pair of copy tables before Prisma', async () => {
+  for (const change of [
+    // Only one of the two tables exists.
+    (f: ReturnType<typeof fixture>) => {
+      f.objects.splice(
+        f.objects.findIndex(({ name }) => name === 'artifact_copy_holds'),
+        1,
+      );
+      f.coordinator({ copy_tables: 2 });
+    },
+    // Present and complete in the inventory, but not the exact shape.
+    (f: ReturnType<typeof fixture>) => {
+      f.coordinator({ copy_shape: false });
+    },
+    // The inventory says present, the catalog count says absent.
+    (f: ReturnType<typeof fixture>) => {
+      f.coordinator({ copy_tables: 0 });
+    },
+    // A newer catalog needs the equality revision columns of the migration before it.
+    (f: ReturnType<typeof fixture>) => {
+      f.coordinator({ equality_column: false, revision_columns: 0 });
+    },
+    // A table of the pair is present but not owner-managed.
+    (f: ReturnType<typeof fixture>) => {
+      const held = f.objects.findIndex(({ name }) => name === 'artifact_copy_attempts');
+      f.objects[held] = { kind: 'table', name: 'artifact_copy_attempts', valid: false };
+    },
+  ]) {
+    const f = fixture();
+    change(f);
+    for (const phase of ['preflight', 'reconcile'] as const) {
+      await assert.rejects(assertRuntimeMigrationScope(f.client, schema, role, phase), {
+        reason: 'unexpected_catalog',
+      });
+    }
+    assert.equal(f.mutation(), undefined);
+  }
+  // Predecessors tolerate neither table, even when the other layout markers look right.
+  const stray = fixture();
+  stray.withoutCopyTables();
+  stray.objects.push({ kind: 'table', name: 'artifact_copy_holds', valid: true });
+  await assert.rejects(assertRuntimeMigrationScope(stray.client, schema, role, 'preflight'), {
+    reason: 'unexpected_catalog',
+  });
+});
+
 it('refuses unexpected snapshot column shapes even if the history and marker layout look valid', async () => {
   const f = fixture();
   for (const equality_column of [true, false]) {
+    if (!equality_column) f.withoutCopyTables();
     f.coordinator({
       equality_column,
       revision_columns: equality_column ? 3 : 0,
@@ -167,6 +238,7 @@ it('refuses mixed or drifted revision columns before Prisma', async () => {
     { equality_column: true, revision_columns: 3, revisions_valid: false },
   ]) {
     const f = fixture();
+    if (!bad.equality_column) f.withoutCopyTables();
     f.coordinator(bad);
     await assert.rejects(assertRuntimeMigrationScope(f.client, schema, role, 'preflight'), {
       reason: 'unexpected_catalog',
@@ -181,6 +253,7 @@ it('requires a trusted panel connection write target independently of the revisi
     { launch_column: true, equality_column: true, revision_columns: 3 },
   ]) {
     const f = fixture();
+    if (!layout.equality_column) f.withoutCopyTables();
     f.coordinator({ ...layout, panel_connection_shape: false });
     await assert.rejects(assertRuntimeMigrationScope(f.client, schema, role, 'preflight'), {
       reason: 'unexpected_catalog',
@@ -243,10 +316,14 @@ it('refuses foreign, partial, incompatible history and unexpected catalog rows b
 it('explicitly covers exactly the Prisma models and keeps audit append-only', async () => {
   const prisma = await readFile(new URL('../prisma/schema.prisma', import.meta.url), 'utf8');
   const models = [...prisma.matchAll(/^model \w+ \{([\s\S]*?)^\}/gmu)];
-  assert.equal(models.length, 39);
+  assert.equal(models.length, 42);
   const tables = models.map((model) => /@@map\("([^"]+)"\)/u.exec(model[1] ?? '')?.[1]);
   assert.deepEqual(Object.keys(RUNTIME_TABLE_PRIVILEGES).sort(), tables.sort());
   assert.deepEqual(RUNTIME_TABLE_PRIVILEGES['audit_events'], ['SELECT', 'INSERT']);
+  // The immutable copy-intent records are append-only for the runtime: no UPDATE, no DELETE.
+  for (const table of COPY_TABLES) {
+    assert.deepEqual(RUNTIME_TABLE_PRIVILEGES[table], ['SELECT', 'INSERT']);
+  }
   assert.deepEqual(RUNTIME_MIGRATION_COLUMNS, ['migration_name', 'finished_at', 'rolled_back_at']);
   for (const rights of Object.values(RUNTIME_TABLE_PRIVILEGES)) {
     assert.ok(rights.every((right) => ['SELECT', 'INSERT', 'UPDATE', 'DELETE'].includes(right)));

@@ -119,29 +119,28 @@ it('admits only the history matching the known structural layout', async () => {
         .digest('hex'),
     })),
   );
-  const previous = current.slice(0, -1);
-  const preLaunch = current.slice(0, -2);
-  const fake = (rows: typeof current): RuntimeAclClient =>
+  // Newest first: each predecessor layout is the shipped history without its newest migrations.
+  const layouts = [
+    ['managed', current],
+    ['pre_artifact_copy_attempts', current.slice(0, -1)],
+    ['pre_snapshot_equality', current.slice(0, -2)],
+    ['pre_launch_attempts', current.slice(0, -3)],
+  ] as const;
+  const fake = (rows: readonly (typeof current)[number][]): RuntimeAclClient =>
     ({
       query(text: string) {
         assert.match(text, /FROM "app_data"\."_prisma_migrations"/u);
         return Promise.resolve({ rows });
       },
     }) as unknown as RuntimeAclClient;
-  await assertMigrationHistory(fake(current), config.schema, 'managed');
-  await assertMigrationHistory(fake(previous), config.schema, 'pre_snapshot_equality');
-  await assertMigrationHistory(fake(preLaunch), config.schema, 'pre_launch_attempts');
-  await assert.rejects(assertMigrationHistory(fake(previous), config.schema, 'managed'));
-  await assert.rejects(assertMigrationHistory(fake(current), config.schema, 'pre_launch_attempts'));
-  await assert.rejects(
-    assertMigrationHistory(fake(preLaunch), config.schema, 'pre_snapshot_equality'),
-  );
-  await assert.rejects(
-    assertMigrationHistory(fake(previous), config.schema, 'pre_launch_attempts'),
-  );
-  await assert.rejects(
-    assertMigrationHistory(fake(current), config.schema, 'pre_snapshot_equality'),
-  );
+  for (const [layout, rows] of layouts) {
+    await assertMigrationHistory(fake(rows), config.schema, layout);
+    for (const [other] of layouts) {
+      if (other !== layout) {
+        await assert.rejects(assertMigrationHistory(fake(rows), config.schema, other));
+      }
+    }
+  }
   await assert.rejects(
     assertMigrationHistory(
       fake([...current, { name: 'unexpected_migration', applied: true, checksum: '0'.repeat(64) }]),
@@ -156,11 +155,7 @@ it('admits only the history matching the known structural layout', async () => {
       'managed',
     ),
   );
-  for (const [layout, rows] of [
-    ['managed', current],
-    ['pre_snapshot_equality', previous],
-    ['pre_launch_attempts', preLaunch],
-  ] as const) {
+  for (const [layout, rows] of layouts) {
     await assert.rejects(
       assertMigrationHistory(
         fake(rows.map((row, i) => (i === 0 ? { ...row, checksum: '0'.repeat(64) } : row))),

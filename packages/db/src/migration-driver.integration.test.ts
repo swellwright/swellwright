@@ -106,12 +106,16 @@ it(
 );
 
 /** Build the old catalog and checksum history with pinned Prisma and the unedited SQL prefix. */
-async function deployPredecessor(owner: URL, through: 'launch' | 'secrets'): Promise<string[]> {
+async function deployPredecessor(
+  owner: URL,
+  through: 'snapshot' | 'launch' | 'secrets',
+): Promise<string[]> {
   const names = await shippedMigrations();
-  assert.equal(names.at(-1), '20261129160000_panel_snapshot_equality');
-  assert.equal(names.at(-2), '20261128140000_command_launch_attempts');
-  assert.equal(names.at(-3), '20261126140000_secret_destinations');
-  const prefix = names.slice(0, through === 'launch' ? -1 : -2);
+  assert.equal(names.at(-1), '20261201000000_artifact_copy_attempts');
+  assert.equal(names.at(-2), '20261129160000_panel_snapshot_equality');
+  assert.equal(names.at(-3), '20261128140000_command_launch_attempts');
+  assert.equal(names.at(-4), '20261126140000_secret_destinations');
+  const prefix = names.slice(0, through === 'snapshot' ? -1 : through === 'launch' ? -2 : -3);
   const root = await mkdtemp(join(tmpdir(), 'sw-coordinator-predecessor-'));
   const prisma = new URL('../prisma/', import.meta.url);
   try {
@@ -330,7 +334,7 @@ it(
       assert.equal(
         (await client.query<{ count: number }>(`SELECT count(*)::int AS count FROM ${history}`))
           .rows[0]?.count,
-        prefix.length + 2,
+        prefix.length + 3,
       );
       const { rows: rights } = await client.query<{ readable: boolean }>(
         `SELECT pg_catalog.has_column_privilege($1::name, $2::text, 'checksum', 'SELECT')
@@ -474,6 +478,225 @@ it(
       );
       assert.deepEqual(drift, [{ missing: true, defaulted: false }]);
       await refusedBeforeDeploy();
+    } finally {
+      try {
+        if (created) await client.query(`DROP SCHEMA ${quoted} CASCADE`);
+      } finally {
+        await client.end();
+      }
+    }
+  },
+);
+
+it(
+  'upgrades the populated predecessor to the immutable copy-intent tables without a backfill and with append-only runtime access',
+  { skip: requiresPostgres },
+  async () => {
+    assert.ok(ownerUrl && runtimeUrl);
+    const owner = new URL(ownerUrl);
+    const runtime = new URL(runtimeUrl);
+    const schema = `sw_test_copy_${randomBytes(6).toString('hex')}`;
+    owner.searchParams.set('schema', schema);
+    runtime.searchParams.set('schema', schema);
+    const client = new pg.Client({ connectionString: owner.href, connectionTimeoutMillis: 3_000 });
+    const quoted = aclIdentifier(schema);
+    const history = `${quoted}."_prisma_migrations"`;
+    const attempts = `${quoted}."artifact_copy_attempts"`;
+    const holds = `${quoted}."artifact_copy_holds"`;
+    const receipts = `${quoted}."artifact_copy_receipts"`;
+    await client.connect();
+    let created = false;
+    try {
+      await client.query(`CREATE SCHEMA ${quoted}`);
+      created = true;
+      const prefix = await deployPredecessor(owner, 'snapshot');
+      const server = randomUUID();
+      const artifact = randomUUID();
+      await client.query(
+        `INSERT INTO ${quoted}."servers" (id, name, address, updated_at)
+              VALUES ($1, 'copy-fixture', 'node.example.invalid', now())`,
+        [server],
+      );
+      await client.query(
+        `INSERT INTO ${quoted}."server_artifacts"
+           (id, server_id, name, version, sha256, size, destination, remote_path, pushed_at)
+         VALUES ($1, $2, 'fixture-tool', '1.0.0', $3, 10, 'system', '/opt/swellwright/fixture-tool', now())`,
+        [artifact, server, 'a'.repeat(64)],
+      );
+      const absent = async () => {
+        const { rows } = await client.query<{ present: boolean }>(
+          `SELECT pg_catalog.to_regclass($1) IS NOT NULL OR pg_catalog.to_regclass($2) IS NOT NULL
+              OR pg_catalog.to_regclass($3) IS NOT NULL AS present`,
+          [attempts, holds, receipts],
+        );
+        assert.equal(rows[0]?.present, false);
+        const applied = await client.query<{ migration_name: string }>(
+          `SELECT migration_name FROM ${history} ORDER BY migration_name`,
+        );
+        assert.deepEqual(
+          applied.rows.map(({ migration_name }) => migration_name),
+          prefix,
+        );
+      };
+      await absent();
+      const refusedBeforeDeploy = () =>
+        assert.rejects(
+          runCoordinator(owner, runtime, () => {
+            assert.fail('Rejected preflight reached deploy.');
+          }),
+          { code: 'PREFLIGHT' },
+        );
+      // One of the pair created ahead of the migration is a layout nobody shipped.
+      await client.query(`CREATE TABLE ${holds} (attempt_id uuid)`);
+      try {
+        await refusedBeforeDeploy();
+      } finally {
+        await client.query(`DROP TABLE ${holds}`);
+      }
+      await absent();
+      // A checksum that does not match a shipped migration is refused, as for every other predecessor.
+      const last = prefix.at(-1);
+      const { rows: prior } = await client.query<{ checksum: string }>(
+        `SELECT checksum FROM ${history} WHERE migration_name = $1`,
+        [last],
+      );
+      assert.ok(prior[0]);
+      await client.query(`UPDATE ${history} SET checksum = $2 WHERE migration_name = $1`, [
+        last,
+        '0'.repeat(64),
+      ]);
+      try {
+        await refusedBeforeDeploy();
+      } finally {
+        await client.query(`UPDATE ${history} SET checksum = $2 WHERE migration_name = $1`, [
+          last,
+          prior[0].checksum,
+        ]);
+      }
+      await absent();
+
+      await runCoordinator(owner, runtime);
+      const applied = await client.query<{ migration_name: string }>(
+        `SELECT migration_name FROM ${history} ORDER BY migration_name`,
+      );
+      assert.deepEqual(
+        applied.rows.map(({ migration_name }) => migration_name),
+        await shippedMigrations(),
+      );
+      // Nothing is backfilled: the existing copy has no attempt and no held entry.
+      const counts = await client.query<{ attempts: number; holds: number; artifacts: number }>(
+        `SELECT (SELECT count(*)::int FROM ${attempts}) AS attempts,
+                (SELECT count(*)::int FROM ${holds}) AS holds,
+                (SELECT count(*)::int FROM ${quoted}."server_artifacts") AS artifacts`,
+      );
+      assert.deepEqual(counts.rows, [{ attempts: 0, holds: 0, artifacts: 1 }]);
+
+      // The runtime login can read and append, and nothing else.
+      const login = new pg.Client({
+        connectionString: runtime.href,
+        connectionTimeoutMillis: 3_000,
+      });
+      await login.connect();
+      try {
+        const attempt = randomUUID();
+        const insertAttempt = (id: string, version: string, finalKey: string, witnessKey: string) =>
+          login.query(
+            `INSERT INTO ${attempts}
+               (id, action_id, server_id, ssh_destination_revision, destination, expected_uid, name, version,
+                file_name, mode, size, sha256, namespace, final_key, witness_key)
+             VALUES ($1, $2, $3, 1, 'system', 0, 'fixture-tool', $4, 'fixture.sh', 493, 10, $5, '/ns/one', $6, $7)`,
+            [id, randomUUID(), server, version, 'b'.repeat(64), finalKey, witnessKey],
+          );
+        const digest = `v1:${'d'.repeat(64)}`;
+        const insertHolds = (id: string, finalRole: string, witnessRole: string) =>
+          login.query(
+            `INSERT INTO ${holds} (attempt_id, role, namespace, entry_key)
+             VALUES ($1, $2, '/ns/one', 'final-key'), ($1, $3, '/ns/one', 'witness-key')`,
+            [id, finalRole, witnessRole],
+          );
+        const insertReceipt = (id: string, seq: number) =>
+          login.query(
+            `INSERT INTO ${receipts} (attempt_id, audit_seq, binding_digest) VALUES ($1, $2, $3)`,
+            [id, seq, digest],
+          );
+        // A CHECK passes on NULL, so the restricted login must be refused a user binding without its revision, a
+        // version that is not one, and keys that are not two different ones, by the database itself.
+        const refusedRow = (over: Record<string, string>) =>
+          login.query(
+            `INSERT INTO ${attempts}
+               (id, action_id, server_id, ssh_destination_revision, destination, access_id, access_binding_revision,
+                expected_uid, name, version, file_name, mode, size, sha256, namespace, final_key, witness_key)
+             VALUES ($1, $2, $3, 1, 'user', $4, ${over['revision'] ?? '1'}, 1000, 'fixture-tool', $5, 'fixture.sh',
+                     493, 10, $6, '/ns/two', 'two-final', ${over['witness'] ?? "'two-witness'"})`,
+            [
+              randomUUID(),
+              randomUUID(),
+              server,
+              randomUUID(),
+              over['version'] ?? '2.0.0',
+              'c'.repeat(64),
+            ],
+          );
+        for (const bad of [
+          { revision: 'NULL' },
+          { version: 'latest' },
+          { witness: "'two-final'" },
+        ]) {
+          await assert.rejects(refusedRow(bad), { code: '23514' }, JSON.stringify(bad));
+        }
+        // The invariant under the restricted login: a parent cannot be committed without its exact entries and receipt.
+        const refusedCommit = async (work: () => Promise<unknown>, label: string) => {
+          await login.query('BEGIN');
+          try {
+            await work();
+            await assert.rejects(login.query('COMMIT'), { code: '23503' }, label);
+          } finally {
+            await login.query('ROLLBACK');
+          }
+        };
+        await refusedCommit(
+          () => insertAttempt(randomUUID(), '1.0.8', 'alone-final', 'alone-witness'),
+          'a parent alone',
+        );
+        const swapped = randomUUID();
+        await refusedCommit(async () => {
+          await insertAttempt(swapped, '1.0.7', 'final-key', 'witness-key');
+          await insertHolds(swapped, 'witness', 'final');
+          await insertReceipt(swapped, 7);
+        }, 'entries in the wrong roles');
+        const noReceipt = randomUUID();
+        await refusedCommit(async () => {
+          await insertAttempt(noReceipt, '1.0.6', 'final-key', 'witness-key');
+          await insertHolds(noReceipt, 'final', 'witness');
+        }, 'no receipt');
+        assert.equal((await login.query(`SELECT 1 FROM ${attempts}`)).rowCount, 0);
+        // The same login accepts the whole record in one transaction, parent first.
+        await login.query('BEGIN');
+        await insertAttempt(attempt, '1.0.1', 'final-key', 'witness-key');
+        await insertHolds(attempt, 'final', 'witness');
+        await insertReceipt(attempt, 1);
+        await login.query('COMMIT');
+        assert.equal((await login.query(`SELECT 1 FROM ${holds}`)).rowCount, 2);
+        assert.equal((await login.query(`SELECT 1 FROM ${receipts}`)).rowCount, 1);
+        for (const statement of [
+          `UPDATE ${attempts} SET size = 11`,
+          `DELETE FROM ${attempts}`,
+          `TRUNCATE ${attempts}`,
+          `UPDATE ${holds} SET entry_key = 'other'`,
+          `DELETE FROM ${holds}`,
+          `TRUNCATE ${holds}`,
+          `UPDATE ${receipts} SET audit_seq = 2`,
+          `DELETE FROM ${receipts}`,
+          `TRUNCATE ${receipts}`,
+        ]) {
+          await assert.rejects(login.query(statement), { code: '42501' }, statement);
+        }
+        // Even the owner cannot free a held entry through the parent: the foreign key restricts it.
+        await assert.rejects(client.query(`DELETE FROM ${attempts}`), { code: '23503' });
+      } finally {
+        await login.end();
+      }
+      await runCoordinator(owner, runtime);
     } finally {
       try {
         if (created) await client.query(`DROP SCHEMA ${quoted} CASCADE`);

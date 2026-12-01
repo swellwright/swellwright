@@ -198,10 +198,23 @@ or acquiring a database-wide advisory mutex without waiting. Preflight is read-o
 It checks the authenticated database, ownership, runtime role policy, owner defaults
 and the managed catalog before reading migration history. Supported starting layouts
 are an empty schema, the current catalog, the predecessor through
-`20261128140000_command_launch_attempts` (before `equal_observed_at`), and the
-previously supported layout through `20261126140000_secret_destinations`
-(before `launch_attempted_at`). Each populated layout requires exactly the
-matching set of successfully applied SQL checksums. The catalog check verifies
+`20261129160000_panel_snapshot_equality` (before the three `artifact_copy_*` tables),
+the predecessor through `20261128140000_command_launch_attempts` (before
+`equal_observed_at`), and the previously supported layout through
+`20261126140000_secret_destinations` (before `launch_attempted_at`). Each populated
+layout requires exactly the matching set of successfully applied SQL checksums, and
+every predecessor lacks all three copy tables: some of them without the rest is refused.
+In the current catalog `artifact_copy_attempts`, `artifact_copy_holds` and
+`artifact_copy_receipts` (ADR 0055) must match their columns and defaults, CHECK
+expressions, primary keys, unique indexes and every foreign key exactly (referenced
+columns, RESTRICT, and the deferrability of the three keys from an attempt to its exact
+entries and its receipt that make the database refuse a parent without them), with no extra constraint, index, trigger or rule; the
+runtime login receives `SELECT` and `INSERT` on them and nothing else. The runtime
+login attests the same catalog itself, read-only, in `assertRuntimeReady()` (after the
+history check): a database whose history and grants are right but whose unique index,
+CHECK or foreign key on these tables is missing or changed is refused as
+`DATABASE_ACL_INVALID`. The catalog
+check verifies
 the `panel_snapshots` column definitions, primary key and absence of other local
 constraints. Independently it verifies the permanent, owner-managed
 `panel_connections` write target, including its columns, known indexes and
@@ -263,14 +276,23 @@ the coordinator and its real production ports directly (not the PID-1 CLI). It r
 `SW_TEST_MIGRATION_OWNER_URL` and `SW_TEST_MIGRATION_RUNTIME_URL` for a separate
 disposable PostgreSQL 17 database and a preinstalled pinned engine; the owner must
 be able to create and remove the test schema. Run it in a disposable test job.
-The upgrade cases prepare both populated predecessors with the pinned native
+The upgrade cases prepare each populated predecessor with the pinned native
 engine and unchanged migrations. They verify refusal before deploy for
 unexpected CHECK constraints, a changed binding-source check, a nonpermanent
 write target, a column not backed by matching migration history, a wrong
 checksum, and a fast-default missing value no longer visible
 as a default in the catalog. They also verify the launch-attempt backfill
 and that upgrading snapshot history leaves `equal_observed_at` null and
-starts existing connections' read revisions at zero.
+starts existing connections' read revisions at zero. A further case upgrades the
+populated predecessor of the copy-intent migration (with an existing `server_artifacts`
+row), checks that nothing is backfilled and that the runtime login can read and append
+the three tables but not update, delete or truncate them, that under that login the database
+refuses a user binding with a NULL revision, a malformed version, equal keys, a parent alone,
+entries in the wrong roles and a missing receipt, and that a stray one of the three is refused
+before deploy. `dist/copy-catalog.integration.test.js`
+(with `SW_TEST_DATABASE_URL`) applies the shipped migrations to an isolated schema and
+checks that the attestation passes and refuses each of twenty-seven dropped or changed walls (an index, a CHECK, a foreign key made
+immediate or not deferred, a role default, and so on).
 For bundled acceptance, start a new stock disposable cluster for each run of
 `dist/bundled-provisioning.integration.test.js`, with `SW_TEST_BUNDLED_OWNER_URL`,
 `SW_TEST_BUNDLED_RUNTIME_URL`, and `SW_TEST_BUNDLED_LAYOUT=fresh` or `populated`.

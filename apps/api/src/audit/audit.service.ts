@@ -120,6 +120,15 @@ export class AuditService {
   }
 
   /**
+   * Appends an event inside the caller's transaction, exactly as `record` does, and resolves with the sequence number
+   * the event got in the chain (assigned under the same lock, so nothing else can take it). For a record that must
+   * point at its own audit event by number; every other caller keeps `record`.
+   */
+  async recordSequenced(input: AuditInput, within: AuditWriter): Promise<bigint> {
+    return this.append(within, input);
+  }
+
+  /**
    * Appends an event and swallows a failure (it is logged). For records of something that was refused: a
    * failing audit store must not turn a 401 into a 500.
    */
@@ -133,7 +142,7 @@ export class AuditService {
     }
   }
 
-  private async append(tx: AuditWriter, input: AuditInput): Promise<void> {
+  private async append(tx: AuditWriter, input: AuditInput): Promise<bigint> {
     // $executeRaw: the function returns void, which a $queryRaw result cannot represent.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(${AUDIT_LOCK_KEY})`;
     const head = await tx.auditEvent.findFirst({
@@ -155,6 +164,7 @@ export class AuditService {
       prevHash: head?.hash ?? GENESIS_HASH,
     };
     await tx.auditEvent.create({ data: { ...fields, hash: chainHash(fields) } });
+    return fields.seq;
   }
 
   /** One page of the log, newest first. */
