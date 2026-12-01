@@ -96,6 +96,14 @@ resolved by both `framer-motion` and `motion-dom`) and ships the text in
 `dist/licenses/motion-mit.txt`. `framer-motion` (Framer B.V.) carries a different
 text, which is shipped separately in `dist/licenses/framer-motion-mit.txt`.
 
+The bundle also includes Floating UI, which `@mantine/core` 9.5.2 imports:
+`@floating-ui/react` 0.27.20, `@floating-ui/react-dom` 2.1.9, `@floating-ui/dom` 1.8.0,
+`@floating-ui/core` 1.8.0 and `@floating-ui/utils` 0.2.12 (all MIT). Their installed texts
+are identical; the build follows the chain from `@mantine/core` (`react` imports `react-dom`
+and `utils`, `react-dom` imports `dom`, `dom` imports `core`, and `dom`, `core` and `react`
+import `utils`), checks that all seven resolved copies match and ships the text in
+`dist/licenses/floating-ui-mit.txt`.
+
 ## Code editor (MIT)
 
 The script editor and the command box of the console are Monaco, as the code editors of the Remnawave panel (ADR 0038). They are ordinary dependencies at the versions the panel pins, bundled with the console (nothing is fetched from a CDN):

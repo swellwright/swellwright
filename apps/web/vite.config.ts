@@ -222,6 +222,38 @@ function browserNotices(): Plugin {
         fileName: 'licenses/framer-motion-mit.txt',
         source: frameLicense,
       });
+      // @mantine/core imports @floating-ui/react, which imports react-dom and utils;
+      // react-dom imports dom, dom imports core, and dom, core and react import utils.
+      // Follow that chain from the real importer and ship the shared text only when all
+      // seven resolved copies (utils by its three importers) are identical.
+      const floatingReact = createRequire(require.resolve('@mantine/core')).resolve(
+        '@floating-ui/react',
+      );
+      const fromFloatingReact = createRequire(floatingReact);
+      const floatingReactDom = fromFloatingReact.resolve('@floating-ui/react-dom');
+      const floatingDom = createRequire(floatingReactDom).resolve('@floating-ui/dom');
+      const floatingCore = createRequire(floatingDom).resolve('@floating-ui/core');
+      const floatingLicenses = [
+        [floatingReact, '@floating-ui/react'],
+        [floatingReactDom, '@floating-ui/react-dom'],
+        [floatingDom, '@floating-ui/dom'],
+        [floatingCore, '@floating-ui/core'],
+        ...[fromFloatingReact, createRequire(floatingDom), createRequire(floatingCore)].map(
+          (from) => [from.resolve('@floating-ui/utils'), '@floating-ui/utils'],
+        ),
+      ].map(([entry, name]) => readPackageLicense(entry, name, 'LICENSE'));
+      const floatingLicense = floatingLicenses[0];
+      if (!floatingLicense?.toString('utf8').trim()) {
+        throw new Error('Required browser notice is empty: floating-ui-mit.txt');
+      }
+      if (floatingLicenses.some((text) => !floatingLicense.equals(text))) {
+        throw new Error('The Floating UI license texts differ; review their notices separately.');
+      }
+      this.emitFile({
+        type: 'asset',
+        fileName: 'licenses/floating-ui-mit.txt',
+        source: floatingLicense,
+      });
       const notices = [
         [join(monaco, 'LICENSE'), 'monaco-editor-mit.txt'],
         [join(monaco, 'ThirdPartyNotices.txt'), 'monaco-editor-third-party-notices.txt'],
