@@ -390,5 +390,80 @@ class EvidenceTests(unittest.TestCase):
         self.assertIsNone(canary.manager_mount("1:name=systemd:/\n", legacy + unified))
 
 
+class InitiatorLeaseTests(unittest.TestCase):
+    """The start path holds a non-inheritable lease for the observer and must close it on every path, but only after
+    the observer start has been attempted. All facilities are replaced: no CLI, systemd or real flock is used."""
+
+    def run_start(self, manager=None, flock=None, record_error=None):
+        events = []
+        lease_fds = set()
+        real_open = canary.os.open
+        real_close = canary.os.close
+
+        def spy_open(path, flags, mode=0o777, *, dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if Path(path).name == "initiator":
+                lease_fds.add(fd)
+            return fd
+
+        def spy_close(fd):
+            if fd in lease_fds:
+                events.append("close")
+            real_close(fd)
+            lease_fds.discard(fd)
+
+        def fake_manager(command):
+            events.append("manager")
+            return manager
+
+        fake_fcntl = SimpleNamespace(LOCK_EX=2, LOCK_NB=4)
+
+        def fake_flock(fd, how):
+            events.append("flock")
+            if flock is not None:
+                raise flock
+
+        fake_fcntl.flock = fake_flock
+        real_record = canary.record
+
+        def fake_record(path, value):
+            if record_error is not None and path.name == "canary.py":
+                raise record_error
+            real_record(path, value)
+
+        with TemporaryDirectory() as parent:
+            root = Path(parent) / (canary.PREFIX + "a" * 32)
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(canary, "guard"))
+                stack.enter_context(patch.object(canary, "root_for", return_value=root))
+                stack.enter_context(patch.object(canary, "run_manager", side_effect=fake_manager))
+                stack.enter_context(patch.object(canary, "record", side_effect=fake_record))
+                stack.enter_context(patch.object(canary.os, "umask"))
+                stack.enter_context(patch.object(canary.os, "open", spy_open))
+                stack.enter_context(patch.object(canary.os, "close", spy_close))
+                stack.enter_context(patch.object(canary.os, "O_NOFOLLOW", 0, create=True))
+                stack.enter_context(patch.dict("sys.modules", {"fcntl": fake_fcntl}))
+                stack.enter_context(patch("builtins.print"))
+                try:
+                    code = canary.main(["--disposable-vm", "start"])
+                except Exception as error:  # the lease must be released on this path as well
+                    code = type(error).__name__
+                finally:
+                    # Preserve the failure signal without leaking a descriptor when testing a broken implementation.
+                    for fd in lease_fds:
+                        real_close(fd)
+        return code, events
+
+    def test_the_lease_is_closed_after_the_observer_start_and_never_before(self):
+        self.assertEqual(self.run_start(manager="started\n"), (0, ["flock", "manager", "close"]))
+        self.assertEqual(self.run_start(manager=None), (71, ["flock", "manager", "close"]))
+
+    def test_the_lease_is_closed_when_locking_or_recording_fails_and_no_observer_is_started(self):
+        code, events = self.run_start(manager="started\n", flock=BlockingIOError())
+        self.assertEqual((code, events), ("BlockingIOError", ["flock", "close"]))
+        code, events = self.run_start(manager="started\n", record_error=OSError(5, "io"))
+        self.assertEqual((code, events), ("OSError", ["flock", "close"]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -83,6 +83,8 @@ def execute_case(name, port, save):
         port.cleanup(pin)
         row.update(state="complete", cleanup="removed")
     except (OSError, Unproved):
+        # Fail closed, nothing weakened: any doubt keeps the row at the last state that was saved (never
+        # "complete"), so the launcher cannot report success; nothing is retried here.
         pass
     save(row)
     return row
@@ -310,6 +312,8 @@ def synthetic_child(case, gate, proof):
                 try:
                     os.close(fd)
                 except OSError:
+                    # Best effort only: this is hygiene for the fork's own descriptors. No verdict depends on it;
+                    # the outcome is judged from the reaped status and the observed group, not from this loop.
                     pass
         signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
         one_byte(proof, b"B")
@@ -323,6 +327,7 @@ def synthetic_child(case, gate, proof):
         one_byte(proof, b"L")
         byte_from(gate, b"X", timeout=5)  # No one sends X.
     except (OSError, Unproved):
+        # Fail closed: any doubt falls through to the fixed failure status below, never to a success status.
         pass
     finally:
         os._exit(125)

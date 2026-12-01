@@ -283,7 +283,8 @@ class BoundaryTests(unittest.TestCase):
         group = f"/system.slice/{unit}"
         raw = (f"Id={unit}\nInvocationID={invocation}\nControlGroup={group}\n"
                "MainPID=123\nActiveState=active\nSubState=running\nDelegate=yes\n")
-        self.assertIsNone(r.match_manager(raw.encode(), unit, invocation, 123))
+        # Success is the absence of an exception (the function returns nothing); the negative controls follow.
+        r.match_manager(raw.encode(), unit, invocation, 123)
         for bad in (raw.replace(invocation, "3" * 32), raw.replace(group, "/another/one"),
                     raw.replace("MainPID=123", "MainPID=124"),
                     raw.replace("SubState=running", "SubState=exited"),

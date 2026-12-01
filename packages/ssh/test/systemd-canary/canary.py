@@ -120,6 +120,8 @@ def run_manager(command):
         if result.returncode == 0 and len(result.stdout) <= 4096:
             return result.stdout.decode("ascii")
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        # Deliberate: an absent or unusable manager reply is not an error here. It becomes None and callers treat
+        # it as unavailable evidence (show_unit records no_reply); nothing is substituted and nothing is retried.
         pass
     return None
 
@@ -652,10 +654,15 @@ def main(argv):
         root.mkdir(mode=0o700)
         print(root.name, flush=True)
         fd = os.open(root / "initiator", os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        # The CLI keeps this non-inheritable lease until process exit; the observer never needs a callback.
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        record(root / "canary.py", Path(__file__).read_text(encoding="ascii"))
-        return 0 if run_manager(unit_command(root, "observer")) is not None else 71
+        # The non-inheritable lease is held while the observer is recorded and started, and is closed explicitly on
+        # every path once that has been attempted (it used to be released only by process exit). The observer
+        # waits for the release and never needs a callback.
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            record(root / "canary.py", Path(__file__).read_text(encoding="ascii"))
+            return 0 if run_manager(unit_command(root, "observer")) is not None else 71
+        finally:
+            os.close(fd)
     if args.action == "report" and args.run_id:
         root = root_for(args.run_id)
         require_workspace(root)

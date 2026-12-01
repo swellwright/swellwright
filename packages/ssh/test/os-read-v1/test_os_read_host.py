@@ -7,7 +7,6 @@ import io
 import os
 import sys
 import unittest
-from contextlib import redirect_stdout
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -509,8 +508,6 @@ class PeerTests(unittest.TestCase):
             raise H.Unproved()
 
     def sock(self, pid=4242, uid=0, pidfd=99, fail=False):
-        outer = self
-
         class Fake:
             def getsockopt(self, level, name, size):
                 if name == H.SO_PEERCRED:
