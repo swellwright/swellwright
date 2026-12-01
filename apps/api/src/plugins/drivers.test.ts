@@ -4,7 +4,6 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { after, before, describe, it } from 'node:test';
 
 import { PluginListSchema, SecretViewSchema, PluginViewSchema } from '@swellwright/contracts';
@@ -25,8 +24,11 @@ import { readDriver } from './driver-file.js';
 import { PluginNetwork, type TransportRequest } from './host/network.js';
 import { PluginHostService } from './host/plugin-host.service.js';
 import { PluginCallError } from './host/process.js';
+import {
+  materializeTelegramFixture,
+  type TelegramFixture,
+} from './official-fixture.test.support.js';
 
-const OFFICIAL = fileURLToPath(new URL('../../../../plugins/official', import.meta.url));
 const PUBLIC = [{ address: [93, 184, 216, 34].join('.'), family: 4 as const }];
 
 const GOOD = `
@@ -236,6 +238,9 @@ describe('the Telegram plugin that ships with Swellwright', { skip: !databaseUrl
   let instance: Instance;
   let owner: Client;
   let ownerSecret: string;
+  /** A private copy of the public Telegram files, not the plugins directory of the checkout (see the fixture module). */
+  let fixture: TelegramFixture | undefined;
+  let running = false;
   const sent: TransportRequest[] = [];
   let answer: { status: number; body: unknown } = {
     status: 200,
@@ -268,32 +273,46 @@ describe('the Telegram plugin that ships with Swellwright', { skip: !databaseUrl
   };
 
   before(async () => {
-    instance = await start(
-      { SW_PLUGINS_OFFICIAL_DIR: OFFICIAL },
-      {
-        pluginNetwork: new PluginNetwork({
-          resolve: () => Promise.resolve(PUBLIC),
-          transport: (request) => {
-            sent.push(request);
-            return Promise.resolve({
-              status: answer.status,
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify(answer.body),
-            });
-          },
-        }),
-      },
-    );
-    ({ secret: ownerSecret } = await createOwner(instance));
-    owner = await signInAs(instance, 'owner', ownerSecret);
-    assert.equal(
-      (await owner.post('/vault/initialize', { passphrase: 'a long passphrase for the tests' }))
-        .status,
-      201,
-    );
+    fixture = await materializeTelegramFixture();
+    try {
+      instance = await start(
+        { SW_PLUGINS_OFFICIAL_DIR: fixture.root },
+        {
+          pluginNetwork: new PluginNetwork({
+            resolve: () => Promise.resolve(PUBLIC),
+            transport: (request) => {
+              sent.push(request);
+              return Promise.resolve({
+                status: answer.status,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify(answer.body),
+              });
+            },
+          }),
+        },
+      );
+      running = true;
+      ({ secret: ownerSecret } = await createOwner(instance));
+      owner = await signInAs(instance, 'owner', ownerSecret);
+      assert.equal(
+        (await owner.post('/vault/initialize', { passphrase: 'a long passphrase for the tests' }))
+          .status,
+        201,
+      );
+    } catch (error) {
+      // The suite's `after` also runs when this fails; either way the private copy is removed, and only that.
+      await fixture.remove();
+      throw error;
+    }
   });
   after(async () => {
-    await stop(instance);
+    try {
+      if (running) {
+        await stop(instance);
+      }
+    } finally {
+      await fixture?.remove();
+    }
   });
 
   it('is found, sound, and asks for exactly one host and one kind of secret', async () => {
