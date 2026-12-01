@@ -487,7 +487,7 @@ describe('durable copy intent store', { skip }, () => {
     assert.deepEqual(await counts(db), before);
   });
 
-  it('keeps every row of a reservation undeletable, and names a privileged bypass as outside what it protects', async () => {
+  it('keeps every row of a reservation undeletable', async () => {
     const asked = request(seeded);
     await store.reserve(actor, asked, meta);
     const refusedDelete = async (work: Promise<unknown>) =>
@@ -510,19 +510,33 @@ describe('durable copy intent store', { skip }, () => {
       await store.recover(asked.attemptId, asked),
       await store.reserve(actor, asked, meta),
     );
+  });
+
+  it('names a privileged bypass as outside what it protects, in a schema of its own', async () => {
     // Outside the trust boundary: an owner who drops the constraint itself can damage a record. The store then
-    // neither repairs it nor returns it as an original, nor lets the same action be reserved again.
-    const schema = `"${fixture.schema}"`;
-    await fixture.withOwner(async (owner) => {
-      await owner.$executeRawUnsafe(
-        `ALTER TABLE ${schema}."artifact_copy_attempts" DROP CONSTRAINT "artifact_copy_attempts_witness_hold_fkey"`,
-      );
-      await owner.artifactCopyHold.deleteMany({
-        where: { attemptId: asked.attemptId, role: 'witness' },
+    // neither repairs it nor returns it as an original, nor lets the same action be reserved again. The damage
+    // is permanent, and on a real server the runtime readiness probe refuses a schema whose constraint is gone,
+    // so it must not share a schema with the tests that open another runtime connection after it.
+    const lone = await createApiFixture();
+    try {
+      const loneStore = storeOver(lone.database);
+      const loneSeed = await seed(lone.database.client);
+      const asked = request(loneSeed);
+      await loneStore.reserve(actor, asked, meta);
+      const schema = `"${lone.schema}"`;
+      await lone.withOwner(async (owner) => {
+        await owner.$executeRawUnsafe(
+          `ALTER TABLE ${schema}."artifact_copy_attempts" DROP CONSTRAINT "artifact_copy_attempts_witness_hold_fkey"`,
+        );
+        await owner.artifactCopyHold.deleteMany({
+          where: { attemptId: asked.attemptId, role: 'witness' },
+        });
       });
-    });
-    await assert.rejects(store.recover(asked.attemptId), incoherent);
-    await assert.rejects(store.reserve(actor, asked, meta), incoherent);
+      await assert.rejects(loneStore.recover(asked.attemptId), incoherent);
+      await assert.rejects(loneStore.reserve(actor, asked, meta), incoherent);
+    } finally {
+      await lone.drop();
+    }
   });
 
   it('accepts only an original whose receipt, audit event and digest agree with every field of the record', async () => {
