@@ -130,6 +130,33 @@ it('ships the shared original MIT text for the eight bundled Mantine packages', 
   }
 });
 
+it('ships the shared MIT text for the five bundled Floating UI packages', () => {
+  // @mantine/core is the only importer: react -> react-dom -> dom -> core, with utils below
+  // react, dom and core. Follow that chain from the real importer.
+  const reactEntry = createRequire(require.resolve('@mantine/core')).resolve('@floating-ui/react');
+  const react = packageRoot(reactEntry, '@floating-ui/react');
+  const fromReact = createRequire(reactEntry);
+  const reactDomEntry = fromReact.resolve('@floating-ui/react-dom');
+  const reactDom = packageRoot(reactDomEntry, '@floating-ui/react-dom');
+  const domEntry = createRequire(reactDomEntry).resolve('@floating-ui/dom');
+  const dom = packageRoot(domEntry, '@floating-ui/dom');
+  const coreEntry = createRequire(domEntry).resolve('@floating-ui/core');
+  const core = packageRoot(coreEntry, '@floating-ui/core');
+  const utils = [fromReact, createRequire(domEntry), createRequire(coreEntry)].map((from) =>
+    packageRoot(from.resolve('@floating-ui/utils'), '@floating-ui/utils'),
+  );
+  const shipped = readFileSync(join(notices, 'floating-ui-mit.txt'));
+  assert.match(shipped.toString('utf8'), /^MIT License/u);
+  assert.equal(shipped.length, 1089);
+  assert.equal(
+    createHash('sha256').update(shipped).digest('hex'),
+    '0e4c9a9b6c71019cbbea3bdc20b01223110a9035700f9c960c8fcbf78c2325ce',
+  );
+  for (const directory of [react, reactDom, dom, core, ...utils]) {
+    assert.deepEqual(shipped, readFileSync(join(directory, 'LICENSE')), directory);
+  }
+});
+
 it('ships the react-icons package license without altering its bytes', () => {
   const source = readFileSync(join(web, 'node_modules/react-icons/LICENSE'));
   assert.match(source.toString('utf8'), /^Copyright 2018 kamijin_fanta/u);
