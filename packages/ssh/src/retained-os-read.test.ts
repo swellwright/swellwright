@@ -35,6 +35,7 @@ import type {
   OsReadAuthority,
   OsReadExitProof,
   OsReadObservation,
+  OsReadStep,
   PreparedOsRead,
 } from './retained-os-read.js';
 import {
@@ -49,6 +50,7 @@ import {
   reframe,
 } from './retained-os-read.test.support.js';
 import type { FakeOptions } from './retained-os-read.test.support.js';
+import { recoverRetainedStep } from './retained-step-recovery.js';
 import type { SshTarget, SudoOptions } from './types.js';
 
 let counter = 0;
@@ -745,15 +747,32 @@ describe('the retained os-release read adapter', () => {
       return { ...result, world };
     }
 
+    function batchOf(step: OsReadStep) {
+      assert.ok(step.acceptedBatch, 'an accepted observation must supply its original batch');
+      return step.acceptedBatch;
+    }
+
     it('follows prepare, one release and a bounded read to a confirmed cleanup, over new connections', async () => {
       const { record } = await prepared();
       let observation = startOsReadObservation(record);
       let step = await round(record, observation);
       assert.equal(step.diagnostic, 'no-new');
+      assert.ok(!('acceptedBatch' in step));
       assert.equal(step.world.fake.helperCalls()[0]?.request?.includes('from=0\nupto=32\n'), true);
       await release(record);
       step = await round(record, observation);
       assert.equal(step.diagnostic, 'accepted');
+      assert.deepEqual(batchOf(step), {
+        attemptId: record.binding.attemptId,
+        origin: observation.origin,
+        generation: 1,
+        from: 0,
+        to: 2,
+        records: [
+          { position: 0, sequence: 1, observation: { kind: 'member-populated' } },
+          { position: 1, sequence: 2, observation: { kind: 'admission-closed' } },
+        ],
+      });
       observation = step.observation;
       assert.equal(observation.reader.cursor, 2);
       assert.deepEqual(observation.reader.assessment.outcome, { kind: 'unknown' });
@@ -761,9 +780,38 @@ describe('the retained os-release read adapter', () => {
       assert.equal(observation.sample, undefined);
       step = await round(record, observation);
       assert.equal(step.diagnostic, 'no-new');
+      assert.ok(!('acceptedBatch' in step));
       await sim.send({ op: 'advance', status: ['exit', 0] });
       step = await round(record, observation);
       assert.equal(step.diagnostic, 'accepted');
+      const batch = batchOf(step);
+      assert.deepEqual(batch, {
+        attemptId: record.binding.attemptId,
+        origin: observation.origin,
+        generation: 1,
+        from: 2,
+        to: 6,
+        records: [
+          { position: 2, sequence: 3, observation: { kind: 'exit-observed', code: 0 } },
+          { position: 3, sequence: 4, observation: { kind: 'recursive-empty' } },
+          {
+            position: 4,
+            sequence: 5,
+            observation: { kind: 'cleanup-recheck', inputId: record.inputId },
+          },
+          {
+            position: 5,
+            sequence: 6,
+            observation: { kind: 'cleanup-ack', inputId: record.inputId, recheckSequence: 5 },
+          },
+        ],
+      });
+      assert.equal(Reflect.set(batch, 'from', 0), false);
+      assert.equal(Reflect.set(batch.records, 'length', 0), false);
+      const [exit] = batch.records;
+      assert.ok(exit);
+      assert.equal(Reflect.set(exit, 'sequence', 1), false);
+      assert.equal(Reflect.set(exit.observation, 'code', 17), false);
       observation = step.observation;
       const { assessment } = observation.reader;
       assert.deepEqual(assessment.outcome, { kind: 'exit', code: 0 });
@@ -776,6 +824,81 @@ describe('the retained os-release read adapter', () => {
         sha256: 'b'.repeat(64),
       });
       assert.equal(observation.reader.cursor, 6);
+    });
+
+    it('preserves the accepted conflicting batch as one boundary without promoting historical facts', async () => {
+      const { record } = await prepared();
+      await release(record);
+      const first = await round(record, startOsReadObservation(record));
+      await sim.send({ op: 'advance', status: ['exit', 0] });
+      const conflict = await round(record, first.observation, {
+        override: (_mode, _request, genuine) =>
+          genuine === undefined
+            ? undefined
+            : reframe(genuine, (lines) =>
+                lines.map((line) =>
+                  line.startsWith('r 5 6 cleanup-ack ') ? 'r 5 31 kill-observed' : line,
+                ),
+              ),
+      });
+      assert.equal(conflict.diagnostic, 'accepted');
+      assert.equal(conflict.observation.reader.cursor, 6);
+      assert.equal(conflict.observation.reader.assessment.blocked, true);
+      assert.equal(conflict.observation.sample, undefined);
+      assert.deepEqual(batchOf(conflict), {
+        attemptId: record.binding.attemptId,
+        origin: first.observation.origin,
+        generation: 1,
+        from: 2,
+        to: 6,
+        records: [
+          { position: 2, sequence: 3, observation: { kind: 'exit-observed', code: 0 } },
+          { position: 3, sequence: 4, observation: { kind: 'recursive-empty' } },
+          {
+            position: 4,
+            sequence: 5,
+            observation: { kind: 'cleanup-recheck', inputId: record.inputId },
+          },
+          { position: 5, sequence: 31, observation: { kind: 'kill-observed' } },
+        ],
+      });
+
+      // The boundary and context here are fixture inputs, not authority derived from the returned batch.
+      const context = { binding: record.binding, host: record.host, inputId: record.inputId };
+      const original = { generation: record.generation, context };
+      const verified = { length: 6, breaks: [] };
+      const toIntake = ({ from, to, generation, records }: ReturnType<typeof batchOf>) => ({
+        from,
+        to,
+        generation,
+        records,
+        context,
+      });
+      const prefix = toIntake(batchOf(first));
+      const suffix = toIntake(batchOf(conflict));
+      const recovered = recoverRetainedStep({ original, verified, batches: [prefix, suffix] });
+      assert.equal(recovered.acceptedLength, 6);
+      assert.equal(recovered.factsThrough, 2);
+      assert.ok(recovered.unresolved.includes('conflicting-evidence'));
+      assert.deepEqual(recovered.historical, {
+        outcome: { kind: 'unknown' },
+        quiescenceProved: false,
+        cleanupConfirmed: false,
+      });
+
+      // A boundary-changing control shows why preserving the whole batch matters.
+      const rechunked = recoverRetainedStep({
+        original,
+        verified,
+        batches: [
+          prefix,
+          { ...suffix, to: 5, records: suffix.records.slice(0, 3) },
+          { ...suffix, from: 5, records: suffix.records.slice(3) },
+        ],
+      });
+      assert.equal(rechunked.factsThrough, 5);
+      assert.deepEqual(rechunked.historical.outcome, { kind: 'exit', code: 0 });
+      assert.equal(rechunked.historical.quiescenceProved, true);
     });
 
     it('only ever observes: no request but OBSERVE is sent, and no connection is reused', async () => {
@@ -983,6 +1106,7 @@ describe('the retained os-release read adapter', () => {
       // The next round proves nothing: the continuity is broken, pending proof is dropped, replay is required.
       const lost = await round(record, observation, { override: () => 'lost' });
       assert.equal(lost.diagnostic, 'unconfirmed');
+      assert.ok(!('acceptedBatch' in lost));
       assert.equal(lost.observation.replayFrom, 0);
       assert.equal(lost.observation.reader.cursor, 2);
       assert.equal(lost.observation.reader.assessment.cleanupEligible, false);
@@ -990,6 +1114,7 @@ describe('the retained os-release read adapter', () => {
       await sim.send({ op: 'advance', status: ['exit', 0] });
       const replay = await round(record, lost.observation);
       assert.equal(replay.diagnostic, 'replay-complete');
+      assert.ok(!('acceptedBatch' in replay));
       assert.equal(replay.world.fake.helperCalls()[0]?.request?.includes('from=0\nupto=2\n'), true);
       assert.equal(replay.observation.replayFrom, undefined);
       observation = replay.observation;
@@ -1084,6 +1209,7 @@ describe('the retained os-release read adapter', () => {
         const world = fresh({ override: () => answer });
         const result = await observeOsRead({ ...world.host, prepared: record, observation: base });
         assert.notEqual(result.diagnostic, 'accepted', name);
+        assert.ok(!('acceptedBatch' in result), name);
         const allowed = name === 'oversized' ? ['unconfirmed'] : ['invalid-evidence', 'refused'];
         assert.ok(allowed.includes(result.diagnostic), `${name}: ${result.diagnostic}`);
         assert.equal(result.observation.replayFrom, undefined, name);
@@ -1160,6 +1286,7 @@ describe('the retained os-release read adapter', () => {
       );
       result = await round(record, broken, { override: () => shorter });
       assert.equal(result.diagnostic, 'prefix-conflict');
+      assert.ok(!('acceptedBatch' in result));
       assert.equal(result.observation.replayFrom, 0);
     });
 
@@ -1177,6 +1304,7 @@ describe('the retained os-release read adapter', () => {
               ),
       });
       assert.equal(replay.diagnostic, 'record-conflict');
+      assert.ok(!('acceptedBatch' in replay));
       assert.equal(replay.observation.replayFrom, 0);
     });
 
@@ -1212,6 +1340,7 @@ describe('the retained os-release read adapter', () => {
           Buffer.from('SWRET/1 REFUSED\nreason=keeper-gone\norigin=helper\nSWRET/1 END 3\n'),
       });
       assert.equal(refusal.diagnostic, 'refused');
+      assert.ok(!('acceptedBatch' in refusal));
       assert.equal(refusal.observation.replayFrom, 0);
       const world = fresh(
         { fingerprint: OTHER_FINGERPRINT },
@@ -1224,6 +1353,7 @@ describe('the retained os-release read adapter', () => {
         observation: accepted,
       });
       assert.equal(key.diagnostic, 'host-key-changed');
+      assert.ok(!('acceptedBatch' in key));
       assert.equal(world.connects(), 0);
       assert.equal(key.observation.replayFrom, 0);
       const both = fresh(
@@ -1241,6 +1371,7 @@ describe('the retained os-release read adapter', () => {
       assert.equal(both.fake.calls.length, 0);
       const scope = await round(record, accepted, { loginUid: 1002 });
       assert.equal(scope.diagnostic, 'scope-changed');
+      assert.ok(!('acceptedBatch' in scope));
       assert.equal(scope.world.fake.helperCalls().length, 0);
       const unpinned = fresh({ fingerprint: OTHER_FINGERPRINT });
       const mismatch = await observeOsRead({
@@ -2435,6 +2566,7 @@ describe('revision 4: one monotonic lifetime per prepared attempt', () => {
     const world = fresh(late);
     const result = await observeOsRead({ ...world.host, prepared: record, observation });
     assert.equal(result.diagnostic, 'expired');
+    assert.ok(!('acceptedBatch' in result));
     assert.equal(result.observation, observation);
     assert.equal(result.observation.sample, undefined);
     assert.equal(result.observation.reader.cursor, 0);

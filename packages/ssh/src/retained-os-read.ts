@@ -1390,11 +1390,27 @@ export type OsReadDiagnostic =
   | 'scope-changed'
   | 'prefix-conflict';
 
+interface AcceptedOsReadBatch {
+  readonly attemptId: string;
+  /** Digest of the original prepared attempt record, not a signature of this batch. */
+  readonly origin: string;
+  readonly generation: PreparedOsRead['generation'];
+  readonly from: number;
+  readonly to: number;
+  readonly records: readonly JournalRecord[];
+}
+
 /** One observation round: the new observation, the diagnostic, and (only if nothing was proved) the bounded reason. */
 export interface OsReadStep {
   readonly observation: OsReadObservation;
   readonly diagnostic: OsReadDiagnostic;
   readonly failure?: OsReadFailure;
+  /**
+   * Only a new append on the supplied observation, never replay. Keep even a conflicting append whole:
+   * reframing it can turn partial facts into historical claims. This is data, not a receipt or authority.
+   * Reopening would still require an independently verified origin, exact prefix boundary and known gaps.
+   */
+  readonly acceptedBatch?: AcceptedOsReadBatch;
 }
 
 /**
@@ -1600,6 +1616,21 @@ export async function observeOsRead(
       next.assessment.outcome.kind === 'exit' &&
       next.assessment.outcome.code === 0 &&
       !next.assessment.blocked;
+    const acceptedBatch: AcceptedOsReadBatch | undefined =
+      result.diagnostic === 'accepted'
+        ? Object.freeze({
+            attemptId: prepared.binding.attemptId,
+            origin: base.origin,
+            generation: prepared.generation,
+            from: observed.from,
+            to: observed.to,
+            records: Object.freeze(
+              observed.records.map((record) =>
+                Object.freeze({ ...record, observation: Object.freeze({ ...record.observation }) }),
+              ),
+            ),
+          })
+        : undefined;
     return {
       observation: issue({
         reader: next,
@@ -1609,6 +1640,7 @@ export async function observeOsRead(
         hostBlocked: base.hostBlocked,
       }),
       diagnostic: result.diagnostic,
+      ...(acceptedBatch === undefined ? {} : { acceptedBatch }),
     };
   } finally {
     session.connection.close();
