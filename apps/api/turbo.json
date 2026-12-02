@@ -1,0 +1,29 @@
+{
+  "$schema": "https://turbo.build/schema.json",
+  "extends": ["//"],
+  "tasks": {
+    "test": {
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/.github/workflows/ci.yml",
+        "$TURBO_ROOT$/Dockerfile",
+        "$TURBO_ROOT$/.dockerignore",
+        "$TURBO_ROOT$/deploy/compose/docker-compose.yml",
+        "$TURBO_ROOT$/deploy/compose/pg_hba.conf",
+        "$TURBO_ROOT$/deploy/compose/backup-db.sh",
+        "$TURBO_ROOT$/deploy/compose/migrate-and-start.sh",
+        "$TURBO_ROOT$/apps/*/package.json",
+        "$TURBO_ROOT$/packages/*/package.json",
+        "$TURBO_ROOT$/scripts/check-node-test-tap.mjs",
+        "$TURBO_ROOT$/examples/baselines/fleet-node.example.yaml",
+        "$TURBO_ROOT$/examples/sidecar-node/server.mjs",
+        "$TURBO_ROOT$/examples/sidecar-node/swellwright.plugin.json",
+        "$TURBO_ROOT$/plugins/official/notify-telegram/swellwright.plugin.json",
+        "$TURBO_ROOT$/plugins/official/notify-telegram/driver.yaml",
+        "$TURBO_ROOT$/plugins/official/notify-telegram/config.schema.json",
+        "$TURBO_ROOT$/artifacts/*/manifest.json",
+        "$TURBO_ROOT$/artifacts/node-installer/install.sh"
+      ]
+    }
+  }
+}
