@@ -27,6 +27,7 @@ const notices = [
   'codicon-attribution.txt',
   'i18next-mit.txt',
   'react-i18next-mit.txt',
+  'react-router-mit.txt',
 ] as const;
 
 function run(root: string) {
@@ -63,7 +64,7 @@ it('verifies selected files without imposing a complete notice inventory', () =>
     const result = run(root);
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout.trim(), 'image-notices: 9/9');
+    assert.equal(result.stdout.trim(), 'image-notices: 10/10');
     assert.equal(result.stderr, '');
   });
 });
@@ -105,6 +106,19 @@ it('rejects the two i18next licenses when their bytes are exchanged', () => {
     rejects(root, 'i18next-mit.txt', 'digest-mismatch');
     copyFileSync(join(web, 'dist/licenses/i18next-mit.txt'), first);
     rejects(root, 'react-i18next-mit.txt', 'digest-mismatch');
+  });
+});
+
+it('rejects a changed React Router notice and its exchange with another valid notice', () => {
+  withNotices((root) => {
+    const name = 'react-router-mit.txt';
+    const filename = join(root, name);
+    const changed = Buffer.from(readFileSync(join(web, 'dist/licenses', name)));
+    changed.write('X', 'utf8');
+    writeFileSync(filename, changed);
+    rejects(root, name, 'digest-mismatch');
+    copyFileSync(join(root, 'tanstack-query-mit.txt'), filename);
+    rejects(root, name, 'digest-mismatch');
   });
 });
 
