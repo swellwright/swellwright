@@ -179,6 +179,16 @@ it('ships the original MIT texts of i18next and react-i18next, which differ from
   assert.deepEqual(shippedReact, reactI18next);
 });
 
+it('ships the original React Router MIT license without altering its bytes', () => {
+  const source = readFileSync(join(web, 'node_modules/react-router/LICENSE.md'));
+  const shipped = readFileSync(join(notices, 'react-router-mit.txt'));
+  assert.equal(
+    createHash('sha256').update(source).digest('hex'),
+    '77c9ee6a9c5d5782fb0c50b50d101189116314c14f7df0a1b0d385fc96a7ba49',
+  );
+  assert.deepEqual(shipped, source);
+});
+
 it('ships the react-icons package license without altering its bytes', () => {
   const source = readFileSync(join(web, 'node_modules/react-icons/LICENSE'));
   assert.match(source.toString('utf8'), /^Copyright 2018 kamijin_fanta/u);

@@ -110,6 +110,11 @@ The bundle also includes the application's direct i18n dependencies `i18next` 26
 each byte for byte as `dist/licenses/i18next-mit.txt` and
 `dist/licenses/react-i18next-mit.txt`.
 
+The browser bundle includes the application's direct `react-router` 7.18.5
+dependency (MIT, Copyright (c) React Training LLC 2015–2019, Remix Software
+Inc. 2020–2021, and Shopify Inc. 2022–2023). The build copies its installed
+license byte for byte as `dist/licenses/react-router-mit.txt`.
+
 ## Code editor (MIT)
 
 The script editor and the command box of the console are Monaco, as the code editors of the Remnawave panel (ADR 0038). They are ordinary dependencies at the versions the panel pins, bundled with the console (nothing is fetched from a CDN):
