@@ -211,7 +211,7 @@ describe('the legal documents of the repository root in the image', () => {
     const step = imageStepText();
     // The selected web notice check is unchanged.
     assert.match(step, /apps\/web\/scripts\/check-image-notices\.mjs\)"/u);
-    assert.match(step, /'image-notices: 10\/10'/u);
+    assert.match(step, /'image-notices: 24\/24'/u);
     // The new check: the hashes come from the checkout being built, not from a pinned expectation.
     assert.match(step, /sha256sum < LICENSE/u);
     assert.match(step, /sha256sum < THIRD_PARTY_NOTICES\.md/u);
@@ -500,7 +500,7 @@ describe(
           timeout: 'shift\nexec "$@"',
           docker: [
             'case " $* " in',
-            "  *' /app/web/licenses '*) echo 'image-notices: 10/10' ;;",
+            "  *' /app/web/licenses '*) echo 'image-notices: 24/24' ;;",
             "  *) printf '%s\\n' \"$*\" >> records/root-calls; echo 'image-root-notices: 2/2' ;;",
             'esac',
           ].join('\n'),
@@ -542,7 +542,7 @@ describe(
       const { result, rootCalls } = runStep(undefined);
       assert.ifError(result.error);
       assert.equal(result.status, 0, result.stderr);
-      assert.match(result.stdout, /^image-notices: 10\/10$/mu);
+      assert.match(result.stdout, /^image-notices: 24\/24$/mu);
       assert.match(result.stdout, /^image-root-notices: 2\/2$/mu);
       assert.ok(rootCalls.includes(`- /app ${licenseHash} ${noticesHash}`), rootCalls);
     });

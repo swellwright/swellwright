@@ -352,7 +352,7 @@ jobs:
           # Use the same nonroot, read-only container; do not pass its environment to Node.
           result="$(timeout 30s docker compose exec -T swellwright env -i \
             /usr/local/bin/node --input-type=module - /app/web/licenses < apps/web/scripts/check-image-notices.mjs)"
-          if [ "$result" != 'image-notices: 10/10' ]; then
+          if [ "$result" != 'image-notices: 24/24' ]; then
             echo 'The image notice checker did not confirm all selected files.' >&2
             exit 1
           fi
