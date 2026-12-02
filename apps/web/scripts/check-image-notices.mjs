@@ -17,6 +17,7 @@ const notices = [
   ['codicon-attribution.txt', '1e2460a617396aee3f0df1ee0f380f617e2284e078b00bc6b87f95310033afa8'],
   ['i18next-mit.txt', '1cd0a2b02a6cc40ef8ee16310d13eeffdd7b5de4a562fd3ee7c921d8eb54f60a'],
   ['react-i18next-mit.txt', '29b8ae456ef442e53a98df183ad088cf98c2ece73aa84c462330c43e665b8ab2'],
+  ['react-router-mit.txt', '77c9ee6a9c5d5782fb0c50b50d101189116314c14f7df0a1b0d385fc96a7ba49'],
 ];
 
 function failure(name, category) {
