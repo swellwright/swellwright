@@ -261,6 +261,7 @@ function browserNotices(): Plugin {
         [join(root, 'node_modules/@tabler/icons-react/LICENSE'), 'tabler-icons-react-mit.txt'],
         [join(root, 'node_modules/dayjs/LICENSE'), 'dayjs-mit.txt'],
         [join(root, 'node_modules/react-icons/LICENSE'), 'react-icons-mit.txt'],
+        [join(root, 'node_modules/react-router/LICENSE.md'), 'react-router-mit.txt'],
         // Both are direct dependencies of the application with their own MIT texts.
         [join(root, 'node_modules/i18next/LICENSE'), 'i18next-mit.txt'],
         [join(root, 'node_modules/react-i18next/LICENSE'), 'react-i18next-mit.txt'],
