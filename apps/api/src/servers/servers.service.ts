@@ -777,13 +777,19 @@ export class ServersService {
       priority: number;
     }[];
   }> {
-    const row = await this.db.server.findUnique({
-      where: { id },
-      include: {
-        hostKeys: { orderBy: [{ acceptedAt: 'asc' }, { id: 'asc' }] },
-        access: { orderBy: [{ priority: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }] },
-      },
-    });
+    // An `include` is several SELECTs, so the row and its relations are read in one RepeatableRead snapshot: the
+    // revision, address, keys and entries returned always belong to the same state of the server.
+    const row = await this.db.$transaction(
+      (tx) =>
+        tx.server.findUnique({
+          where: { id },
+          include: {
+            hostKeys: { orderBy: [{ acceptedAt: 'asc' }, { id: 'asc' }] },
+            access: { orderBy: [{ priority: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }] },
+          },
+        }),
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+    );
     if (!row) {
       throw new NotFoundException('There is no such server.');
     }
