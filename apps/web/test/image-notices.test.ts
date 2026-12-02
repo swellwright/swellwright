@@ -4,8 +4,10 @@ import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -28,7 +30,30 @@ const notices = [
   'i18next-mit.txt',
   'react-i18next-mit.txt',
   'react-router-mit.txt',
+  'fira-mono.txt',
+  'montserrat.txt',
+  'unbounded.txt',
+  'country-flag-emoji-polyfill.md',
+  'twemoji-country-flags.txt',
+  'react-runtime-mit.txt',
+  'mantine-mit.txt',
+  'motion-mit.txt',
+  'framer-motion-mit.txt',
+  'floating-ui-mit.txt',
+  'monaco-editor-mit.txt',
+  'monaco-editor-third-party-notices.txt',
+  'react-transition-group-bsd-3-clause.txt',
+  'dayjs-mit.txt',
 ] as const;
+// The 14 notices added to the verifier after the first ten.
+const added = notices.slice(10);
+
+function differences(actual: readonly string[], expected: readonly string[]) {
+  return {
+    missing: expected.filter((name) => !actual.includes(name)).sort(),
+    extra: actual.filter((name) => !expected.includes(name)).sort(),
+  };
+}
 
 function run(root: string) {
   return spawnSync(process.execPath, ['--input-type=module', '-', root], {
@@ -64,8 +89,71 @@ it('verifies selected files without imposing a complete notice inventory', () =>
     const result = run(root);
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout.trim(), 'image-notices: 10/10');
+    assert.equal(result.stdout.trim(), 'image-notices: 24/24');
     assert.equal(result.stderr, '');
+  });
+});
+
+it('covers exactly the notices the fresh web build declares, in both directions', () => {
+  // The build output is compared with this reviewed list, so a notice added to the build without
+  // review fails here, and so does one that disappeared from the build.
+  const built = readdirSync(join(web, 'dist/licenses'));
+  assert.deepEqual(differences(built, notices), { missing: [], extra: [] });
+  // The verifier must name the same set: a stale list in the script is as wrong as a stale list here.
+  const listed = [...readFileSync(script, 'utf8').matchAll(/'([A-Za-z0-9.-]+\.(?:txt|md))'/gu)]
+    .map((match) => match.slice(1, 2))
+    .flat();
+  assert.equal(new Set(listed).size, listed.length, 'the verifier names a notice twice');
+  assert.deepEqual(differences(listed, notices), { missing: [], extra: [] });
+  assert.equal(notices.length, 24);
+});
+
+it('reports a stale list or an unreviewed output in the inventory comparison', () => {
+  assert.deepEqual(differences(notices.slice(1), notices), { missing: [notices[0]], extra: [] });
+  assert.deepEqual(differences([...notices, 'new-notice.txt'], notices), {
+    missing: [],
+    extra: ['new-notice.txt'],
+  });
+});
+
+it('keeps the largest notice within the verifier size limit', () => {
+  const largest = Math.max(
+    ...notices.map((name) => statSync(join(web, 'dist/licenses', name)).size),
+  );
+  assert.ok(largest <= 64 * 1024, `${String(largest)} bytes`);
+  assert.equal(
+    statSync(join(web, 'dist/licenses/monaco-editor-third-party-notices.txt')).size,
+    63064,
+  );
+});
+
+it('rejects a changed byte in each of the newly covered notices', () => {
+  withNotices((root) => {
+    for (const name of added) {
+      const filename = join(root, name);
+      const original = readFileSync(filename);
+      const changed = Buffer.from(original);
+      changed[0] = changed[0] === 0x58 ? 0x59 : 0x58;
+      writeFileSync(filename, changed);
+      rejects(root, name, 'digest-mismatch');
+      writeFileSync(filename, original);
+    }
+  });
+});
+
+it('rejects an empty or non-regular newly covered notice', () => {
+  withNotices((root) => {
+    for (const name of added) {
+      const filename = join(root, name);
+      const original = readFileSync(filename);
+      writeFileSync(filename, '');
+      rejects(root, name, 'empty');
+      unlinkSync(filename);
+      mkdirSync(filename);
+      rejects(root, name, 'not-regular');
+      rmSync(filename, { recursive: true });
+      writeFileSync(filename, original);
+    }
   });
 });
 

@@ -18,6 +18,31 @@ const notices = [
   ['i18next-mit.txt', '1cd0a2b02a6cc40ef8ee16310d13eeffdd7b5de4a562fd3ee7c921d8eb54f60a'],
   ['react-i18next-mit.txt', '29b8ae456ef442e53a98df183ad088cf98c2ece73aa84c462330c43e665b8ab2'],
   ['react-router-mit.txt', '77c9ee6a9c5d5782fb0c50b50d101189116314c14f7df0a1b0d385fc96a7ba49'],
+  // The fonts, runtime and remaining browser notices. Each hash is that of the original text: the
+  // installed package license (or tracked Vite attribution for Twemoji), not of the dist copy.
+  ['fira-mono.txt', '18aabf190848725e2576eefb5c29ba06aac1029d02132252a7f312eac2e50cf3'],
+  ['montserrat.txt', 'f429f739351287574c0c3175a9222bb3e49c7cad3f568a04f2c08d74c107724e'],
+  ['unbounded.txt', '48a780bc857729859e54d1e691b05792894a26634edc1c4b5dbeabffe6941758'],
+  [
+    'country-flag-emoji-polyfill.md',
+    'c0faf8bdf2c30202efbfbaa38ab2f903c2f1c3650fd41a659df5fc73bd2938c5',
+  ],
+  ['twemoji-country-flags.txt', 'ad3d23f815fff4a6ae8f834ffa63e5cd1c86e661fb7097a07dc369a0fff1da79'],
+  ['react-runtime-mit.txt', 'da6d3703ed11cbe42bd212c725957c98da23cbff1998c05fa4b3d976d1a58e93'],
+  ['mantine-mit.txt', '61c765e625bc25d55143f14de7554685c52f21d9e671d3d204304691a163d06a'],
+  ['motion-mit.txt', '1bf0dc3f7727723e5a032ed12164a47cf92c05204cb1a3485f123c24e2833ed1'],
+  ['framer-motion-mit.txt', '5ff46083b88563822b0560dd6221ab89d2f74bc97a52d4c97a75020fd62c6f32'],
+  ['floating-ui-mit.txt', '0e4c9a9b6c71019cbbea3bdc20b01223110a9035700f9c960c8fcbf78c2325ce'],
+  ['monaco-editor-mit.txt', '33e4ff1a06ef62ba21788ea162564ee8165269a24a9ce6ef301837447eab0ac6'],
+  [
+    'monaco-editor-third-party-notices.txt',
+    '790537262fc78a764e121e6b92b959bcd3f5c310b47d9d9b9e92e17fe0af5336',
+  ],
+  [
+    'react-transition-group-bsd-3-clause.txt',
+    'b9adc17ad75a847d8743be2843935f0842a0ea4f45e7b0c7e17ed0be98614b9b',
+  ],
+  ['dayjs-mit.txt', '5faab7526d055651be3aab769d58897be6bd91f3d39d137f25f12dba1b31d5dc'],
 ];
 
 function failure(name, category) {

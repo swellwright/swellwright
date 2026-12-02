@@ -84,6 +84,43 @@ unresolved admission and the hold separate so evidence expiry cannot free the re
 `MAX_PREFIX` of 256 is an input cap, not a durable retention limit. Retention and disposal policy require a
 separate operator decision.
 
+### Candidate witness for the first fixed-read S0 trial
+
+For this fixed S0 read only, trust the verified original client as the author of its own historical intake decision.
+A separately controlled witness records that decision when intake accepts the batch and retains the expected boundary
+independently of archive restoration. It does not independently observe the host. A trusted local controller binds
+one verified client instance to the witness through a private, one-use capability. There is no public signing or
+import endpoint. These are proposed trial requirements, not existing capabilities or permission to run the trial.
+
+- **Register one round.** Preregister the exact attempt and operation. Bind the host-assigned `PREPARED` identity
+  only after existing verification of the preparation receipt. Before admission, the controller sets the byte and
+  round caps and a monotonic deadline. Durable registration of the exclusive observation round consumes the
+  capability. Start at cursor zero without proof of an empty prefix. No new batch, replay, interruption, a late
+  result, a cap violation, or refusal leaves the capability spent. The round cannot resume or renew after process
+  death. Resolve uncertainty only by looking up the exact attempt read-only; never retry the read, redispatch, or
+  reuse a terminal attempt.
+- **Seal one acceptance event.** Preserve the original batch emitted by
+  [PR #144](https://github.com/swellwright/swellwright/pull/144). The authenticated event binds the framing
+  version, original client, round and verified `PREPARED` identity, previous cursor and accepted boundary,
+  and exact ordered records, original batch boundaries and explicit gaps. Record a gap at position zero explicitly
+  without fabricating a reducer break at zero. Permit at most one terminal accepted batch. Persist the archive
+  durably before atomically advancing the witness conditional on the registered round and previous cursor.
+  Acknowledge the seal only after the witness advance is durable. This acknowledgment is not the preparation
+  receipt: it follows observation and proves neither pre-effect admission nor authority for a new effect.
+- **Reopen independently.** A fresh read-only process obtains the expected boundary from the witness, not the
+  untrusted archive. Compare the exact binding, order, version, framing, boundaries and gaps. A missing or
+  mismatched archive yields no trusted facts, even if the seal exists. The accepted boundary records intake,
+  not historical assessment: derive `factsThrough` only from the consistent prefix within that boundary.
+  Retention and disposal are separate policy decisions; loss of evidence never releases the E4 hold.
+
+The one-seal trial passes only with a positive fixed S0 observation and fresh-process reopen, and with refusal
+of a switched client or altered or missing framing or gaps. A crash before durable witness advance leaves no seal
+to trust; after it, only the exact sealed boundary may be recovered, read-only. A stale-boot record is historical
+only. Passing this trial does not prove independent currentness. The witness itself must not be silently rolled
+back. A first-seal trial cannot supply two past genuine seals: rejecting a joint rollback of the archive and witness
+to an older authentic state requires a separate bounded control. Until independent currentness is demonstrated,
+recovery remains blocked even if the one-seal trial passes.
+
 ## Alternatives and consequences
 
 - **Keep S0 only.** A volatile trusted keeper serves the fixed read while its identity and continuity can be proved,
