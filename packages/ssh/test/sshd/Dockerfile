@@ -7,7 +7,7 @@
 # Run it with --init: detached steps leave orphans that something has to reap, as init does on a real server.
 # Ubuntu 24.04 like the servers the tool is built for: dash as /bin/sh, util-linux (setsid), coreutils, sudo.
 # The base image is pinned by digest; Dependabot proposes new ones.
-FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends openssh-server sudo procps \
