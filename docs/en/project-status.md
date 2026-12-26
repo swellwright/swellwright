@@ -1,85 +1,132 @@
 # Project status
 
-Baseline: `phase-3-complete`, commit `19cdee2`, 2026-11-22. This is a pre-alpha
-implementation, not a production release. API description version: 0.34.0.
+Pre-alpha, not a production release. Phases 1–3 are largely built, phase 4 has its engine
+core and protective slices but no workflow a person can start, and phases 5–10 have not
+begun. Status as of 2026-12-26, `main` at `c3657fb`. API description version: 0.34.0.
+Current code, contracts and accepted ADRs establish what is implemented; the design
+documents describe the target.
 
-## Implemented
+## Phases 1–3: largely built, not everything that was planned
 
-- Phase 1: API/web shell, password and TOTP, users/roles/sessions/tokens, step-up,
-  audit, vault, i18n, container packaging, plugin discovery/approval/runtime,
-  declarative drivers and sidecar gateway.
-- Phase 2: server inventory, pinned SSH host keys, access/facts, detached command
-  runs, scripts, SFTP and versioned installer artifacts.
+- Phase 1: API/web shell, password and TOTP, users/roles/sessions/tokens, step-up, audit,
+  vault, i18n, container packaging, plugin discovery/approval/runtime, declarative drivers
+  and the sidecar gateway.
+- Phase 2: server inventory, pinned SSH host keys, access/facts, detached command runs,
+  scripts, SFTP and the versioned node installer artifact.
 - Phase 3: read-only Remnawave 3.4 client and browsers, snapshots/diff, conventions,
   reconciliation, impact calculation, read API console, baseline checks and dashboard.
 
-Commands currently run through the API's command runner. `apps/worker` and
-`packages/policy` are skeletons; `packages/engine` holds the core and the loop of the engine,
-and `apps/api` the store over PostgreSQL and the runner that starts the loop with the
-application (see below), but the catalogue of workflows is empty: there is still no durable
-workflow system for people.
-CLI, probe agent, web terminal, panel writes and full deploy/rollback workflows remain
-planned. Architecture diagrams describe the target system unless stated otherwise.
+Missing from the original content of these phases (checked against the code):
 
-The credential destination upgrade and its operator steps are described in
-[draft ADR 0051](../adr/0051-explicit-secret-destinations.md). Carried-over SSH
-references and panel settings need explicit approval before credentials can be
-used. Legacy command and baseline work without a recorded destination revision
-does not start SSH work. Panel live comparisons and scheduling, and current
-baseline fleet results, are scoped to the recorded connection or revision;
-historical records remain readable under existing access controls.
+- Phase 1: no Prometheus metrics endpoint; no manual-mode DNS/hosting in the core; of the
+  planned official plugins only `notify-telegram` has code, and no product feature calls a
+  plugin's extension methods yet (plugins can be discovered, approved, configured and
+  checked); plugin code does not run in a separate worker: a plugin with code runs in a
+  restricted Node process started by the API (ADR 0028), a declarative driver (this is
+  what `notify-telegram` is) is executed by the core itself without a process of its own
+  (ADR 0030), and a sidecar is a container the operator starts from an exported Compose
+  fragment (ADR 0031); no Scalar docs at `/docs`, no RFC 9457 error format (errors use
+  the envelope in `packages/contracts/src/errors.ts`), no WebSocket or SSE endpoint.
+- Phase 2: no `node-engine` artifact (snapshot, undo plan and safety timer on the node), no
+  web terminal.
+- Phase 3: the connection wizard accepts a token that the operator pastes; creating a
+  scoped token through an administrator login is not built (ADR 0041). Drift is checked,
+  not fixed.
 
-The [PostgreSQL role split](../adr/0052-postgresql-owner-and-runtime-roles.md) keeps the
-owner out of the API and admits a separate runtime login on startup. The
-[Compose runbook](../../deploy/compose/README.md) is the source for first launch,
-maintenance, and restore. PR #86 merged as `9008acc` after all 14 CI checks passed
-on `817cb76`. On a separate disposable Linux setup with PostgreSQL 17 and Valkey,
-the full API suite passed under the restricted runtime role (1,409/1,409, no
-skips or TODOs). Disposable tests of the shipped Compose setup verified a fresh
-launch, a cutover from a populated owner-only deployment that preserved the
-original volume, and logical backup and restore into a new volume with verification
-of the pre-cutover audit checkpoint. Physical restore and direct TLS to an
-external PostgreSQL server were not tested. This was not a production deployment
-or acceptance of phase 4.
+## Phase 4: engine core and protective slices, no workflows
 
-## Before phase 4
+What exists:
 
-1. The engine core is decided: [ADR 0048](../adr/0048-engine-core.md), accepted on
-   2026-11-25 (runs and locks in PostgreSQL only, a lease with a fence token, and the loop
-   in the API process because the vault key lives there). [ADR 0054](../adr/0054-m4-policy-admission-and-recovery.md)
-   records the accepted design for policies P-001 through P-016, action admission,
-   recovery after an uncertain effect, and rollback limits. Enforcement and acceptance
-   tests are still pending. [ADR 0057](../adr/0057-m4a-one-reversible-lab-action.md)
-   (accepted on 2026-12-26) narrows the first proof of them to one reversible action on
-   one disposable lab target; only its contract types and fixtures exist, with no route,
-   policy, step, emulator, table or screen. Follow-ups also include operator access to `panel:console`,
-   restricted SSH admin keys, snapshot
-   retention and how a separate worker process would get secrets. Built so far: the pure
-   core in `packages/engine`: the state tables of a run and of a step (the run diagram in
-   `docs/en/architecture.md` is checked against the table by a test), resource locks in one
-   fixed order, the lease and fence arithmetic, the plan with its approval hash, the order
-   and the verdict of an undo, the recovery of an interrupted step and the step contract;
-   and the loop (`Worker`) over a `RunStore` port with a store in memory and one over
-   PostgreSQL (the tables `runs`, `run_steps`, `undo_records`, `run_events` and
-   `resource_locks`, migration `20261125000000_create_runs`), both held to the same suite
-   and the same scenarios: a worker killed at each point, a stalled worker, contested
-   locks, cancel and pause; several loops on one server are tested in CI. The loop now runs
-   inside the API process (`EngineRunner`: it starts with the application and stops
-   before the database and the vault, a step in hand is asked to give up, and a run
-   waits with `vault_sealed` while the vault is sealed); a run is made from a workflow
-   and its parameters (`EngineRunsService`, no route yet, the catalogue of the build is
-   empty). The slice was read in full by three reviewers before it was published and
-   hardened (ADR 0048, "The review of the fourth slice"). Not built yet: the ports for SSH and the panel, undo execution, delivery of
-   secret values to steps with the check of their output, and the lab acceptance on a
-   real panel and real nodes.
-2. Verify deploy/resume/rollback with a disposable lab, independent fallback access, real
-   PostgreSQL and fault injection. A PGlite development stand cannot establish correctness
-   under concurrent PostgreSQL transactions.
+- The pure engine core in `packages/engine` and the loop over a PostgreSQL store, running
+  inside the API process (ADR 0048). A run is made from a workflow and its parameters
+  (`EngineRunsService`), but the catalogue of workflows is empty and there is no route to
+  start a run. There is no durable workflow system for people yet.
+- Accepted design for policies P-001–P-016, action admission, recovery after an uncertain
+  effect and the limits of rollback ([ADR 0054](../adr/0054-m4-policy-admission-and-recovery.md));
+  enforcement and acceptance tests are pending.
+- Internal, not connected to any product path, route or job:
+  - a fixed, retained SSH read of `/etc/os-release` proved on a disposable host
+    ([ADR 0053](../adr/0053-retained-fixed-read-on-a-lab-host.md));
+  - an immutable store of copy intents for artifact placement, with the PostgreSQL 17 schema
+    check passed in PR #124 ([ADR 0055](../adr/0055-immutable-copy-intent-records.md)).
+- Proposed only: recovery of historical evidence for a retained SSH attempt
+  ([ADR 0056](../adr/0056-a1-retained-evidence-recovery.md)). It authorizes no migration,
+  caller or host operation.
+- Defensive work from the full review of 2026-11-25: explicit secret destinations
+  ([ADR 0051](../adr/0051-explicit-secret-destinations.md)), PostgreSQL owner/runtime roles
+  ([ADR 0052](../adr/0052-postgresql-owner-and-runtime-roles.md)), soft lockout and the
+  credential epoch (ADR 0049) and plugin boundaries (ADR 0050).
 
-This list records pending work; it does not authorize live fleet operations. Update it
-when a finding is resolved. Historical ADRs remain records of the decisions at that time.
+Not built: workflows (Adopt, Verify, Deploy, Redeploy, Rollback), SSH and panel ports for
+the engine, undo execution, delivery of secret values to steps with a check of their
+output, policy enforcement and approvals, a public run events API (the engine's internal
+journal of run events exists: the PostgreSQL store writes and reads `run_events`), workflow
+screens (the existing Runs screen shows command runs only), and acceptance on a disposable
+lab. Other limits in the code: Valkey is used only for the readiness check; an
+artifact push writes its `ServerArtifact` record after the copy, so a lost confirmation can
+leave a file without a record (the intent store above is meant to close this, but is not
+wired in).
 
-## Found and fixed before phase 4
+### Plan for phase 4 delivery (planned, not built)
+
+This is the agreed order of work, not a description of the code. The acceptance criteria of
+M4 are unchanged.
+
+1. A narrow slice that is lab-only: one change, an independent check and a rollback,
+   first against an emulator, then against a disposable server.
+2. Live Verify and Adopt.
+3. Deploy and Rollback.
+4. Redeploy and M4 acceptance.
+
+The first step is defined by [ADR 0057](../adr/0057-m4a-one-reversible-lab-action.md)
+(accepted on 2026-12-26): one reversible action on one disposable lab target. Only its
+contract types and fixtures exist, with no route, policy, step, emulator, table or screen.
+
+The M4 rollback criterion ("restores the pre-run snapshot") is read as
+[ADR 0054](../adr/0054-m4-policy-admission-and-recovery.md) defines it: restore only the
+state the run touched, and confirm it with a fresh independent check after proof that the
+earlier operation can no longer write.
+
+Proving evidence against a restored or rolled-back database (ADR 0056) is not part of M4.
+After a database restore, writes stay disabled until a person has checked the result; that
+manual check does not remove uncertainty about external effects already sent.
+
+Phases 5–10 (DNS and certificates, fleet operations, Remnawave write features, probes,
+terminal and hardening, release) are not started. `apps/worker`, `apps/cli`,
+`apps/probe-agent`, `packages/policy` and `packages/steps` are skeletons. See the
+[roadmap](roadmap.md).
+
+## Other notes
+
+- Commands currently run through the API's command runner; its existence does not mean the
+  general engine is ready.
+- The credential destination rules are described in
+  [ADR 0051](../adr/0051-explicit-secret-destinations.md). Carried-over SSH references and
+  panel settings need explicit approval before credentials can be used. Legacy command and
+  baseline work without a recorded destination revision does not start SSH work. Panel live
+  comparisons and scheduling, and current baseline fleet results, are scoped to the
+  recorded connection or revision; historical records remain readable under existing access
+  controls.
+- The [PostgreSQL role split](../adr/0052-postgresql-owner-and-runtime-roles.md) keeps the
+  owner out of the API and admits a separate runtime login on startup. The
+  [Compose runbook](../../deploy/compose/README.md) is the source for first launch,
+  maintenance and restore. PR #86 merged as `9008acc` after all 14 CI checks passed on
+  `817cb76`. On a separate disposable Linux setup with PostgreSQL 17 and Valkey, the full
+  API suite passed under the restricted runtime role (1,409/1,409, no skips or TODOs).
+  Disposable tests of the shipped Compose setup verified a fresh launch, a cutover from a
+  populated owner-only deployment that preserved the original volume, and logical backup
+  and restore into a new volume with verification of the pre-cutover audit checkpoint.
+  Physical restore and direct TLS to an external PostgreSQL server were not tested. This
+  was not a production deployment or acceptance of phase 4.
+- The real-sshd test fixture of `packages/ssh` (`packages/ssh/test/sshd/`) runs Ubuntu
+  26.04. Ubuntu 24.04, the OS the design targets for nodes, is not covered by that suite.
+  The retained-read module of ADR 0053 was proved separately on a disposable Ubuntu 24.04
+  host.
+
+This page records state; it does not authorize live fleet operations. Update it when a
+finding is resolved. Historical ADRs remain records of the decisions at that time.
+
+## Found and fixed before phase 4 (historical)
 
 Every intermittent CI failure had a cause in the code or in the test; none was retried away.
 

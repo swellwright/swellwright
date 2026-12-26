@@ -1,6 +1,6 @@
 # ADR 0041: The connection to a Remnawave panel and the read model of its objects
 
-Status: accepted
+Status: accepted; the statement that a snapshot keeps the unmasked object, encrypted, is superseded by [ADR 0043](0043-panel-snapshots-and-diff.md): snapshots hold masked values only
 
 ## Context
 Phase 3 is "panel integration" (`docs/en/design/11-roadmap.md`): Swellwright connects to a Remnawave panel and reads all of it, and on that the snapshots and diff, the convention linter, the impact calculator, the API console and the dashboard are built. This slice is their foundation: a typed client that can only read, the connection with its credential in the vault, normalised views of the panel's objects with every secret masked, and the console pages that show them. The design is `docs/en/design/04-remnawave-integration.md` (compatibility, tokens, the "panel as source of truth" model), `02-data-model.md` (`PanelConnection`), `05-security.md` (panel tokens) and `03-scenarios.md` (P01). The panel's frontend is the model for the pages (ADR 0032, 0033).

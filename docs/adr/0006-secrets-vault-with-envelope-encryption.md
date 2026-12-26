@@ -1,6 +1,6 @@
 # ADR 0006: Secrets vault with envelope encryption, sealed on start
 
-Status: accepted
+Status: accepted; refined by [ADR 0018](0018-the-vault-key-hierarchy-and-its-first-slice.md): the key-encryption key is random and wrapped by the passphrase and a recovery key, and Shamir shares of the recovery key and the key file are not built
 
 ## Context
 Swellwright holds the keys to a whole fleet: panel tokens, SSH credentials, DNS and provider credentials. A stolen database, dump or backup must not reveal them.

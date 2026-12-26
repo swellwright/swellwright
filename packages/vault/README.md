@@ -2,4 +2,4 @@
 
 Envelope encryption, sealing, rotation.
 
-Status: planned, no code yet. See `docs/en/` for the design.
+Status: empty placeholder. The vault is built, but it lives in `apps/api/src/vault` (ADR 0018, 0024); this package has no code.
