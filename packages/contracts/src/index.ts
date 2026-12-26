@@ -6,6 +6,8 @@ export * from './checks.js';
 export * from './commands.js';
 export * from './dashboard.js';
 export * from './errors.js';
+export * from './m4a.js';
+export * from './m4a-fixtures.js';
 export * from './masks.js';
 export * from './openapi.js';
 export * from './panel-console.js';

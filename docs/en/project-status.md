@@ -78,6 +78,10 @@ M4 are unchanged.
 3. Deploy and Rollback.
 4. Redeploy and M4 acceptance.
 
+The first step is defined by [ADR 0057](../adr/0057-m4a-one-reversible-lab-action.md)
+(accepted on 2026-12-26): one reversible action on one disposable lab target. Only its
+contract types and fixtures exist, with no route, policy, step, emulator, table or screen.
+
 The M4 rollback criterion ("restores the pre-run snapshot") is read as
 [ADR 0054](../adr/0054-m4-policy-admission-and-recovery.md) defines it: restore only the
 state the run touched, and confirm it with a fresh independent check after proof that the

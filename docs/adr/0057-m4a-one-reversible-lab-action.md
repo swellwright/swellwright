@@ -1,0 +1,226 @@
+# ADR 0057: M4a — one reversible action on one disposable lab target
+
+Status: accepted on 2026-12-26. Acceptance of this ADR is not authorization to access a host.
+
+Nothing in this ADR is implemented except what the pull request that publishes it adds: the contract types and
+fixtures in `packages/contracts` (`m4a.ts`, `m4a-fixtures.ts`). There is no route, no policy, no step, no emulator,
+no database table and no screen yet, and no host has been contacted. Everything below that is phrased as a rule
+describes what the slices listed under "Delivery" must build and prove; none of it has been run.
+
+## Context
+
+[ADR 0054](0054-m4-policy-admission-and-recovery.md) records the owner decisions on approval, the effect guard and
+recovery after an uncertain effect for all of M4, and says that none of its gates has been run. M4 as a whole (Adopt,
+Verify, Deploy, Rollback, Redeploy) is too large to prove at once, and the most dangerous property, that a server
+refuses a command that arrives late, including the very first delivery of it, cannot be shown by an attempt number
+and a lock file alone. M4a is the smallest vertical slice that exercises every one of those rules end to end on one
+action that can do no harm beyond one marker file in a private directory, and that has an exact inverse. It is built
+first on an emulator and in PostgreSQL, and only then, with a separate authorization, against one real disposable
+host.
+
+## Decision and scope
+
+M4a is a vertical slice of M4, not Deploy, Redeploy, or fleet admission.
+The only apply action is `lab.marker.create.v1`; its only inverse is `lab.marker.remove.v1`.
+There is one configured disposable target, one private directory, and one fixed marker slot.
+The required preimage is an absent marker. A pre-existing entry blocks create.
+The caller supplies neither a host, path, command, credential, payload, nor an executable.
+The marker contains only a protocol version and the creating attempt's public identifier.
+The helper, private directory, and receiver ledger are provisioned separately before the run.
+Provisioning is not a hidden workflow step. M4a never installs the helper or copies an artifact.
+`helperDigest` identifies the reviewed helper provisioned before the run; it is not a payload digest or a copy
+receipt. The trusted receiver admission boundary must verify that the implementation it will execute matches the
+approved digest, without a replacement gap between check and use. A caller-supplied digest or an unverified helper
+self-report is not evidence. If identity cannot be established, refuse; never upload, replace or repair the helper as
+part of the run. ADR 0055 is not invoked.
+No panel, DNS, access, service, firewall, or other node configuration is changed.
+The build defaults to disabled; emulator mode cannot resolve a real destination.
+
+## Plan, authority, and intent
+
+Plan on the server from a registered workflow; never execute a client-supplied plan.
+The immutable registry keys are `lab.marker.apply.v1` and `lab.marker.rollback.v1`. The DTO exposes the exact key and
+its derived `workflowVersion` (`1`). The existing `PlanHash` covers the versioned key. An incompatible workflow or step
+definition gets a new key; execution must resolve the exact planned definitions or refuse, never substitute the latest
+version.
+Show target alias, action, expected absence or ownership, verification, inverse, and exclusions.
+For M4a v1, create and remove are both `high` risk, including in emulator mode. P-001 requires a separate interactive
+owner approval and fresh step-up for each; observe is read-only and still requires current access. P-002 requires a
+fresh scoped preimage (absence for create; exact attempt ownership for remove), the declared inverse or restoration
+postcondition, exclusions and independent post-check. P-016 requires verified membership of the exact target and its
+entire effect scope in the authorized lab set; require `sw-lab` where taggable and explicit identity and membership
+otherwise. An alias, tag or lab-mode flag alone is insufficient. Evaluate at plan and receiver admission; missing or
+changed evidence blocks despite approval. The client never selects the target.
+Bind `PlanHash`, direction, action and attempt IDs, target installation epoch, admission generation, host pin,
+access and destination revisions, the revision of the authorized lab set and the mandatory evidence it was admitted
+on (with its expiry), the digest of the reviewed helper, slot, policy version, and validity window. The admission
+generation is separate from the installation epoch.
+Undo has a new attempt and approval and refers to the exact successful create attempt.
+An interactive owner may deliberately approve their own request; record that fact.
+High risk requires fresh step-up. Approval cannot override a block or grant credential delivery.
+Use the normal vault and approved destination; no bearer capability or secret enters run data.
+Reserve approval once, for this attempt only, with strict audit, durable intent and slot guard.
+A failed or ambiguous reservation commit grants no send. Look up the original ID, never mint another.
+The guard covers the physical slot across runs, directions, workers, and other product write paths.
+A lease, wait, cancel, expiry, or restart never releases an unresolved guard.
+
+## Receiver contract
+
+Use pinned SSH to a dedicated identity restricted to a reviewed, fixed helper, not a shell.
+Use a bounded, typed request. SSH authenticates the channel; the attempt ID is not a credential.
+Only this helper may mutate the slot or its ledger. No legacy runner may reach it as a writer.
+If that exclusion cannot be established, the real adapter stays disabled.
+The helper serializes admission, create, remove, and inspection for this slot.
+Its durable ledger binds each attempt to its immutable envelope and installation epoch.
+Only an original create can claim an absent slot; remove requires its own live admission,
+the original owner, the expected entry, and proof the create has no remaining writer.
+Use an exclusive, no-replace create relative to the fixed trusted directory.
+Do not follow links, adopt matching bytes, remove an unexpected entry, or clean up by prefix.
+Retain consumed IDs and a terminal tombstone after removal; absence never re-arms a create.
+A duplicate or changed binding cannot execute. Observation is a separate read-only operation.
+If the ledger or epoch is missing, restored, inconsistent, or cannot be made durable, refuse.
+A crash between ledger and filesystem updates is not atomic; quarantine any unresolved interval.
+Do not resume a pending mutation from the ledger or treat an absent marker as proof of no send.
+
+## Late dispatch: a separate requirement from deduplication
+
+Admission is the receiver's one-use transition authorizing this exact bounded operation.
+It must occur inside the window and strictly before the earliest of approval + 15 minutes,
+window end, and mandatory-evidence expiry, with current authority and target revisions.
+An in-time admission may finish its declared bounded operation; it cannot admit another.
+The adapter must identify a linearization point for admission versus revocation and expiry.
+It must account for clock uncertainty, stalled senders/receivers and queued SSH requests.
+A token, exclusive create, tombstone, sender-side DB check, or offline signed expiry alone is insufficient.
+Use one serialized receiver admission authority for consume and invalidation; acknowledge a
+revocation as effective only under defined ordering with that authority. Never report pending as effective.
+Reservation and revocation are separate facts of an approval: a reserved approval can still be revoked, or go stale,
+before admission. A pending revocation leaves the approval granted (also when it has gone stale); an effective one ends
+it, takes a place in the receiver order, and nothing is reserved or admitted after it.
+Existing credential revocation must not be weakened to implement this protocol.
+If current authority, bounded time, or safe ordering is unavailable, no new admission is allowed.
+The emulator models this boundary; the SSH implementation must demonstrate it independently.
+If it cannot, ship no real writer under this ADR.
+
+## Results and recovery
+
+Results are outcomes of an attempt. `lost` is an attempt outcome, not a new state of the run (the run states stay
+those of [ADR 0048](0048-engine-core.md), see [the state table](../../packages/engine/src/run-state.ts)), and the
+API shows the retained guard even while the engine waits for a decision.
+
+Succeeded: the bound create is terminal, no late writer remains, and a fresh observation verifies ownership.
+Failed: definite rejection/no possible effect, or a terminal, fully accounted failure; record which. A cancel that takes
+effect before any send was possible is a third kind, `cancelled_before_send`: the attempt record stays, the run ends
+`cancelled`, and once a send was possible this kind is no longer available.
+Lost: send, admission, effect, or writer termination is uncertain. Retain the guard and original outcome.
+Use currently authorized observation only; no automatic resend, mark-done, stop, remove, or override.
+Once send is possible, cancellation is a request, not evidence that the effect stopped. Record `lost`, the retained
+guard and `awaiting_input` atomically, even if cancellation is pending. Under the same run and slot locks, reject
+retry, mark-done, cancel-as-completion, resume and rollback on that attempt. Neither takeover nor generic worker
+recovery may send again. Keep the cancellation request visible in the history.
+M4a supports one post-loss release: an interactive owner with fresh step-up may record `proven_no_effect` against the
+original attempt. Fresh, bound evidence must account for the sender, queued delivery and receiver, prove both no effect
+and no remaining writer, and confirm current slot ownership and revision. An absent marker is insufficient, and what
+"no effect" looks like depends on the attempt: a lost create leaves the slot empty, but a lost remove leaves the marker
+of the create it names, still owned by that create attempt (an empty slot is equally compatible with a removal that was
+performed). The observation must be of this attempt, target and installation and made after a send was possible; it uses
+the access that is current now, not the revisions of the original admission. It must be no more than 300 seconds old,
+inclusive, at the moment it is used as evidence. That bound limits how stale an observation may be when used; it is not
+a time at which a guard is released and not a substitute for checking that the evidence is current.
+Append the resolution and evidence reference, release the guard and record strict audit in one transaction. Keep the
+original `lost` outcome and run history. After the release the run stays at `awaiting_input`: it is not executable, and
+neither `failed` nor `cancelled` is a way to finish it; further work is a new, separately approved run. This decision
+sends nothing. In every other disputed case retain the guard; there is no force-unlock.
+Rolled_back: a separately approved linked rollback completed; an independent fresh observation
+confirms the slot is absent, unrelated entries are unchanged, and no create can reappear.
+The original successful run stays successful. A proven terminal but unverifiable inverse is partial,
+not rolled_back: the writer is proven to have ended and no create can come from it, but an equivalence check (for
+example that unrelated entries are unchanged) is open. A partial outcome needs a possible send, and the list of what is
+open never includes the reappearance of a create. An unresolved writer is lost, not partial or cancelled. Evidence for
+`succeeded`, `rolled_back` and `rollback_partial` is bound in the same way as for a resolution: this attempt, target and
+installation, made after the send was possible and no more than 300 seconds before the outcome was recorded. The guard
+is not released before the outcome and the proof that the writer stopped are recorded; a later release is a separate
+bound record. `succeeded` and `rolled_back` also need the receiver's record of the admission (its time and its place in
+the receiver order): the receiver checks the end of the approval on its own clock, and the admission comes before any
+effective revocation in the receiver order. The receiver's clock and the control plane's are different clocks: a view
+compares only times of one clock, and takes the order across the two from a sequence number (the receiver order, or the
+number of the event in the run), never from a timestamp. A time at which a send first became possible is not an
+admission.
+Receiver ledger, tombstones, and audit history are declared exclusions, not rollback debris.
+Release/transfer the guard with the bound evidence, outcome and strict audit in one transaction.
+
+A rollback request creates a distinct `planned` run linked to the successful create run and attempt. It enters
+`awaiting_approval`. Approval queues an apply as `queued`, but admits a linked rollback as `rollback_requested` in the
+same audited transaction. Only the rollback executor may claim the latter as `rolling_back`. It finishes as
+`rolled_back` or `rollback_partial`, records `failed` for a definite or fully accounted failure, or parks at
+`awaiting_input` for `lost`. None of these transitions changes the source run.
+
+## Restore and trust
+
+Trust the owner, the dedicated host and the operating database; hostile root is out of scope.
+A supported restore is interlocked with the receiver admission authority outside the database restore domain. Before
+the database can be replaced, that authority must durably disarm new admissions, invalidate queued grants and confirm
+that admitted writers and old senders are quiescent or isolated. Disarm is serialized with consume. Restore cannot
+proceed on a missing or ambiguous acknowledgement. Restart, database contents and an old binary cannot re-arm the
+receiver. Re-arm is a separate operator action after reconciliation, under a fresh admission generation; it never
+clears a slot guard. This is a restore interlock, not detection of silent database replacement. If replacement can
+bypass the interlock without being detected before admission, the real writer stays disabled.
+If continuity cannot be established, quarantine the old target; reprovisioning is not rollback.
+No independent historical witness is provided. A restored database cannot prove its own currentness.
+
+## Acceptance and relationship to prior decisions
+
+Prove in memory and on real PostgreSQL: idempotent requests, two competing workers, audit failure,
+unknown commit acknowledgement, and a retained guard across cancel, restart and lease takeover.
+At the receiver test duplicate, stale revision, revocation races, exact deadline and delayed first delivery;
+pause after the last clock/authority check, deliver old create after undo, and corrupt or remove the ledger.
+Crash on both sides of each durable boundary. No second mutation; uncertainty must stay visible.
+On the disposable host verify refusal of foreign entries, successful apply/undo, fresh observation and restore disarm.
+ADR 0048 supplies the plan hash, the step journal (intent and checkpoint), the lease, the fence and the run events;
+paged polling (`GET /runs/{id}/events?after=<seq>`) is sufficient for M4a, and the server-sent stream it mentions
+comes later.
+ADR 0054 still governs admission, strict windows, audit, uncertain effects and independent rollback checks.
+ADR 0055 remains intact but unused: no SFTP and no claim that delivery to a clean host works.
+ADR 0056 remains proposed and deferred: no forensic recovery after joint rollback or tampering.
+Unsupported actions stay unavailable. No phase-4 acceptance criterion is removed.
+
+The mandatory negative tests are: two approvals; revocation against consumption; audit failure; a break before and
+after a possible commit; takeover after the intent and after the effect; cancel between them; a pause before and
+after the admission point; exactly the deadline; an old apply after undo; a foreign or pre-existing marker; a failed
+check after remove; a cancel that is pending when the outcome becomes `lost`; a release of a lost guard without bound
+evidence of no effect and no remaining writer (an absent marker alone); and a restored database that still says
+`enabled`. Success is zero impermissible mutations, an
+unchanged history and a retained guard whenever the outcome is unknown.
+
+## Delivery
+
+Planned, in order of dependency. Only the first row is this change.
+
+| Slice | Work | Depends on |
+| --- | --- | --- |
+| 1 | This ADR and the contract: DTOs of the plan, decision, attempt, observation, event page and errors, with fixtures (`lost`, `rollback_partial`, a stale approval); no target, path or command in any of them. Routes are registered in slice 5. | acceptance of this ADR |
+| 2 | `packages/policy` (a pure admission function over time, revisions and reasons), `packages/steps` (create, remove, observe; a port `dispatchCreate`, `dispatchRemove`, `observe` answering `refused`, `terminal` or `unknown`) and an emulator with its own clock, epoch, ledger and delivery queue. Obligation: the receiver (here the emulator) checks both bounds of the window, not before and not after, and the end of the approval, on its own clock, and records an admission, with its place in the receiver order, before any result is reported. | 1; parallel with 3 |
+| 3 | One migration and the database store: request, decision, attempt, outcome, the link to a rollback, the guard keyed by `(targetEpoch, physicalSlot)`, idempotency; history is never rewritten. | 1; parallel with 2 |
+| 4 | Orchestration: plan and request in one transaction without queueing; approval and audit in a second (`queued` for an apply, `rollback_requested` for a linked rollback, which is claimed only by its own executor and never by the ordinary `claimNext`); `reserveOnce` before any send; `retry`, `mark_done`, `cancel`, `resume` and rollback never leave `lost`, and a pending cancel never turns a `lost` into `cancelled`. The run table of `packages/engine` has no edge for these yet (an approved `awaiting_approval` run only becomes `queued`, and `rolling_back` has no `fail` or `await_input`), and both stores replace `await_input` by `cancel` while a cancel is pending (`memory-store.ts`, `prisma-run-store.ts`); this slice changes both. Obligation: a run is never `queued`, in the store or in anything the API shows, without an approval that was granted; the transition, the approval and the audit commit together. | 2, 3 |
+| 5 | API: `POST /runs/m4a`, `POST /runs/{id}/rollback`, `POST /runs/{id}/decisions` (approve, reject, revoke, and `resolve_no_effect` for a lost attempt), `GET /runs/{id}`, `GET /runs/{id}/events?after=`; modes `disabled` and `emulator` only. Obligation: no response and no event shows `queued` for a run without a granted approval. | 4 |
+| 6 | UI and EN/RU text: a separate screen that says plainly that an emulator contacted no host, polling, no raw SSH output. | mock-up after 1, integration after 5 |
+| 7 | Independent acceptance: the same failure scenarios on memory and on PostgreSQL with two connections; a mutation counter at the receiver. Obligation: the receiver tests refuse an operation before the start and after the end of the window, and after the end of the approval, each on the receiver's own clock, with a clock skew in both directions, and show that an admission is recorded before the result. | designed after 1, closed after 5 and 6 |
+
+The view schemas of the contract check that a response is consistent. Enforcement of admission, ordering and release
+belongs to the policy, the receiver and the store of the later slices, with the tests listed under Delivery and in the
+mandatory negative tests above.
+
+Reused rather than rebuilt: `planRun` (creation and `queue` are separate steps there), the PostgreSQL run store with
+its lock, fence and events, and strict audit inside a caller's transaction. No new scheduler, queue or general policy
+framework is part of M4a.
+
+Running M4a against a real host is a later stage with its own authorization naming one disposable host and an
+independent way in for the operator; this ADR neither grants it nor depends on a particular host. Not yet shown, and
+therefore not claimed: that the revocation boundary can be built on a real host over SSH, that the receiver refuses
+when it cannot make its ledger durable, and that writes stay blocked after a restore.
+
+## Consequences
+
+The first M4 write is small enough to be proved in every failure mode before anything larger is attempted, at the cost
+of an action that is useful only as a proof. If the receiver cannot demonstrate the late-dispatch boundary, M4a ships
+no real writer and the owner decides how to continue. The emulator proves the behavior of the engine and the store,
+not the behavior of any server.
