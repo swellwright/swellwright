@@ -95,7 +95,8 @@ Use a disposable Linux host to validate real firewall and SSH behavior. A non-in
 and `sudo id -u` returning `0` from a second window before and after applying the change.
 The enabled rollback timer starts its deadline again after a reboot. Verify that path
 on the disposable host. The separate **Released artifact integrity** workflow uses the
-trusted base verifier and becomes available after it lands on the target branch.
+trusted base verifier, fetches the pull request commit as Git objects without checking it out,
+and becomes available after it lands on the target branch.
 The `api-compat` CI job currently reports oasdiff changes; it is not a blocking gate.
 The broader tools listed in the design testing document are targets, not all installed gates.
 
