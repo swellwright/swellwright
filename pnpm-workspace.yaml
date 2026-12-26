@@ -22,12 +22,25 @@ overrides:
   # ADR 0038). The patch release is API-compatible; drop the override when a monaco-editor that depends on a fixed
   # version is used.
   dompurify: 3.4.18
+  # GHSA-f763-mv98-7rv9 (mysql2 <= 3.24.6, SQL injection under the NO_BACKSLASH_ESCAPES mode of a MySQL server). prisma 7.10.1
+  # pins mysql2 3.24.4 exactly (for Prisma's MySQL support, which Swellwright does not use; the package is still shipped); 3.25.0 is the first fixed release. The
+  # version-qualified parent limits the pin to that edge; drop it when Prisma is upgraded to a release that depends on a fixed mysql2.
+  "prisma@7.10.1>mysql2": 3.25.0
   # GHSA-mrhx-c7xc-m3w5 (zod < 4.6.6, memory exhaustion on oversized constrained collections). The panel's contract package, a
   # development dependency that only the tests of packages/remnawave load, pins zod 4.4.3 exactly; its schemas use the Zod 4 API
   # that 4.6.7 keeps, and the tests that feed them the fixtures of the fake panel pass with it (ADR 0041).
   "@remnawave/backend-contract>zod": 4.6.7
-  # cross-spawn is raised from 7.0.6 to 7.1.0 (a security-maintenance update). eslint 10.15.0 and foreground-child 3.3.1 (used by the
-  # Prisma tooling) accept ^7.0.6, and 7.1.0 keeps the engine range and the dependencies of 7.0.6. The version-qualified parents
-  # limit the pin to those two edges; drop the entries when their parents require cross-spawn 7.1.0 or newer.
-  "eslint@10.15.0>cross-spawn": 7.1.0
-  "foreground-child@3.3.1>cross-spawn": 7.1.0
+  # GHSA-3924-r96c-gp9w (minimatch >= 11.0.6, <= 11.0.9, cache-key weighting bypass). eslint 10.15.0, @eslint/config-array 0.23.6 and
+  # typescript-estree 8.73.0 (the lint toolchain) accept ^11.0.x. 11.0.10 is the first fixed release; the 11.0.16+ releases ship a
+  # minified entry point and a newer @isaacs/nonrecursive-glob-match, which this security fix does not need. The version-qualified
+  # parents limit the pin to those three edges, so a parent that is upgraded and requires a newer minimatch is not rewritten; drop
+  # the entries when their parents require minimatch 11.0.10 or newer.
+  "eslint@10.15.0>minimatch": 11.0.10
+  "@eslint/config-array@0.23.6>minimatch": 11.0.10
+  "@typescript-eslint/typescript-estree@8.73.0>minimatch": 11.0.10
+  # cross-spawn is raised from 7.0.6 to 7.1.1 (GHSA-w3gc-668g-rf8f, command injection on Windows, fixed in 7.1.1). eslint 10.15.0 and
+  # foreground-child 3.3.1 (used by the Prisma tooling) accept ^7.0.6, and 7.1.1 keeps the engine range and the dependencies of
+  # 7.0.6. The version-qualified parents limit the pin to those two edges; drop the entries when their parents require
+  # cross-spawn 7.1.1 or newer.
+  "eslint@10.15.0>cross-spawn": 7.1.1
+  "foreground-child@3.3.1>cross-spawn": 7.1.1
