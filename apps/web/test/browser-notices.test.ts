@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { it } from 'node:test';
@@ -187,6 +187,36 @@ it('ships the original React Router MIT license without altering its bytes', () 
     '77c9ee6a9c5d5782fb0c50b50d101189116314c14f7df0a1b0d385fc96a7ba49',
   );
   assert.deepEqual(shipped, source);
+});
+
+it('ships both DOMPurify license texts of the installed package without altering their bytes', () => {
+  // The package is MPL-2.0 OR Apache-2.0 and ships a text for each; the one the bundle holds is the one monaco-editor
+  // resolves (the build redirect of ADR 0038), not a copy found elsewhere in the store.
+  const monaco = realpathSync(join(web, 'node_modules/monaco-editor'));
+  const root = realpathSync(join(monaco, '..', 'dompurify'));
+  assert.equal(
+    (JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { license: string }).license,
+    '(MPL-2.0 OR Apache-2.0)',
+  );
+  for (const [file, name, digest, start] of [
+    [
+      'LICENSE',
+      'dompurify-apache-2.0.txt',
+      'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30',
+      /^\s*Apache License\r?\n\s*Version 2\.0, January 2004/u,
+    ],
+    [
+      'LICENSE-MPL',
+      'dompurify-mpl-2.0.txt',
+      'fab3dd6bdab226f1c08630b1dd917e11fcb4ec5e1e020e2c16f83a0a13863e85',
+      /^Mozilla Public License Version 2\.0\r?\n/u,
+    ],
+  ] as const) {
+    const source = readFileSync(join(root, file));
+    assert.match(source.toString('utf8'), start, name);
+    assert.equal(createHash('sha256').update(source).digest('hex'), digest, name);
+    assert.deepEqual(readFileSync(join(notices, name)), source, name);
+  }
 });
 
 it('ships the react-icons package license without altering its bytes', () => {

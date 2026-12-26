@@ -18,10 +18,12 @@ ignoredOptionalDependencies:
 # takes the newest 3.22 release that is old enough for the wait above (the fix is in 3.22.1); drop it when Prisma is upgraded.
 overrides:
   "@prisma/config>effect": 3.22.4
-  # monaco-editor 0.56.0 pins dompurify 3.4.8 exactly, which has eight advisories (the newest, 3.4.18, fixes all of them;
-  # ADR 0038). The patch release is API-compatible; drop the override when a monaco-editor that depends on a fixed
-  # version is used.
-  dompurify: 3.4.18
+  # monaco-editor 0.56.0 pins dompurify 3.4.8 exactly, which has advisories fixed in 3.5.0 (ADR 0038). The override gives
+  # monaco-editor the reviewed 3.5.0, but Monaco does not import that package in the browser: it imports its own vendored
+  # copy of 3.4.8 (esm/vs/base/browser/dompurify/dompurify.js). apps/web/vite.monaco-dompurify.ts redirects exactly that import to
+  # this package, and the build fails when any other DOMPurify reaches the bundle (ADR 0038). Drop the override and the
+  # redirect when a monaco-editor that imports a fixed dompurify package is used.
+  dompurify: 3.5.0
   # GHSA-f763-mv98-7rv9 (mysql2 <= 3.24.6, SQL injection under the NO_BACKSLASH_ESCAPES mode of a MySQL server). prisma 7.10.1
   # pins mysql2 3.24.4 exactly (for Prisma's MySQL support, which Swellwright does not use; the package is still shipped); 3.25.0 is the first fixed release. The
   # version-qualified parent limits the pin to that edge; drop it when Prisma is upgraded to a release that depends on a fixed mysql2.
