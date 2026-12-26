@@ -144,9 +144,15 @@ it('reconciles scoped runtime ACLs on PostgreSQL 17', { skip: !url }, async (t) 
           await denied(sql);
         }
         await owner.query('RESET ROLE');
+        // The M4a records reference audit events by foreign keys, so a plain TRUNCATE by the owner is refused by
+        // them first (0A000); with CASCADE the append-only triggers refuse it.
+        await owner.query('SAVEPOINT audit_fk_fixture');
+        await assert.rejects(owner.query(`TRUNCATE ${schema}.audit_events`), { code: '0A000' });
+        await owner.query('ROLLBACK TO SAVEPOINT audit_fk_fixture');
+        await owner.query('RELEASE SAVEPOINT audit_fk_fixture');
         for (const sql of [
           `UPDATE ${schema}.audit_events SET details = '{}'`,
-          `TRUNCATE ${schema}.audit_events`,
+          `TRUNCATE ${schema}.audit_events CASCADE`,
         ]) {
           await owner.query('SAVEPOINT audit_trigger_fixture');
           await assert.rejects(owner.query(sql), { code: 'P0001' });

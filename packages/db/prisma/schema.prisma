@@ -195,6 +195,15 @@ model AuditEvent {
   prevHash   String       @map("prev_hash") @db.VarChar(64)
   hash       String       @unique @db.VarChar(64)
 
+  /// The M4a records that name this event as their strict audit (ADR 0057).
+  m4aRequest          M4aRequest?
+  m4aDecision         M4aDecision?
+  m4aRevocation       M4aRevocation?
+  m4aRevocationEffect M4aRevocationEffect?
+  m4aAttempt          M4aAttempt?
+  m4aOutcome          M4aOutcome?
+  m4aResolution       M4aResolution?
+
   @@index([action, seq])
   @@index([actorId, seq])
   @@map("audit_events")
@@ -1281,7 +1290,12 @@ model Run {
   steps  RunStep[]
   events RunEvent[]
   locks  ResourceLock[]
+  /// The M4a request of the run, if it is one (ADR 0057), bound to the workflow key and plan hash it was planned for (at
+  /// most one: its key is the run). It keeps the run, its workflow key and its plan hash from being changed or deleted.
+  m4a     M4aRequest[]
+  m4aKeys M4aIdempotencyKey[]
 
+  @@unique([id, workflowKey, planHash], map: "runs_m4a_binding_key")
   @@index([state, createdAt, id])
   @@map("runs")
 }
@@ -1338,6 +1352,16 @@ model RunEvent {
 
   run Run @relation(fields: [runId], references: [id], onDelete: Cascade)
 
+  /// The M4a records written in this event (ADR 0057). They keep the event, and so the run, from being deleted.
+  m4aDecisions         M4aDecision[]
+  m4aAttempts          M4aAttempt[]
+  m4aRevocations       M4aRevocation[]
+  m4aRevocationEffects M4aRevocationEffect[]
+  m4aDispatches        M4aDispatch[]
+  m4aObservations      M4aObservation[]
+  m4aOutcomes          M4aOutcome[]
+  m4aResolutions       M4aResolution[]
+
   @@id([runId, seq])
   @@map("run_events")
 }
@@ -1354,4 +1378,397 @@ model ResourceLock {
 
   @@index([runId])
   @@map("resource_locks")
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The records of M4a: one reversible action on one disposable lab target (ADR 0057, migration
+// `20261227000000_m4a_records`). Every table is history: the runtime may SELECT and INSERT and nothing else, and triggers
+// refuse UPDATE, DELETE and TRUNCATE (they are not part of this schema, so do not drop them). The CHECKs and the two
+// DEFERRABLE INITIALLY DEFERRED keys (an outcome or a resolution to its guard release) are in the migration only, which
+// Prisma cannot express. The composite unique keys below exist to be referenced: each foreign key names exactly the
+// fields of the row it depends on, so a record cannot disagree with what it refers to. Times are the control plane's,
+// except `M4aOutcome.admittedAt` and `M4aRevocationEffect.effectiveAt`, which are the receiver's.
+
+/// The one registry of the idempotency keys of M4a: a key has exactly one owner (a request, a decision, a revocation or a
+/// resolution), for one run and one request digest. The record that uses a key names it with its kind.
+model M4aIdempotencyKey {
+  idempotencyKey String @id @map("idempotency_key") @db.Uuid
+  /// `request`, `decision`, `revocation` or `resolution`.
+  kind           String @db.VarChar(10)
+  runId          String @map("run_id") @db.Uuid
+  requestDigest  String @map("request_digest") @db.VarChar(67)
+
+  run         Run             @relation(fields: [runId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  requests    M4aRequest[]
+  decisions   M4aDecision[]
+  revocations M4aRevocation[]
+  resolutions M4aResolution[]
+
+  @@unique([idempotencyKey, kind, runId, requestDigest], map: "m4a_idempotency_keys_owner_key")
+  @@map("m4a_idempotency_keys")
+}
+
+/// The request of an M4a run: the server-built plan, its binding, the approval and attempt ID chosen up front, and for a
+/// rollback the exact successful create attempt it undoes. Earlier rollbacks of one create stay in the history.
+model M4aRequest {
+  runId               String   @id @map("run_id") @db.Uuid
+  idempotencyKey      String   @unique @map("idempotency_key") @db.Uuid
+  /// `request`: the kind of the key's owner in the registry.
+  keyKind             String   @map("key_kind") @db.VarChar(10)
+  /// `v1:` and the SHA-256 (hex) of the canonical client request, for an exact replay.
+  requestDigest       String   @map("request_digest") @db.VarChar(67)
+  direction           String   @db.VarChar(8)
+  action              String   @db.VarChar(32)
+  workflowKey         String   @map("workflow_key") @db.VarChar(32)
+  mode                String   @db.VarChar(16)
+  planHash            String   @map("plan_hash") @db.VarChar(64)
+  envelopeHash        String   @map("envelope_hash") @db.VarChar(64)
+  approvalId          String   @unique @map("approval_id") @db.Uuid
+  /// Chosen before anything could be sent and never replaced: a lookup after an unknown outcome uses this one.
+  attemptId           String   @unique @map("attempt_id") @db.Uuid
+  rollbackOfRunId     String?  @map("rollback_of_run_id") @db.Uuid
+  rollbackOfAttemptId String?  @map("rollback_of_attempt_id") @db.Uuid
+  /// `succeeded` for a rollback, so its key can only name a successful outcome; null for an apply.
+  sourceOutcome       String?  @map("source_outcome") @db.VarChar(16)
+  targetAlias         String   @map("target_alias") @db.VarChar(32)
+  targetEpoch         Int      @map("target_epoch")
+  slot                String   @db.VarChar(16)
+  notBefore           DateTime @map("not_before") @db.Timestamptz(3)
+  notAfter            DateTime @map("not_after") @db.Timestamptz(3)
+  evidenceExpiresAt   DateTime @map("evidence_expires_at") @db.Timestamptz(3)
+  /// The plan as the contract has it (`M4aPlan`); a CHECK holds its identities equal to the columns.
+  plan                Json
+  requestedById       String?  @map("requested_by_id") @db.Uuid
+  requestedByName     String?  @map("requested_by_name") @db.VarChar(100)
+  requestedAt         DateTime @map("requested_at") @db.Timestamptz(3)
+  auditSeq            BigInt   @unique @map("audit_seq")
+
+  run              Run               @relation(fields: [runId, workflowKey, planHash], references: [id, workflowKey, planHash], onDelete: Restrict, onUpdate: Restrict, map: "m4a_requests_run_fkey")
+  key              M4aIdempotencyKey @relation(fields: [idempotencyKey, keyKind, runId, requestDigest], references: [idempotencyKey, kind, runId, requestDigest], onDelete: Restrict, onUpdate: Restrict, map: "m4a_requests_key_fkey")
+  audit            AuditEvent       @relation(fields: [auditSeq], references: [seq], onDelete: Restrict, onUpdate: Restrict)
+  source           M4aRequest?      @relation("M4aRollbackSource", fields: [rollbackOfRunId, rollbackOfAttemptId, targetEpoch, slot], references: [runId, attemptId, targetEpoch, slot], onDelete: Restrict, onUpdate: Restrict, map: "m4a_requests_source_fkey")
+  rollbacks        M4aRequest[]     @relation("M4aRollbackSource")
+  sourceResult     M4aOutcome?      @relation("M4aRollbackSourceOutcome", fields: [rollbackOfAttemptId, sourceOutcome], references: [attemptId, outcome], onDelete: Restrict, onUpdate: Restrict, map: "m4a_requests_source_outcome_fkey")
+  decisions        M4aDecision[]
+  attempts         M4aAttempt[]     @relation("M4aAttemptRequest")
+  rollbackAttempts M4aAttempt[]     @relation("M4aAttemptRollback")
+  observations     M4aObservation[]
+  dispatches       M4aDispatch[]
+  confirmations    M4aOutcome[]     @relation("M4aOutcomeConfirmation")
+  removals         M4aOutcome[]     @relation("M4aOutcomeRemoval")
+
+  @@unique([runId, attemptId, targetEpoch, slot], map: "m4a_requests_source_key")
+  @@unique([attemptId, runId, approvalId, direction, targetEpoch, slot], map: "m4a_requests_attempt_key")
+  @@unique([attemptId, rollbackOfAttemptId], map: "m4a_requests_rollback_key")
+  @@unique([attemptId, runId, envelopeHash], map: "m4a_requests_envelope_key")
+  @@unique([approvalId, runId, planHash, envelopeHash, notAfter, evidenceExpiresAt], map: "m4a_requests_decision_key")
+  @@map("m4a_requests")
+}
+
+/// The one decision on a request: `approved` (with a fresh step-up, valid at most 15 minutes and never past the window
+/// or the evidence) or `rejected`.
+model M4aDecision {
+  approvalId        String    @id @map("approval_id") @db.Uuid
+  runId             String    @unique @map("run_id") @db.Uuid
+  idempotencyKey    String    @unique @map("idempotency_key") @db.Uuid
+  keyKind           String    @map("key_kind") @db.VarChar(10)
+  requestDigest     String    @map("request_digest") @db.VarChar(67)
+  decision          String    @db.VarChar(8)
+  planHash          String    @map("plan_hash") @db.VarChar(64)
+  envelopeHash      String    @map("envelope_hash") @db.VarChar(64)
+  notAfter          DateTime  @map("not_after") @db.Timestamptz(3)
+  evidenceExpiresAt DateTime  @map("evidence_expires_at") @db.Timestamptz(3)
+  decidedById       String    @map("decided_by_id") @db.Uuid
+  decidedByName     String    @map("decided_by_name") @db.VarChar(100)
+  selfApproval      Boolean   @map("self_approval")
+  stepUp            Boolean   @map("step_up")
+  decidedAt         DateTime  @map("decided_at") @db.Timestamptz(3)
+  validUntil        DateTime? @map("valid_until") @db.Timestamptz(3)
+  eventSeq          Int       @map("event_seq")
+  auditSeq          BigInt    @unique @map("audit_seq")
+
+  key         M4aIdempotencyKey @relation(fields: [idempotencyKey, keyKind, runId, requestDigest], references: [idempotencyKey, kind, runId, requestDigest], onDelete: Restrict, onUpdate: Restrict, map: "m4a_decisions_key_fkey")
+  request     M4aRequest      @relation(fields: [approvalId, runId, planHash, envelopeHash, notAfter, evidenceExpiresAt], references: [approvalId, runId, planHash, envelopeHash, notAfter, evidenceExpiresAt], onDelete: Restrict, onUpdate: Restrict, map: "m4a_decisions_request_fkey")
+  event       RunEvent        @relation(fields: [runId, eventSeq], references: [runId, seq], onDelete: Restrict, onUpdate: Restrict, map: "m4a_decisions_event_fkey")
+  audit       AuditEvent      @relation(fields: [auditSeq], references: [seq], onDelete: Restrict, onUpdate: Restrict)
+  revocations M4aRevocation[]
+  attempts    M4aAttempt[]
+
+  @@unique([approvalId, runId, decision, decidedAt], map: "m4a_decisions_revocation_key")
+  @@unique([approvalId, decision, decidedAt, validUntil], map: "m4a_decisions_reservation_key")
+  @@map("m4a_decisions")
+}
+
+/// A person asked to revoke a granted approval. Only a request: it changes nothing until the receiver makes it effective.
+model M4aRevocation {
+  approvalId      String   @id @map("approval_id") @db.Uuid
+  runId           String   @map("run_id") @db.Uuid
+  decision        String   @db.VarChar(8)
+  decidedAt       DateTime @map("decided_at") @db.Timestamptz(3)
+  idempotencyKey  String   @unique @map("idempotency_key") @db.Uuid
+  keyKind         String   @map("key_kind") @db.VarChar(10)
+  requestDigest   String   @map("request_digest") @db.VarChar(67)
+  requestedById   String   @map("requested_by_id") @db.Uuid
+  requestedByName String   @map("requested_by_name") @db.VarChar(100)
+  requestedAt     DateTime @map("requested_at") @db.Timestamptz(3)
+  eventSeq        Int      @map("event_seq")
+  auditSeq        BigInt   @unique @map("audit_seq")
+
+  key         M4aIdempotencyKey     @relation(fields: [idempotencyKey, keyKind, runId, requestDigest], references: [idempotencyKey, kind, runId, requestDigest], onDelete: Restrict, onUpdate: Restrict, map: "m4a_revocations_key_fkey")
+  decisionRow M4aDecision           @relation(fields: [approvalId, runId, decision, decidedAt], references: [approvalId, runId, decision, decidedAt], onDelete: Restrict, onUpdate: Restrict, map: "m4a_revocations_decision_fkey")
+  event       RunEvent              @relation(fields: [runId, eventSeq], references: [runId, seq], onDelete: Restrict, onUpdate: Restrict, map: "m4a_revocations_event_fkey")
+  audit       AuditEvent            @relation(fields: [auditSeq], references: [seq], onDelete: Restrict, onUpdate: Restrict)
+  effects     M4aRevocationEffect[]
+
+  @@unique([approvalId, runId], map: "m4a_revocations_effect_key")
+  @@map("m4a_revocations")
+}
+
+/// The receiver authority acknowledged the revocation: its place in the receiver order and the receiver's clock.
+model M4aRevocationEffect {
+  approvalId  String   @id @map("approval_id") @db.Uuid
+  runId       String   @map("run_id") @db.Uuid
+  receiverSeq Int      @map("receiver_seq")
+  effectiveAt DateTime @map("effective_at") @db.Timestamptz(3)
+  recordedAt  DateTime @map("recorded_at") @db.Timestamptz(3)
+  eventSeq    Int      @map("event_seq")
+  auditSeq    BigInt   @unique @map("audit_seq")
+
+  revocation M4aRevocation @relation(fields: [approvalId, runId], references: [approvalId, runId], onDelete: Restrict, onUpdate: Restrict, map: "m4a_revocation_effects_revocation_fkey")
+  event      RunEvent      @relation(fields: [runId, eventSeq], references: [runId, seq], onDelete: Restrict, onUpdate: Restrict, map: "m4a_revocation_effects_event_fkey")
+  audit      AuditEvent    @relation(fields: [auditSeq], references: [seq], onDelete: Restrict, onUpdate: Restrict)
+
+  @@map("m4a_revocation_effects")
+}
+
+/// The one attempt of a run: the approval reserved once, the durable intent and the guard of the physical slot. The
+/// attempts on one `(targetEpoch, slot)` form a chain of generations: the next one names the release of the previous
+/// one, so at most one attempt holds the slot, and nothing (a retry, a takeover, a cancel, a time) releases it but an
+/// outcome that may or the resolution of a lost attempt.
+model M4aAttempt {
+  attemptId           String   @id @map("attempt_id") @db.Uuid
+  runId               String   @unique @map("run_id") @db.Uuid
+  approvalId          String   @unique @map("approval_id") @db.Uuid
+  direction           String   @db.VarChar(8)
+  rollbackOfAttemptId String?  @map("rollback_of_attempt_id") @db.Uuid
+  targetEpoch         Int      @map("target_epoch")
+  slot                String   @db.VarChar(16)
+  decision            String   @db.VarChar(8)
+  decidedAt           DateTime @map("decided_at") @db.Timestamptz(3)
+  validUntil          DateTime @map("valid_until") @db.Timestamptz(3)
+  generation          Int
+  previousGeneration  Int?     @map("previous_generation")
+  reservedAt          DateTime @map("reserved_at") @db.Timestamptz(3)
+  reservedById        String?  @map("reserved_by_id") @db.Uuid
+  reservedByName      String?  @map("reserved_by_name") @db.VarChar(100)
+  eventSeq            Int      @map("event_seq")
+  auditSeq            BigInt   @unique @map("audit_seq")
+
+  request      M4aRequest        @relation("M4aAttemptRequest", fields: [attemptId, runId, approvalId, direction, targetEpoch, slot], references: [attemptId, runId, approvalId, direction, targetEpoch, slot], onDelete: Restrict, onUpdate: Restrict, map: "m4a_attempts_request_fkey")
+  rollbackOf   M4aRequest?       @relation("M4aAttemptRollback", fields: [attemptId, rollbackOfAttemptId], references: [attemptId, rollbackOfAttemptId], onDelete: Restrict, onUpdate: Restrict, map: "m4a_attempts_rollback_fkey")
+  approval     M4aDecision       @relation(fields: [approvalId, decision, decidedAt, validUntil], references: [approvalId, decision, decidedAt, validUntil], onDelete: Restrict, onUpdate: Restrict, map: "m4a_attempts_decision_fkey")
+  previous     M4aGuardRelease?  @relation("M4aGuardChain", fields: [targetEpoch, slot, previousGeneration], references: [targetEpoch, slot, generation], onDelete: Restrict, onUpdate: Restrict, map: "m4a_attempts_previous_fkey")
+  event        RunEvent          @relation(fields: [runId, eventSeq], references: [runId, seq], onDelete: Restrict, onUpdate: Restrict, map: "m4a_attempts_event_fkey")
+  audit        AuditEvent        @relation(fields: [auditSeq], references: [seq], onDelete: Restrict, onUpdate: Restrict)
+  dispatches   M4aDispatch[]
+  observations M4aObservation[]
+  evidence     M4aEvidence[]
+  outcomes     M4aOutcome[]
+  resolutions  M4aResolution[]
+  releases     M4aGuardRelease[] @relation("M4aGuardReleaseAttempt")
+
+  @@unique([targetEpoch, slot, generation], map: "m4a_attempts_slot_generation_key")
+  @@unique([attemptId, runId, reservedAt], map: "m4a_attempts_dispatch_key")
+  @@unique([attemptId, runId, direction], map: "m4a_attempts_outcome_key")
+  @@unique([attemptId, targetEpoch, slot, generation], map: "m4a_attempts_release_key")
+  @@unique([attemptId, runId], map: "m4a_attempts_run_key")
+  @@map("m4a_attempts")
+}
+
+/// The one transition of a reserved attempt, made once: `claimed` (a send became possible; not an admission) or
+/// `abandoned` (nothing was or will be sent). One row per attempt, so one excludes the other for ever.
+model M4aDispatch {
+  attemptId    String   @id @map("attempt_id") @db.Uuid
+  runId        String   @map("run_id") @db.Uuid
+  reservedAt   DateTime @map("reserved_at") @db.Timestamptz(3)
+  /// `claimed` or `abandoned`.
+  kind         String   @db.VarChar(10)
+  /// The control plane's clock.
+  at           DateTime @db.Timestamptz(3)
+  envelopeHash String   @map("envelope_hash") @db.VarChar(64)
+  /// The fence of the executor's claim on the run that made the transition (ADR 0048).
+  fence        Int
+  /// The run event of a claim; an abandonment has none.
+  eventSeq     Int?     @map("event_seq")
+
+  attempt  M4aAttempt   @relation(fields: [attemptId, runId, reservedAt], references: [attemptId, runId, reservedAt], onDelete: Restrict, onUpdate: Restrict, map: "m4a_dispatches_attempt_fkey")
+  request  M4aRequest   @relation(fields: [attemptId, runId, envelopeHash], references: [attemptId, runId, envelopeHash], onDelete: Restrict, onUpdate: Restrict, map: "m4a_dispatches_request_fkey")
+  event    RunEvent?    @relation(fields: [runId, eventSeq], references: [runId, seq], onDelete: Restrict, onUpdate: Restrict, map: "m4a_dispatches_event_fkey")
+  outcomes M4aOutcome[]
+
+  @@unique([attemptId, kind, at], map: "m4a_dispatches_outcome_key")
+  @@map("m4a_dispatches")
+}
+
+/// A separate, read-only observation of the slot, as findings from closed lists. Never what the receiver printed.
+model M4aObservation {
+  observationId       String   @id @map("observation_id") @db.Uuid
+  runId               String   @map("run_id") @db.Uuid
+  attemptId           String?  @map("attempt_id") @db.Uuid
+  purpose             String   @db.VarChar(16)
+  observedAt          DateTime @map("observed_at") @db.Timestamptz(3)
+  targetAlias         String   @map("target_alias") @db.VarChar(32)
+  targetEpoch         Int      @map("target_epoch")
+  accessRevision      Int      @map("access_revision")
+  destinationRevision Int      @map("destination_revision")
+  slotFinding         String   @map("slot_finding") @db.VarChar(16)
+  ownerAttemptId      String?  @map("owner_attempt_id") @db.Uuid
+  unrelatedEntries    String   @map("unrelated_entries") @db.VarChar(16)
+  noLateWriter        String   @map("no_late_writer") @db.VarChar(16)
+  ledger              String   @db.VarChar(16)
+  eventSeq            Int      @map("event_seq")
+
+  request  M4aRequest    @relation(fields: [runId], references: [runId], onDelete: Restrict, onUpdate: Restrict)
+  attempt  M4aAttempt?   @relation(fields: [attemptId, runId], references: [attemptId, runId], onDelete: Restrict, onUpdate: Restrict, map: "m4a_observations_attempt_fkey")
+  event    RunEvent      @relation(fields: [runId, eventSeq], references: [runId, seq], onDelete: Restrict, onUpdate: Restrict, map: "m4a_observations_event_fkey")
+  evidence M4aEvidence[]
+  verifies M4aOutcome[]
+
+  @@unique([observationId, attemptId], map: "m4a_observations_attempt_key")
+  @@map("m4a_observations")
+}
+
+/// The evidence the server holds for the resolution of a lost attempt: every item must hold for the row to exist.
+model M4aEvidence {
+  evidenceId              String   @id @map("evidence_id") @db.Uuid
+  runId                   String   @map("run_id") @db.Uuid
+  attemptId               String   @map("attempt_id") @db.Uuid
+  observationId           String   @map("observation_id") @db.Uuid
+  senderAccounted         Boolean  @map("sender_accounted")
+  queuedDeliveryAccounted Boolean  @map("queued_delivery_accounted")
+  receiverAccounted       Boolean  @map("receiver_accounted")
+  noEffectProven          Boolean  @map("no_effect_proven")
+  noRemainingWriterProven Boolean  @map("no_remaining_writer_proven")
+  slotOwnershipConfirmed  Boolean  @map("slot_ownership_confirmed")
+  slotRevisionConfirmed   Boolean  @map("slot_revision_confirmed")
+  recordedAt              DateTime @map("recorded_at") @db.Timestamptz(3)
+
+  attempt     M4aAttempt      @relation(fields: [attemptId, runId], references: [attemptId, runId], onDelete: Restrict, onUpdate: Restrict, map: "m4a_evidence_attempt_fkey")
+  observation M4aObservation  @relation(fields: [observationId, attemptId], references: [observationId, attemptId], onDelete: Restrict, onUpdate: Restrict, map: "m4a_evidence_observation_fkey")
+  resolutions M4aResolution[]
+
+  @@unique([evidenceId, attemptId, observationId], map: "m4a_evidence_resolution_key")
+  @@map("m4a_evidence")
+}
+
+/// The outcome of an attempt, recorded once and never rewritten, with the receiver's admission when it is known. One that
+/// releases the guard cannot commit without its release (a deferred key in the migration); `lost`, and a partial
+/// rollback that keeps the guard, cannot release it.
+model M4aOutcome {
+  attemptId               String    @id @map("attempt_id") @db.Uuid
+  runId                   String    @map("run_id") @db.Uuid
+  direction               String    @db.VarChar(8)
+  outcome                 String    @db.VarChar(16)
+  failure                 String?   @db.VarChar(24)
+  uncertainty             String?   @db.VarChar(24)
+  openSlotAbsent          Boolean   @map("open_slot_absent")
+  openUnrelatedEntries    Boolean   @map("open_unrelated_entries")
+  openGuardRetained       Boolean   @map("open_guard_retained")
+  /// The transition of the send that this outcome follows: `claimed` or `abandoned`, and its time.
+  dispatchKind            String    @map("dispatch_kind") @db.VarChar(10)
+  dispatchAt              DateTime  @map("dispatch_at") @db.Timestamptz(3)
+  /// The receiver's clock: shown, never compared with a time of the control plane.
+  admittedAt              DateTime? @map("admitted_at") @db.Timestamptz(3)
+  admissionReceiverSeq    Int?      @map("admission_receiver_seq")
+  verifiedByObservationId String?   @map("verified_by_observation_id") @db.Uuid
+  /// The receiver's confirmation of no effect, exactly for a failure after a claim: the envelope it answered for, its
+  /// place in the receiver order (after the admission) and its clock.
+  confirmationEnvelopeHash String?   @map("confirmation_envelope_hash") @db.VarChar(64)
+  confirmationReceiverSeq  Int?      @map("confirmation_receiver_seq")
+  confirmationReportedAt   DateTime? @map("confirmation_reported_at") @db.Timestamptz(3)
+  /// The create that a `rolled_back` or `rollback_partial` outcome removed: at most one such outcome per create.
+  removalOfAttemptId       String?   @unique @map("removal_of_attempt_id") @db.Uuid
+  /// `released` or `retained`.
+  guard                   String    @db.VarChar(8)
+  /// `outcome` exactly when the guard is released here.
+  releaseKind             String?   @map("release_kind") @db.VarChar(10)
+  resolvedAt              DateTime  @map("resolved_at") @db.Timestamptz(3)
+  eventSeq                Int       @map("event_seq")
+  auditSeq                BigInt    @unique @map("audit_seq")
+
+  attempt         M4aAttempt        @relation(fields: [attemptId, runId, direction], references: [attemptId, runId, direction], onDelete: Restrict, onUpdate: Restrict, map: "m4a_outcomes_attempt_fkey")
+  dispatch        M4aDispatch       @relation(fields: [attemptId, dispatchKind, dispatchAt], references: [attemptId, kind, at], onDelete: Restrict, onUpdate: Restrict, map: "m4a_outcomes_dispatch_fkey")
+  confirmation    M4aRequest?       @relation("M4aOutcomeConfirmation", fields: [attemptId, runId, confirmationEnvelopeHash], references: [attemptId, runId, envelopeHash], onDelete: Restrict, onUpdate: Restrict, map: "m4a_outcomes_confirmation_fkey")
+  removal         M4aRequest?       @relation("M4aOutcomeRemoval", fields: [attemptId, removalOfAttemptId], references: [attemptId, rollbackOfAttemptId], onDelete: Restrict, onUpdate: Restrict, map: "m4a_outcomes_removal_fkey")
+  verifiedBy      M4aObservation?   @relation(fields: [verifiedByObservationId, attemptId], references: [observationId, attemptId], onDelete: Restrict, onUpdate: Restrict, map: "m4a_outcomes_observation_fkey")
+  release         M4aGuardRelease?  @relation("M4aOutcomeRelease", fields: [attemptId, releaseKind], references: [attemptId, kind], onDelete: Restrict, onUpdate: Restrict, map: "m4a_outcomes_release_fkey")
+  event           RunEvent          @relation(fields: [runId, eventSeq], references: [runId, seq], onDelete: Restrict, onUpdate: Restrict, map: "m4a_outcomes_event_fkey")
+  audit           AuditEvent        @relation(fields: [auditSeq], references: [seq], onDelete: Restrict, onUpdate: Restrict)
+  releases        M4aGuardRelease[] @relation("M4aReleaseOutcome")
+  rollbackSources M4aRequest[]      @relation("M4aRollbackSourceOutcome")
+  resolutions     M4aResolution[]
+
+  @@unique([attemptId, outcome], map: "m4a_outcomes_outcome_key")
+  @@unique([attemptId, guard], map: "m4a_outcomes_guard_key")
+  @@map("m4a_outcomes")
+}
+
+/// The one release of a lost guard: `proven_no_effect`, by an owner with a fresh step-up, on bound evidence. It sends
+/// nothing and leaves the original outcome as it was.
+model M4aResolution {
+  attemptId      String   @id @map("attempt_id") @db.Uuid
+  resolutionId   String   @unique @map("resolution_id") @db.Uuid
+  runId          String   @map("run_id") @db.Uuid
+  kind           String   @db.VarChar(16)
+  outcome        String   @db.VarChar(16)
+  evidenceId     String   @unique @map("evidence_id") @db.Uuid
+  observationId  String   @map("observation_id") @db.Uuid
+  idempotencyKey String   @unique @map("idempotency_key") @db.Uuid
+  keyKind        String   @map("key_kind") @db.VarChar(10)
+  requestDigest  String   @map("request_digest") @db.VarChar(67)
+  resolvedById   String   @map("resolved_by_id") @db.Uuid
+  resolvedByName String   @map("resolved_by_name") @db.VarChar(100)
+  stepUp         Boolean  @map("step_up")
+  releaseKind    String   @map("release_kind") @db.VarChar(10)
+  resolvedAt     DateTime @map("resolved_at") @db.Timestamptz(3)
+  eventSeq       Int      @map("event_seq")
+  auditSeq       BigInt   @unique @map("audit_seq")
+
+  key      M4aIdempotencyKey @relation(fields: [idempotencyKey, keyKind, runId, requestDigest], references: [idempotencyKey, kind, runId, requestDigest], onDelete: Restrict, onUpdate: Restrict, map: "m4a_resolutions_key_fkey")
+  attempt  M4aAttempt        @relation(fields: [attemptId, runId], references: [attemptId, runId], onDelete: Restrict, onUpdate: Restrict, map: "m4a_resolutions_attempt_fkey")
+  lost     M4aOutcome        @relation(fields: [attemptId, outcome], references: [attemptId, outcome], onDelete: Restrict, onUpdate: Restrict, map: "m4a_resolutions_outcome_fkey")
+  evidence M4aEvidence       @relation(fields: [evidenceId, attemptId, observationId], references: [evidenceId, attemptId, observationId], onDelete: Restrict, onUpdate: Restrict, map: "m4a_resolutions_evidence_fkey")
+  release  M4aGuardRelease   @relation("M4aResolutionRelease", fields: [attemptId, releaseKind], references: [attemptId, kind], onDelete: Restrict, onUpdate: Restrict, map: "m4a_resolutions_release_fkey")
+  event    RunEvent          @relation(fields: [runId, eventSeq], references: [runId, seq], onDelete: Restrict, onUpdate: Restrict, map: "m4a_resolutions_event_fkey")
+  audit    AuditEvent        @relation(fields: [auditSeq], references: [seq], onDelete: Restrict, onUpdate: Restrict)
+  releases M4aGuardRelease[] @relation("M4aReleaseResolution")
+
+  @@unique([attemptId, kind], map: "m4a_resolutions_release_key")
+  @@map("m4a_resolutions")
+}
+
+/// The release of the guard of one attempt, for its outcome (`outcome`) or for the resolution of its loss
+/// (`resolution`); the next attempt on the slot names it.
+model M4aGuardRelease {
+  attemptId      String   @id @map("attempt_id") @db.Uuid
+  targetEpoch    Int      @map("target_epoch")
+  slot           String   @db.VarChar(16)
+  generation     Int
+  kind           String   @db.VarChar(10)
+  /// `released` for kind `outcome`, else null: the key below can only name an outcome that releases.
+  outcomeGuard   String?  @map("outcome_guard") @db.VarChar(8)
+  /// `proven_no_effect` for kind `resolution`, else null.
+  resolutionKind String?  @map("resolution_kind") @db.VarChar(16)
+  releasedAt     DateTime @map("released_at") @db.Timestamptz(3)
+
+  attempt        M4aAttempt      @relation("M4aGuardReleaseAttempt", fields: [attemptId, targetEpoch, slot, generation], references: [attemptId, targetEpoch, slot, generation], onDelete: Restrict, onUpdate: Restrict, map: "m4a_guard_releases_attempt_fkey")
+  outcome        M4aOutcome?     @relation("M4aReleaseOutcome", fields: [attemptId, outcomeGuard], references: [attemptId, guard], onDelete: Restrict, onUpdate: Restrict, map: "m4a_guard_releases_outcome_fkey")
+  resolution     M4aResolution?  @relation("M4aReleaseResolution", fields: [attemptId, resolutionKind], references: [attemptId, kind], onDelete: Restrict, onUpdate: Restrict, map: "m4a_guard_releases_resolution_fkey")
+  next           M4aAttempt[]    @relation("M4aGuardChain")
+  forOutcomes    M4aOutcome[]    @relation("M4aOutcomeRelease")
+  forResolutions M4aResolution[] @relation("M4aResolutionRelease")
+
+  @@unique([targetEpoch, slot, generation], map: "m4a_guard_releases_slot_generation_key")
+  @@unique([attemptId, kind], map: "m4a_guard_releases_kind_key")
+  @@map("m4a_guard_releases")
 }

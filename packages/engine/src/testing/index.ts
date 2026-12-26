@@ -2,3 +2,18 @@
 export { FakeClock, node, plan, runId, server, type PlanStep } from './fixtures.js';
 export { runStoreContract, type StoreUnderTest } from './store-contract.js';
 export { runWorkerScenarios } from './worker-scenarios.js';
+export {
+  M4A_TEST_LEASE_UNTIL,
+  m4aClaimOf,
+  m4aHeld,
+  m4aIds,
+  m4aPlan,
+  m4aRunBinding,
+  m4aTestId,
+  runM4aStoreContract,
+  type M4aRunBinding,
+  type M4aRunChange,
+  type M4aStoreTestOptions,
+  type M4aStoreUnderTest,
+  type MakeM4aStore,
+} from './m4a-store-contract.js';

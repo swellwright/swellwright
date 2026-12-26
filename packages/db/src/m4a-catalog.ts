@@ -1,0 +1,1148 @@
+// The exact catalog of the M4a records (ADR 0057, migration `20261227000000_m4a_records`): every column, every CHECK as
+// PostgreSQL 17 deparses it, every primary key, unique index and foreign key (with its referenced columns, actions and
+// deferrability), the append-only triggers, the triggers that bind a record to its own audit event, the bodies of their
+// two routines, and the internal triggers through which PostgreSQL enforces the foreign keys (all enabled: a key whose
+// triggers are disabled checks nothing). The migration coordinator demands it of a schema that holds the tables, and the
+// runtime login attests it read-only in its readiness probe, as for the copy-intent records (ADR 0055): history,
+// inventory and grants can all look right while a wall of these records has been dropped.
+//
+// The SQL is generated from the constants below; every value is a constant of this file, quoted as a literal.
+
+export const M4A_TABLES = [
+  'm4a_idempotency_keys',
+  'm4a_requests',
+  'm4a_decisions',
+  'm4a_revocations',
+  'm4a_revocation_effects',
+  'm4a_attempts',
+  'm4a_dispatches',
+  'm4a_observations',
+  'm4a_evidence',
+  'm4a_outcomes',
+  'm4a_resolutions',
+  'm4a_guard_releases',
+] as const;
+
+export const M4A_ROUTINE = 'm4a_records_refuse_change';
+/** The body of the routine exactly as the migration writes it (PostgreSQL keeps the text between the dollar quotes). */
+export const M4A_ROUTINE_BODY =
+  "\nBEGIN\n    RAISE EXCEPTION '% is append-only (% refused)', TG_TABLE_NAME, TG_OP;\nEND;\n";
+/** The routine that accepts a record only with its own audit event of the same transaction (a BEFORE INSERT trigger). */
+export const M4A_AUDIT_ROUTINE = 'm4a_records_audit_bound';
+/** Its body exactly as the migration writes it. */
+export const M4A_AUDIT_ROUTINE_BODY =
+  "\nDECLARE\n    expected_type text;\n    expected_id text;\n    bound boolean;\nBEGIN\n    CASE TG_TABLE_NAME\n        WHEN 'm4a_requests' THEN expected_type := 'm4a_request'; expected_id := NEW.run_id::text;\n        WHEN 'm4a_decisions' THEN expected_type := 'm4a_decision'; expected_id := NEW.approval_id::text;\n        WHEN 'm4a_revocations' THEN expected_type := 'm4a_revocation'; expected_id := NEW.approval_id::text;\n        WHEN 'm4a_revocation_effects' THEN expected_type := 'm4a_revocation_effect'; expected_id := NEW.approval_id::text;\n        WHEN 'm4a_attempts' THEN expected_type := 'm4a_attempt'; expected_id := NEW.attempt_id::text;\n        WHEN 'm4a_outcomes' THEN expected_type := 'm4a_outcome'; expected_id := NEW.attempt_id::text;\n        WHEN 'm4a_resolutions' THEN expected_type := 'm4a_resolution'; expected_id := NEW.attempt_id::text;\n    END CASE;\n    EXECUTE pg_catalog.format(\n        'SELECT EXISTS (SELECT 1 FROM %I.audit_events a WHERE a.seq = $1 AND a.object_type = $2 AND a.object_id = $3'\n        ' AND a.outcome = ''success'' AND a.xmin = pg_catalog.pg_current_xact_id()::xid)',\n        TG_TABLE_SCHEMA)\n        INTO bound USING NEW.audit_seq, expected_type, expected_id;\n    IF NOT bound THEN\n        RAISE EXCEPTION '% needs its own audit event (% %) written by the same transaction', TG_TABLE_NAME,\n            expected_type, expected_id USING ERRCODE = 'integrity_constraint_violation';\n    END IF;\n    RETURN NEW;\nEND;\n";
+/** The tables whose records ADR 0057 audits: each has a BEFORE INSERT trigger of `M4A_AUDIT_ROUTINE`. */
+export const M4A_AUDITED_TABLES: readonly (typeof M4A_TABLES)[number][] = [
+  'm4a_requests',
+  'm4a_decisions',
+  'm4a_revocations',
+  'm4a_revocation_effects',
+  'm4a_attempts',
+  'm4a_outcomes',
+  'm4a_resolutions',
+];
+/**
+ * Row trigger BEFORE UPDATE OR DELETE, statement trigger BEFORE TRUNCATE, and row trigger BEFORE INSERT
+ * (`pg_trigger.tgtype`).
+ */
+export const M4A_TRIGGER_TYPES = { append_only: 27, no_truncate: 34, audit_bound: 7 } as const;
+export const m4aTriggers = (table: string): readonly string[] => [
+  `${table}_append_only`,
+  `${table}_no_truncate`,
+  ...((M4A_AUDITED_TABLES as readonly string[]).includes(table) ? [`${table}_audit_bound`] : []),
+];
+
+type ColumnType = 'uuid' | 'int4' | 'int8' | 'bool' | 'jsonb' | 'ts' | `v${number}`;
+type Column = readonly [name: string, type: ColumnType, required: boolean];
+
+const C = (name: string, type: ColumnType, required = true): Column => [name, type, required];
+
+const COLUMNS: Readonly<Record<(typeof M4A_TABLES)[number], readonly Column[]>> = {
+  m4a_idempotency_keys: [
+    C('idempotency_key', 'uuid'),
+    C('kind', 'v10'),
+    C('run_id', 'uuid'),
+    C('request_digest', 'v67'),
+  ],
+  m4a_requests: [
+    C('run_id', 'uuid'),
+    C('idempotency_key', 'uuid'),
+    C('key_kind', 'v10'),
+    C('request_digest', 'v67'),
+    C('direction', 'v8'),
+    C('action', 'v32'),
+    C('workflow_key', 'v32'),
+    C('mode', 'v16'),
+    C('plan_hash', 'v64'),
+    C('envelope_hash', 'v64'),
+    C('approval_id', 'uuid'),
+    C('attempt_id', 'uuid'),
+    C('rollback_of_run_id', 'uuid', false),
+    C('rollback_of_attempt_id', 'uuid', false),
+    C('source_outcome', 'v16', false),
+    C('target_alias', 'v32'),
+    C('target_epoch', 'int4'),
+    C('slot', 'v16'),
+    C('not_before', 'ts'),
+    C('not_after', 'ts'),
+    C('evidence_expires_at', 'ts'),
+    C('plan', 'jsonb'),
+    C('requested_by_id', 'uuid', false),
+    C('requested_by_name', 'v100', false),
+    C('requested_at', 'ts'),
+    C('audit_seq', 'int8'),
+  ],
+  m4a_decisions: [
+    C('approval_id', 'uuid'),
+    C('run_id', 'uuid'),
+    C('idempotency_key', 'uuid'),
+    C('key_kind', 'v10'),
+    C('request_digest', 'v67'),
+    C('decision', 'v8'),
+    C('plan_hash', 'v64'),
+    C('envelope_hash', 'v64'),
+    C('not_after', 'ts'),
+    C('evidence_expires_at', 'ts'),
+    C('decided_by_id', 'uuid'),
+    C('decided_by_name', 'v100'),
+    C('self_approval', 'bool'),
+    C('step_up', 'bool'),
+    C('decided_at', 'ts'),
+    C('valid_until', 'ts', false),
+    C('event_seq', 'int4'),
+    C('audit_seq', 'int8'),
+  ],
+  m4a_revocations: [
+    C('approval_id', 'uuid'),
+    C('run_id', 'uuid'),
+    C('decision', 'v8'),
+    C('decided_at', 'ts'),
+    C('idempotency_key', 'uuid'),
+    C('key_kind', 'v10'),
+    C('request_digest', 'v67'),
+    C('requested_by_id', 'uuid'),
+    C('requested_by_name', 'v100'),
+    C('requested_at', 'ts'),
+    C('event_seq', 'int4'),
+    C('audit_seq', 'int8'),
+  ],
+  m4a_revocation_effects: [
+    C('approval_id', 'uuid'),
+    C('run_id', 'uuid'),
+    C('receiver_seq', 'int4'),
+    C('effective_at', 'ts'),
+    C('recorded_at', 'ts'),
+    C('event_seq', 'int4'),
+    C('audit_seq', 'int8'),
+  ],
+  m4a_attempts: [
+    C('attempt_id', 'uuid'),
+    C('run_id', 'uuid'),
+    C('approval_id', 'uuid'),
+    C('direction', 'v8'),
+    C('rollback_of_attempt_id', 'uuid', false),
+    C('target_epoch', 'int4'),
+    C('slot', 'v16'),
+    C('decision', 'v8'),
+    C('decided_at', 'ts'),
+    C('valid_until', 'ts'),
+    C('generation', 'int4'),
+    C('previous_generation', 'int4', false),
+    C('reserved_at', 'ts'),
+    C('reserved_by_id', 'uuid', false),
+    C('reserved_by_name', 'v100', false),
+    C('event_seq', 'int4'),
+    C('audit_seq', 'int8'),
+  ],
+  m4a_dispatches: [
+    C('attempt_id', 'uuid'),
+    C('run_id', 'uuid'),
+    C('reserved_at', 'ts'),
+    C('kind', 'v10'),
+    C('at', 'ts'),
+    C('envelope_hash', 'v64'),
+    C('fence', 'int4'),
+    C('event_seq', 'int4', false),
+  ],
+  m4a_observations: [
+    C('observation_id', 'uuid'),
+    C('run_id', 'uuid'),
+    C('attempt_id', 'uuid', false),
+    C('purpose', 'v16'),
+    C('observed_at', 'ts'),
+    C('target_alias', 'v32'),
+    C('target_epoch', 'int4'),
+    C('access_revision', 'int4'),
+    C('destination_revision', 'int4'),
+    C('slot_finding', 'v16'),
+    C('owner_attempt_id', 'uuid', false),
+    C('unrelated_entries', 'v16'),
+    C('no_late_writer', 'v16'),
+    C('ledger', 'v16'),
+    C('event_seq', 'int4'),
+  ],
+  m4a_evidence: [
+    C('evidence_id', 'uuid'),
+    C('run_id', 'uuid'),
+    C('attempt_id', 'uuid'),
+    C('observation_id', 'uuid'),
+    C('sender_accounted', 'bool'),
+    C('queued_delivery_accounted', 'bool'),
+    C('receiver_accounted', 'bool'),
+    C('no_effect_proven', 'bool'),
+    C('no_remaining_writer_proven', 'bool'),
+    C('slot_ownership_confirmed', 'bool'),
+    C('slot_revision_confirmed', 'bool'),
+    C('recorded_at', 'ts'),
+  ],
+  m4a_outcomes: [
+    C('attempt_id', 'uuid'),
+    C('run_id', 'uuid'),
+    C('direction', 'v8'),
+    C('outcome', 'v16'),
+    C('failure', 'v24', false),
+    C('uncertainty', 'v24', false),
+    C('open_slot_absent', 'bool'),
+    C('open_unrelated_entries', 'bool'),
+    C('open_guard_retained', 'bool'),
+    C('dispatch_kind', 'v10'),
+    C('dispatch_at', 'ts'),
+    C('admitted_at', 'ts', false),
+    C('admission_receiver_seq', 'int4', false),
+    C('verified_by_observation_id', 'uuid', false),
+    C('confirmation_envelope_hash', 'v64', false),
+    C('confirmation_receiver_seq', 'int4', false),
+    C('confirmation_reported_at', 'ts', false),
+    C('removal_of_attempt_id', 'uuid', false),
+    C('guard', 'v8'),
+    C('release_kind', 'v10', false),
+    C('resolved_at', 'ts'),
+    C('event_seq', 'int4'),
+    C('audit_seq', 'int8'),
+  ],
+  m4a_resolutions: [
+    C('attempt_id', 'uuid'),
+    C('resolution_id', 'uuid'),
+    C('run_id', 'uuid'),
+    C('kind', 'v16'),
+    C('outcome', 'v16'),
+    C('evidence_id', 'uuid'),
+    C('observation_id', 'uuid'),
+    C('idempotency_key', 'uuid'),
+    C('key_kind', 'v10'),
+    C('request_digest', 'v67'),
+    C('resolved_by_id', 'uuid'),
+    C('resolved_by_name', 'v100'),
+    C('step_up', 'bool'),
+    C('release_kind', 'v10'),
+    C('resolved_at', 'ts'),
+    C('event_seq', 'int4'),
+    C('audit_seq', 'int8'),
+  ],
+  m4a_guard_releases: [
+    C('attempt_id', 'uuid'),
+    C('target_epoch', 'int4'),
+    C('slot', 'v16'),
+    C('generation', 'int4'),
+    C('kind', 'v10'),
+    C('outcome_guard', 'v8', false),
+    C('resolution_kind', 'v16', false),
+    C('released_at', 'ts'),
+  ],
+};
+
+/** `[table, index, primary, columns]`: every index of the tables is a plain unique btree. */
+type Index = readonly [table: string, name: string, primary: boolean, columns: readonly string[]];
+const pk = (table: string, ...columns: string[]): Index => [table, `${table}_pkey`, true, columns];
+const uq = (table: string, name: string, ...columns: string[]): Index => [
+  table,
+  name,
+  false,
+  columns,
+];
+
+const INDEXES: readonly Index[] = [
+  pk('m4a_idempotency_keys', 'idempotency_key'),
+  uq(
+    'm4a_idempotency_keys',
+    'm4a_idempotency_keys_owner_key',
+    'idempotency_key',
+    'kind',
+    'run_id',
+    'request_digest',
+  ),
+  pk('m4a_requests', 'run_id'),
+  uq('m4a_requests', 'm4a_requests_idempotency_key_key', 'idempotency_key'),
+  uq('m4a_requests', 'm4a_requests_approval_id_key', 'approval_id'),
+  uq('m4a_requests', 'm4a_requests_attempt_id_key', 'attempt_id'),
+  uq('m4a_requests', 'm4a_requests_audit_seq_key', 'audit_seq'),
+  uq('m4a_requests', 'm4a_requests_source_key', 'run_id', 'attempt_id', 'target_epoch', 'slot'),
+  uq(
+    'm4a_requests',
+    'm4a_requests_attempt_key',
+    'attempt_id',
+    'run_id',
+    'approval_id',
+    'direction',
+    'target_epoch',
+    'slot',
+  ),
+  uq('m4a_requests', 'm4a_requests_rollback_key', 'attempt_id', 'rollback_of_attempt_id'),
+  uq('m4a_requests', 'm4a_requests_envelope_key', 'attempt_id', 'run_id', 'envelope_hash'),
+  uq(
+    'm4a_requests',
+    'm4a_requests_decision_key',
+    'approval_id',
+    'run_id',
+    'plan_hash',
+    'envelope_hash',
+    'not_after',
+    'evidence_expires_at',
+  ),
+  pk('m4a_decisions', 'approval_id'),
+  uq('m4a_decisions', 'm4a_decisions_run_id_key', 'run_id'),
+  uq('m4a_decisions', 'm4a_decisions_idempotency_key_key', 'idempotency_key'),
+  uq('m4a_decisions', 'm4a_decisions_audit_seq_key', 'audit_seq'),
+  uq(
+    'm4a_decisions',
+    'm4a_decisions_revocation_key',
+    'approval_id',
+    'run_id',
+    'decision',
+    'decided_at',
+  ),
+  uq(
+    'm4a_decisions',
+    'm4a_decisions_reservation_key',
+    'approval_id',
+    'decision',
+    'decided_at',
+    'valid_until',
+  ),
+  pk('m4a_revocations', 'approval_id'),
+  uq('m4a_revocations', 'm4a_revocations_idempotency_key_key', 'idempotency_key'),
+  uq('m4a_revocations', 'm4a_revocations_audit_seq_key', 'audit_seq'),
+  uq('m4a_revocations', 'm4a_revocations_effect_key', 'approval_id', 'run_id'),
+  pk('m4a_revocation_effects', 'approval_id'),
+  uq('m4a_revocation_effects', 'm4a_revocation_effects_audit_seq_key', 'audit_seq'),
+  pk('m4a_attempts', 'attempt_id'),
+  uq('m4a_attempts', 'm4a_attempts_run_id_key', 'run_id'),
+  uq('m4a_attempts', 'm4a_attempts_approval_id_key', 'approval_id'),
+  uq('m4a_attempts', 'm4a_attempts_audit_seq_key', 'audit_seq'),
+  uq('m4a_attempts', 'm4a_attempts_slot_generation_key', 'target_epoch', 'slot', 'generation'),
+  uq('m4a_attempts', 'm4a_attempts_dispatch_key', 'attempt_id', 'run_id', 'reserved_at'),
+  uq('m4a_attempts', 'm4a_attempts_outcome_key', 'attempt_id', 'run_id', 'direction'),
+  uq(
+    'm4a_attempts',
+    'm4a_attempts_release_key',
+    'attempt_id',
+    'target_epoch',
+    'slot',
+    'generation',
+  ),
+  uq('m4a_attempts', 'm4a_attempts_run_key', 'attempt_id', 'run_id'),
+  pk('m4a_dispatches', 'attempt_id'),
+  uq('m4a_dispatches', 'm4a_dispatches_outcome_key', 'attempt_id', 'kind', 'at'),
+  pk('m4a_observations', 'observation_id'),
+  uq('m4a_observations', 'm4a_observations_attempt_key', 'observation_id', 'attempt_id'),
+  pk('m4a_evidence', 'evidence_id'),
+  uq('m4a_evidence', 'm4a_evidence_resolution_key', 'evidence_id', 'attempt_id', 'observation_id'),
+  pk('m4a_outcomes', 'attempt_id'),
+  uq('m4a_outcomes', 'm4a_outcomes_audit_seq_key', 'audit_seq'),
+  uq('m4a_outcomes', 'm4a_outcomes_outcome_key', 'attempt_id', 'outcome'),
+  uq('m4a_outcomes', 'm4a_outcomes_guard_key', 'attempt_id', 'guard'),
+  uq('m4a_outcomes', 'm4a_outcomes_removal_of_attempt_id_key', 'removal_of_attempt_id'),
+  pk('m4a_resolutions', 'attempt_id'),
+  uq('m4a_resolutions', 'm4a_resolutions_resolution_id_key', 'resolution_id'),
+  uq('m4a_resolutions', 'm4a_resolutions_evidence_id_key', 'evidence_id'),
+  uq('m4a_resolutions', 'm4a_resolutions_idempotency_key_key', 'idempotency_key'),
+  uq('m4a_resolutions', 'm4a_resolutions_audit_seq_key', 'audit_seq'),
+  uq('m4a_resolutions', 'm4a_resolutions_release_key', 'attempt_id', 'kind'),
+  pk('m4a_guard_releases', 'attempt_id'),
+  uq(
+    'm4a_guard_releases',
+    'm4a_guard_releases_slot_generation_key',
+    'target_epoch',
+    'slot',
+    'generation',
+  ),
+  uq('m4a_guard_releases', 'm4a_guard_releases_kind_key', 'attempt_id', 'kind'),
+];
+
+/** `[table, name, columns, referenced table, referenced columns, referenced index, deferred]`; all RESTRICT, MATCH SIMPLE. */
+type ForeignKey = readonly [
+  table: string,
+  name: string,
+  columns: readonly string[],
+  refTable: string,
+  refColumns: readonly string[],
+  refIndex: string,
+  deferred: boolean,
+];
+const fk = (
+  table: string,
+  name: string,
+  columns: readonly string[],
+  refTable: string,
+  refColumns: readonly string[],
+  refIndex: string,
+  deferred = false,
+): ForeignKey => [table, name, columns, refTable, refColumns, refIndex, deferred];
+const event = (table: string): ForeignKey =>
+  fk(
+    table,
+    `${table}_event_fkey`,
+    ['run_id', 'event_seq'],
+    'run_events',
+    ['run_id', 'seq'],
+    'run_events_pkey',
+  );
+const audit = (table: string): ForeignKey =>
+  fk(table, `${table}_audit_seq_fkey`, ['audit_seq'], 'audit_events', ['seq'], 'audit_events_pkey');
+
+/** The key of a record to its one owner in the registry of idempotency keys. */
+const key = (table: string): ForeignKey =>
+  fk(
+    table,
+    `${table}_key_fkey`,
+    ['idempotency_key', 'key_kind', 'run_id', 'request_digest'],
+    'm4a_idempotency_keys',
+    ['idempotency_key', 'kind', 'run_id', 'request_digest'],
+    'm4a_idempotency_keys_owner_key',
+  );
+
+const FOREIGN_KEYS: readonly ForeignKey[] = [
+  fk(
+    'm4a_idempotency_keys',
+    'm4a_idempotency_keys_run_id_fkey',
+    ['run_id'],
+    'runs',
+    ['id'],
+    'runs_pkey',
+  ),
+  fk(
+    'm4a_requests',
+    'm4a_requests_run_fkey',
+    ['run_id', 'workflow_key', 'plan_hash'],
+    'runs',
+    ['id', 'workflow_key', 'plan_hash'],
+    'runs_m4a_binding_key',
+  ),
+  key('m4a_requests'),
+  audit('m4a_requests'),
+  fk(
+    'm4a_requests',
+    'm4a_requests_source_fkey',
+    ['rollback_of_run_id', 'rollback_of_attempt_id', 'target_epoch', 'slot'],
+    'm4a_requests',
+    ['run_id', 'attempt_id', 'target_epoch', 'slot'],
+    'm4a_requests_source_key',
+  ),
+  fk(
+    'm4a_requests',
+    'm4a_requests_source_outcome_fkey',
+    ['rollback_of_attempt_id', 'source_outcome'],
+    'm4a_outcomes',
+    ['attempt_id', 'outcome'],
+    'm4a_outcomes_outcome_key',
+  ),
+  fk(
+    'm4a_decisions',
+    'm4a_decisions_request_fkey',
+    ['approval_id', 'run_id', 'plan_hash', 'envelope_hash', 'not_after', 'evidence_expires_at'],
+    'm4a_requests',
+    ['approval_id', 'run_id', 'plan_hash', 'envelope_hash', 'not_after', 'evidence_expires_at'],
+    'm4a_requests_decision_key',
+  ),
+  key('m4a_decisions'),
+  event('m4a_decisions'),
+  audit('m4a_decisions'),
+  fk(
+    'm4a_revocations',
+    'm4a_revocations_decision_fkey',
+    ['approval_id', 'run_id', 'decision', 'decided_at'],
+    'm4a_decisions',
+    ['approval_id', 'run_id', 'decision', 'decided_at'],
+    'm4a_decisions_revocation_key',
+  ),
+  key('m4a_revocations'),
+  event('m4a_revocations'),
+  audit('m4a_revocations'),
+  fk(
+    'm4a_revocation_effects',
+    'm4a_revocation_effects_revocation_fkey',
+    ['approval_id', 'run_id'],
+    'm4a_revocations',
+    ['approval_id', 'run_id'],
+    'm4a_revocations_effect_key',
+  ),
+  event('m4a_revocation_effects'),
+  audit('m4a_revocation_effects'),
+  fk(
+    'm4a_attempts',
+    'm4a_attempts_request_fkey',
+    ['attempt_id', 'run_id', 'approval_id', 'direction', 'target_epoch', 'slot'],
+    'm4a_requests',
+    ['attempt_id', 'run_id', 'approval_id', 'direction', 'target_epoch', 'slot'],
+    'm4a_requests_attempt_key',
+  ),
+  fk(
+    'm4a_attempts',
+    'm4a_attempts_rollback_fkey',
+    ['attempt_id', 'rollback_of_attempt_id'],
+    'm4a_requests',
+    ['attempt_id', 'rollback_of_attempt_id'],
+    'm4a_requests_rollback_key',
+  ),
+  fk(
+    'm4a_attempts',
+    'm4a_attempts_decision_fkey',
+    ['approval_id', 'decision', 'decided_at', 'valid_until'],
+    'm4a_decisions',
+    ['approval_id', 'decision', 'decided_at', 'valid_until'],
+    'm4a_decisions_reservation_key',
+  ),
+  fk(
+    'm4a_attempts',
+    'm4a_attempts_previous_fkey',
+    ['target_epoch', 'slot', 'previous_generation'],
+    'm4a_guard_releases',
+    ['target_epoch', 'slot', 'generation'],
+    'm4a_guard_releases_slot_generation_key',
+  ),
+  event('m4a_attempts'),
+  audit('m4a_attempts'),
+  fk(
+    'm4a_dispatches',
+    'm4a_dispatches_attempt_fkey',
+    ['attempt_id', 'run_id', 'reserved_at'],
+    'm4a_attempts',
+    ['attempt_id', 'run_id', 'reserved_at'],
+    'm4a_attempts_dispatch_key',
+  ),
+  fk(
+    'm4a_dispatches',
+    'm4a_dispatches_request_fkey',
+    ['attempt_id', 'run_id', 'envelope_hash'],
+    'm4a_requests',
+    ['attempt_id', 'run_id', 'envelope_hash'],
+    'm4a_requests_envelope_key',
+  ),
+  event('m4a_dispatches'),
+  fk(
+    'm4a_observations',
+    'm4a_observations_run_id_fkey',
+    ['run_id'],
+    'm4a_requests',
+    ['run_id'],
+    'm4a_requests_pkey',
+  ),
+  fk(
+    'm4a_observations',
+    'm4a_observations_attempt_fkey',
+    ['attempt_id', 'run_id'],
+    'm4a_attempts',
+    ['attempt_id', 'run_id'],
+    'm4a_attempts_run_key',
+  ),
+  event('m4a_observations'),
+  fk(
+    'm4a_evidence',
+    'm4a_evidence_attempt_fkey',
+    ['attempt_id', 'run_id'],
+    'm4a_attempts',
+    ['attempt_id', 'run_id'],
+    'm4a_attempts_run_key',
+  ),
+  fk(
+    'm4a_evidence',
+    'm4a_evidence_observation_fkey',
+    ['observation_id', 'attempt_id'],
+    'm4a_observations',
+    ['observation_id', 'attempt_id'],
+    'm4a_observations_attempt_key',
+  ),
+  fk(
+    'm4a_outcomes',
+    'm4a_outcomes_attempt_fkey',
+    ['attempt_id', 'run_id', 'direction'],
+    'm4a_attempts',
+    ['attempt_id', 'run_id', 'direction'],
+    'm4a_attempts_outcome_key',
+  ),
+  fk(
+    'm4a_outcomes',
+    'm4a_outcomes_dispatch_fkey',
+    ['attempt_id', 'dispatch_kind', 'dispatch_at'],
+    'm4a_dispatches',
+    ['attempt_id', 'kind', 'at'],
+    'm4a_dispatches_outcome_key',
+  ),
+  fk(
+    'm4a_outcomes',
+    'm4a_outcomes_observation_fkey',
+    ['verified_by_observation_id', 'attempt_id'],
+    'm4a_observations',
+    ['observation_id', 'attempt_id'],
+    'm4a_observations_attempt_key',
+  ),
+  fk(
+    'm4a_outcomes',
+    'm4a_outcomes_confirmation_fkey',
+    ['attempt_id', 'run_id', 'confirmation_envelope_hash'],
+    'm4a_requests',
+    ['attempt_id', 'run_id', 'envelope_hash'],
+    'm4a_requests_envelope_key',
+  ),
+  fk(
+    'm4a_outcomes',
+    'm4a_outcomes_removal_fkey',
+    ['attempt_id', 'removal_of_attempt_id'],
+    'm4a_requests',
+    ['attempt_id', 'rollback_of_attempt_id'],
+    'm4a_requests_rollback_key',
+  ),
+  event('m4a_outcomes'),
+  audit('m4a_outcomes'),
+  fk(
+    'm4a_outcomes',
+    'm4a_outcomes_release_fkey',
+    ['attempt_id', 'release_kind'],
+    'm4a_guard_releases',
+    ['attempt_id', 'kind'],
+    'm4a_guard_releases_kind_key',
+    true,
+  ),
+  fk(
+    'm4a_resolutions',
+    'm4a_resolutions_attempt_fkey',
+    ['attempt_id', 'run_id'],
+    'm4a_attempts',
+    ['attempt_id', 'run_id'],
+    'm4a_attempts_run_key',
+  ),
+  fk(
+    'm4a_resolutions',
+    'm4a_resolutions_outcome_fkey',
+    ['attempt_id', 'outcome'],
+    'm4a_outcomes',
+    ['attempt_id', 'outcome'],
+    'm4a_outcomes_outcome_key',
+  ),
+  fk(
+    'm4a_resolutions',
+    'm4a_resolutions_evidence_fkey',
+    ['evidence_id', 'attempt_id', 'observation_id'],
+    'm4a_evidence',
+    ['evidence_id', 'attempt_id', 'observation_id'],
+    'm4a_evidence_resolution_key',
+  ),
+  key('m4a_resolutions'),
+  event('m4a_resolutions'),
+  audit('m4a_resolutions'),
+  fk(
+    'm4a_resolutions',
+    'm4a_resolutions_release_fkey',
+    ['attempt_id', 'release_kind'],
+    'm4a_guard_releases',
+    ['attempt_id', 'kind'],
+    'm4a_guard_releases_kind_key',
+    true,
+  ),
+  fk(
+    'm4a_guard_releases',
+    'm4a_guard_releases_attempt_fkey',
+    ['attempt_id', 'target_epoch', 'slot', 'generation'],
+    'm4a_attempts',
+    ['attempt_id', 'target_epoch', 'slot', 'generation'],
+    'm4a_attempts_release_key',
+  ),
+  fk(
+    'm4a_guard_releases',
+    'm4a_guard_releases_outcome_fkey',
+    ['attempt_id', 'outcome_guard'],
+    'm4a_outcomes',
+    ['attempt_id', 'guard'],
+    'm4a_outcomes_guard_key',
+  ),
+  fk(
+    'm4a_guard_releases',
+    'm4a_guard_releases_resolution_fkey',
+    ['attempt_id', 'resolution_kind'],
+    'm4a_resolutions',
+    ['attempt_id', 'kind'],
+    'm4a_resolutions_release_key',
+  ),
+];
+
+/** `[table, name, columns (sorted), expression as PostgreSQL 17 deparses it]`. */
+type Check = readonly [table: string, name: string, columns: readonly string[], expression: string];
+
+const DIGEST = "((request_digest)::text ~ '^v1:[0-9a-f]{64}$'::text)";
+const ALIAS = "((target_alias)::text ~ '^[a-z][a-z0-9-]{0,31}$'::text)";
+const list = (column: string, values: readonly string[]): string =>
+  `((${column})::text = ANY ((ARRAY[${values.map((value) => `'${value}'::character varying`).join(', ')}])::text[]))`;
+const notIn = (column: string, values: readonly string[]): string =>
+  `((${column})::text <> ALL ((ARRAY[${values.map((value) => `'${value}'::character varying`).join(', ')}])::text[]))`;
+const same = (json: string, column: string): string =>
+  `(NOT (${json} IS DISTINCT FROM (${column})::text))`;
+
+const keyKind = (table: string, kind: string): Check => [
+  table,
+  `${table}_key_kind_check`,
+  ['key_kind'],
+  `((key_kind)::text = '${kind}'::text)`,
+];
+
+const CHECKS: readonly Check[] = [
+  [
+    'm4a_idempotency_keys',
+    'm4a_idempotency_keys_check',
+    ['kind', 'request_digest'],
+    `(${list('kind', ['request', 'decision', 'revocation', 'resolution'])} AND ${DIGEST})`,
+  ],
+  keyKind('m4a_requests', 'request'),
+  keyKind('m4a_decisions', 'decision'),
+  keyKind('m4a_revocations', 'revocation'),
+  keyKind('m4a_resolutions', 'resolution'),
+  [
+    'm4a_requests',
+    'm4a_requests_direction_check',
+    [
+      'action',
+      'attempt_id',
+      'direction',
+      'rollback_of_attempt_id',
+      'rollback_of_run_id',
+      'run_id',
+      'source_outcome',
+      'workflow_key',
+    ],
+    "((((direction)::text = 'apply'::text) AND ((action)::text = 'lab.marker.create.v1'::text) AND ((workflow_key)::text = 'lab.marker.apply.v1'::text) AND (rollback_of_run_id IS NULL) AND (rollback_of_attempt_id IS NULL) AND (source_outcome IS NULL)) OR (((direction)::text = 'rollback'::text) AND ((action)::text = 'lab.marker.remove.v1'::text) AND ((workflow_key)::text = 'lab.marker.rollback.v1'::text) AND (rollback_of_run_id IS NOT NULL) AND (rollback_of_attempt_id IS NOT NULL) AND (NOT ((source_outcome)::text IS DISTINCT FROM 'succeeded'::text)) AND (rollback_of_run_id <> run_id) AND (rollback_of_attempt_id <> attempt_id)))",
+  ],
+  [
+    'm4a_requests',
+    'm4a_requests_binding_check',
+    [
+      'approval_id',
+      'attempt_id',
+      'envelope_hash',
+      'evidence_expires_at',
+      'mode',
+      'not_after',
+      'not_before',
+      'plan_hash',
+      'request_digest',
+      'requested_by_id',
+      'requested_by_name',
+      'slot',
+      'target_alias',
+      'target_epoch',
+    ],
+    `(${list('mode', ['disabled', 'emulator'])} AND ((slot)::text = 'lab-marker'::text) AND ${ALIAS} AND (target_epoch > 0) AND ((plan_hash)::text ~ '^[0-9a-f]{64}$'::text) AND ((envelope_hash)::text ~ '^[0-9a-f]{64}$'::text) AND ${DIGEST} AND (not_after > not_before) AND (evidence_expires_at > not_before) AND (approval_id <> attempt_id) AND ((requested_by_id IS NULL) = (requested_by_name IS NULL)))`,
+  ],
+  [
+    'm4a_requests',
+    'm4a_requests_plan_check',
+    [
+      'action',
+      'attempt_id',
+      'direction',
+      'envelope_hash',
+      'mode',
+      'plan',
+      'plan_hash',
+      'rollback_of_attempt_id',
+      'run_id',
+      'slot',
+      'target_alias',
+      'target_epoch',
+      'workflow_key',
+    ],
+    `((jsonb_typeof(plan) = 'object'::text) AND ${[
+      same("(plan ->> 'planHash'::text)", 'plan_hash'),
+      same("(plan ->> 'direction'::text)", 'direction'),
+      same("(plan ->> 'action'::text)", 'action'),
+      same("(plan ->> 'workflowKey'::text)", 'workflow_key'),
+      same("(plan ->> 'mode'::text)", 'mode'),
+      same("(plan ->> 'targetAlias'::text)", 'target_alias'),
+      same("((plan -> 'binding'::text) ->> 'envelopeHash'::text)", 'envelope_hash'),
+      same("((plan -> 'binding'::text) ->> 'runId'::text)", 'run_id'),
+      same("((plan -> 'binding'::text) ->> 'attemptId'::text)", 'attempt_id'),
+      same("((plan -> 'binding'::text) ->> 'rollbackOfAttemptId'::text)", 'rollback_of_attempt_id'),
+      same("((plan -> 'binding'::text) ->> 'targetEpoch'::text)", 'target_epoch'),
+      same("((plan -> 'binding'::text) ->> 'slot'::text)", 'slot'),
+    ].join(' AND ')})`,
+  ],
+  [
+    'm4a_decisions',
+    'm4a_decisions_decision_check',
+    [
+      'decided_at',
+      'decision',
+      'evidence_expires_at',
+      'not_after',
+      'request_digest',
+      'step_up',
+      'valid_until',
+    ],
+    `(${DIGEST} AND ((((decision)::text = 'approved'::text) AND step_up AND (valid_until IS NOT NULL) AND (valid_until > decided_at) AND (valid_until <= (decided_at + '00:15:00'::interval)) AND (valid_until <= not_after) AND (valid_until <= evidence_expires_at)) OR (((decision)::text = 'rejected'::text) AND (valid_until IS NULL))))`,
+  ],
+  [
+    'm4a_revocations',
+    'm4a_revocations_check',
+    ['decided_at', 'decision', 'request_digest', 'requested_at'],
+    `(((decision)::text = 'approved'::text) AND (requested_at >= decided_at) AND ${DIGEST})`,
+  ],
+  [
+    'm4a_revocation_effects',
+    'm4a_revocation_effects_check',
+    ['receiver_seq'],
+    '(receiver_seq > 0)',
+  ],
+  [
+    'm4a_attempts',
+    'm4a_attempts_reservation_check',
+    [
+      'decided_at',
+      'decision',
+      'direction',
+      'reserved_at',
+      'reserved_by_id',
+      'reserved_by_name',
+      'rollback_of_attempt_id',
+      'valid_until',
+    ],
+    "(((decision)::text = 'approved'::text) AND (reserved_at >= decided_at) AND (reserved_at < valid_until) AND (((direction)::text = 'apply'::text) = (rollback_of_attempt_id IS NULL)) AND ((reserved_by_id IS NULL) = (reserved_by_name IS NULL)))",
+  ],
+  [
+    'm4a_attempts',
+    'm4a_attempts_generation_check',
+    ['generation', 'previous_generation'],
+    '(((generation = 1) AND (previous_generation IS NULL)) OR ((generation > 1) AND (previous_generation IS NOT NULL) AND (previous_generation = (generation - 1))))',
+  ],
+  [
+    'm4a_dispatches',
+    'm4a_dispatches_check',
+    ['at', 'envelope_hash', 'event_seq', 'fence', 'kind', 'reserved_at'],
+    `(${list('kind', ['claimed', 'abandoned'])} AND (at >= reserved_at) AND (fence >= 0) AND ((envelope_hash)::text ~ '^[0-9a-f]{64}$'::text) AND (((kind)::text = 'claimed'::text) = (event_seq IS NOT NULL)))`,
+  ],
+  [
+    'm4a_observations',
+    'm4a_observations_check',
+    [
+      'access_revision',
+      'destination_revision',
+      'ledger',
+      'no_late_writer',
+      'owner_attempt_id',
+      'purpose',
+      'slot_finding',
+      'target_alias',
+      'target_epoch',
+      'unrelated_entries',
+    ],
+    `(${list('purpose', ['verify_apply', 'verify_rollback', 'reconcile', 'inspect'])} AND ${list('slot_finding', ['absent', 'present_owned', 'present_foreign', 'unknown'])} AND ${list('unrelated_entries', ['unchanged', 'changed', 'unknown'])} AND ${list('no_late_writer', ['proven', 'not_proven'])} AND ${list('ledger', ['consistent', 'missing', 'restored', 'inconsistent', 'unreadable'])} AND (((slot_finding)::text = 'present_owned'::text) = (owner_attempt_id IS NOT NULL)) AND (((ledger)::text = 'consistent'::text) OR (((slot_finding)::text = 'unknown'::text) AND ((no_late_writer)::text = 'not_proven'::text))) AND ${ALIAS} AND (target_epoch > 0) AND (access_revision > 0) AND (destination_revision > 0))`,
+  ],
+  [
+    'm4a_evidence',
+    'm4a_evidence_check',
+    [
+      'no_effect_proven',
+      'no_remaining_writer_proven',
+      'queued_delivery_accounted',
+      'receiver_accounted',
+      'sender_accounted',
+      'slot_ownership_confirmed',
+      'slot_revision_confirmed',
+    ],
+    '(sender_accounted AND queued_delivery_accounted AND receiver_accounted AND no_effect_proven AND no_remaining_writer_proven AND slot_ownership_confirmed AND slot_revision_confirmed)',
+  ],
+  [
+    'm4a_outcomes',
+    'm4a_outcomes_outcome_check',
+    [
+      'direction',
+      'failure',
+      'open_guard_retained',
+      'open_slot_absent',
+      'open_unrelated_entries',
+      'outcome',
+      'removal_of_attempt_id',
+      'uncertainty',
+      'verified_by_observation_id',
+    ],
+    `(((((direction)::text = 'apply'::text) AND ${list('outcome', ['succeeded', 'failed', 'lost'])}) OR (((direction)::text = 'rollback'::text) AND ${list('outcome', ['rolled_back', 'rollback_partial', 'failed', 'lost'])})) AND (((outcome)::text = 'failed'::text) = (failure IS NOT NULL)) AND ((failure IS NULL) OR ${list('failure', ['definite_rejection', 'terminal_accounted', 'cancelled_before_send'])}) AND (((outcome)::text = 'lost'::text) = (uncertainty IS NOT NULL)) AND ((uncertainty IS NULL) OR ${list('uncertainty', ['send', 'admission', 'effect', 'writer_termination'])}) AND (((outcome)::text = 'rollback_partial'::text) = (open_slot_absent OR open_unrelated_entries OR open_guard_retained)) AND ((${list('outcome', ['succeeded', 'rolled_back'])} OR (NOT ((failure)::text IS DISTINCT FROM 'terminal_accounted'::text))) = (verified_by_observation_id IS NOT NULL)) AND (${list('outcome', ['rolled_back', 'rollback_partial'])} = (removal_of_attempt_id IS NOT NULL)))`,
+  ],
+  [
+    'm4a_outcomes',
+    'm4a_outcomes_confirmation_check',
+    [
+      'admission_receiver_seq',
+      'confirmation_envelope_hash',
+      'confirmation_receiver_seq',
+      'confirmation_reported_at',
+      'dispatch_kind',
+      'outcome',
+    ],
+    "(((((outcome)::text = 'failed'::text) AND ((dispatch_kind)::text = 'claimed'::text)) = (confirmation_receiver_seq IS NOT NULL)) AND ((confirmation_receiver_seq IS NULL) = (confirmation_envelope_hash IS NULL)) AND ((confirmation_receiver_seq IS NULL) = (confirmation_reported_at IS NULL)) AND ((confirmation_receiver_seq IS NULL) OR (confirmation_receiver_seq > 0)) AND ((confirmation_receiver_seq IS NULL) OR (admission_receiver_seq IS NULL) OR (confirmation_receiver_seq > admission_receiver_seq)))",
+  ],
+  [
+    'm4a_outcomes',
+    'm4a_outcomes_send_check',
+    [
+      'admission_receiver_seq',
+      'admitted_at',
+      'dispatch_at',
+      'dispatch_kind',
+      'failure',
+      'outcome',
+      'resolved_at',
+    ],
+    `(${list('dispatch_kind', ['claimed', 'abandoned'])} AND (${notIn('outcome', ['succeeded', 'rolled_back', 'rollback_partial', 'lost'])} OR ((dispatch_kind)::text = 'claimed'::text)) AND (((failure)::text IS DISTINCT FROM 'cancelled_before_send'::text) OR ((dispatch_kind)::text = 'abandoned'::text)) AND (((dispatch_kind)::text <> 'abandoned'::text) OR ((failure IS NOT NULL) AND ${list('failure', ['cancelled_before_send', 'definite_rejection'])})) AND (resolved_at >= dispatch_at) AND ((admitted_at IS NULL) = (admission_receiver_seq IS NULL)) AND ((admission_receiver_seq IS NULL) OR (admission_receiver_seq > 0)) AND ((admitted_at IS NULL) OR ((dispatch_kind)::text = 'claimed'::text)) AND (${notIn('outcome', ['succeeded', 'rolled_back'])} OR (admitted_at IS NOT NULL)) AND ((admitted_at IS NULL) OR (((outcome)::text <> 'lost'::text) AND ((failure)::text IS DISTINCT FROM 'cancelled_before_send'::text) AND ((failure)::text IS DISTINCT FROM 'definite_rejection'::text))))`,
+  ],
+  [
+    'm4a_outcomes',
+    'm4a_outcomes_guard_check',
+    ['guard', 'open_guard_retained', 'outcome', 'release_kind'],
+    `(${list('guard', ['released', 'retained'])} AND (((guard)::text = 'retained'::text) = (((outcome)::text = 'lost'::text) OR (((outcome)::text = 'rollback_partial'::text) AND open_guard_retained))) AND ((release_kind IS NOT NULL) = ((guard)::text = 'released'::text)) AND ((release_kind IS NULL) OR ((release_kind)::text = 'outcome'::text)))`,
+  ],
+  [
+    'm4a_resolutions',
+    'm4a_resolutions_check',
+    ['kind', 'outcome', 'release_kind', 'request_digest', 'step_up'],
+    `(((kind)::text = 'proven_no_effect'::text) AND ((outcome)::text = 'lost'::text) AND step_up AND ((release_kind)::text = 'resolution'::text) AND ${DIGEST})`,
+  ],
+  [
+    'm4a_guard_releases',
+    'm4a_guard_releases_check',
+    ['kind', 'outcome_guard', 'resolution_kind'],
+    `(${list('kind', ['outcome', 'resolution'])} AND (((kind)::text = 'outcome'::text) = (outcome_guard IS NOT NULL)) AND ((outcome_guard IS NULL) OR ((outcome_guard)::text = 'released'::text)) AND (((kind)::text = 'resolution'::text) = (resolution_kind IS NOT NULL)) AND ((resolution_kind IS NULL) OR ((resolution_kind)::text = 'proven_no_effect'::text)))`,
+  ],
+];
+
+// ---------------------------------------------------------------------------------------------------------------
+// The SQL.
+
+const lit = (value: string): string => `'${value.replaceAll("'", "''")}'`;
+const arr = (values: readonly string[]): string => `ARRAY[${values.map(lit).join(', ')}]::text[]`;
+
+const TYPE_SQL: Record<string, string> = {
+  uuid: "'pg_catalog.uuid'::pg_catalog.regtype::oid",
+  int4: "'pg_catalog.int4'::pg_catalog.regtype::oid",
+  int8: "'pg_catalog.int8'::pg_catalog.regtype::oid",
+  bool: "'pg_catalog.bool'::pg_catalog.regtype::oid",
+  jsonb: "'pg_catalog.jsonb'::pg_catalog.regtype::oid",
+  ts: "'pg_catalog.timestamptz'::pg_catalog.regtype::oid",
+  varchar: "'pg_catalog.varchar'::pg_catalog.regtype::oid",
+};
+
+function columnRow(table: string, [name, type, required]: Column): string {
+  const varchar = type.startsWith('v');
+  const sqlType = TYPE_SQL[varchar ? 'varchar' : type] ?? 'NULL::oid';
+  const modifier = varchar ? Number(type.slice(1)) + 4 : type === 'ts' ? 3 : -1;
+  return `(${lit(table)}, ${lit(name)}, ${sqlType}, ${String(modifier)}, ${String(required)})`;
+}
+
+export const M4A_COLUMN_COUNT = Object.values(COLUMNS).reduce(
+  (sum, columns) => sum + columns.length,
+  0,
+);
+export const M4A_INDEX_COUNT = INDEXES.length;
+/** Primary keys, foreign keys and CHECKs: the unique indexes that are not keys have no constraint row. */
+export const M4A_CONSTRAINT_COUNT = M4A_TABLES.length + FOREIGN_KEYS.length + CHECKS.length;
+export const M4A_TRIGGER_COUNT = M4A_TABLES.length * 2 + M4A_AUDITED_TABLES.length;
+/** PostgreSQL enforces each foreign key through four internal triggers: two on the table, two on the referenced one. */
+export const M4A_FK_TRIGGER_COUNT = FOREIGN_KEYS.length * 4;
+
+const relations = M4A_TABLES.map(lit).join(', ');
+
+/**
+ * The CTEs of the attestation. They need `scope` (the schema), `actor` (the owner) and `types` around them. A foreign key
+ * may reference a table outside the set (`runs`, `run_events`, `audit_events`): its table and index are named by
+ * `pg_class` in the schema.
+ */
+export const M4A_CTES = `
+  m4a_relations AS (
+    SELECT c.oid, c.relname::text AS name,
+           (c.relkind = 'r' AND c.relpersistence = 'p' AND c.relowner = (SELECT oid FROM actor)
+            AND NOT c.relispartition
+            AND c.relam = (SELECT oid FROM pg_catalog.pg_am WHERE amname = 'heap' AND amtype = 't')
+            AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
+            AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i
+                             WHERE i.inhrelid = c.oid OR i.inhparent = c.oid)) AS valid
+      FROM pg_catalog.pg_class c JOIN scope s ON s.oid = c.relnamespace
+     WHERE c.relname IN (${relations})
+  ),
+  m4a_columns AS (
+    SELECT r.name AS rel, a.attname::text AS name, a.atttypid, a.atttypmod, a.attnotnull,
+           a.attidentity, a.attgenerated, a.atthasmissing,
+           a.attcollation = t.typcollation AS default_collation,
+           pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS def
+      FROM m4a_relations r JOIN pg_catalog.pg_attribute a ON a.attrelid = r.oid
+      JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+      LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+     WHERE a.attnum > 0 AND NOT a.attisdropped
+  ),
+  m4a_expected_columns(rel, name, type, modifier, required) AS (
+    VALUES ${Object.entries(COLUMNS)
+      .flatMap(([table, columns]) => columns.map((column) => columnRow(table, column)))
+      .join(',\n           ')}
+  ),
+  m4a_indexes AS (
+    SELECT r.name AS rel, ic.relname::text AS name, i.indexrelid, i.indisprimary, i.indisunique,
+           i.indnkeyatts, i.indnatts,
+           (ic.relam = (SELECT oid FROM pg_catalog.pg_am WHERE amname = 'btree' AND amtype = 'i')
+            AND ic.relowner = (SELECT oid FROM actor) AND ic.relkind = 'i'
+            AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate AND NOT i.indisexclusion
+            AND NOT i.indnullsnotdistinct AND i.indpred IS NULL AND i.indexprs IS NULL) AS plain
+      FROM m4a_relations r JOIN pg_catalog.pg_index i ON i.indrelid = r.oid
+      JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+  ),
+  m4a_index_keys AS (
+    SELECT i.indexrelid, k.ord, a.attname::text AS col,
+           (k.opt = 0 AND k.coll = a.attcollation AND o.opcdefault
+            AND o.opcmethod = (SELECT oid FROM pg_catalog.pg_am WHERE amname = 'btree' AND amtype = 'i')) AS ok
+      FROM pg_catalog.pg_index i
+      JOIN m4a_indexes mi ON mi.indexrelid = i.indexrelid
+      CROSS JOIN LATERAL ROWS FROM (pg_catalog.unnest(i.indkey::int2[]), pg_catalog.unnest(i.indclass::oid[]),
+                                    pg_catalog.unnest(i.indcollation::oid[]), pg_catalog.unnest(i.indoption::int2[]))
+        WITH ORDINALITY AS k(attnum, opcls, coll, opt, ord)
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+      JOIN pg_catalog.pg_opclass o ON o.oid = k.opcls
+  ),
+  m4a_expected_indexes(rel, name, primary_key, cols) AS (
+    VALUES ${INDEXES.map(
+      ([table, name, primary, columns]) =>
+        `(${lit(table)}, ${lit(name)}, ${String(primary)}, ${arr(columns)})`,
+    ).join(',\n           ')}
+  ),
+  m4a_constraints AS (
+    SELECT r.name AS rel, c.conname::text AS conname, c.contype::text AS kind, c.connamespace, c.convalidated,
+           c.conislocal, c.coninhcount, c.conparentid, c.condeferrable, c.condeferred, c.connoinherit,
+           c.confupdtype::text AS on_update, c.confdeltype::text AS on_delete, c.confmatchtype::text AS matching,
+           (SELECT ic.relname::text FROM pg_catalog.pg_class ic WHERE ic.oid = c.conindid
+               AND ic.relnamespace = (SELECT oid FROM scope)) AS index_name,
+           (SELECT rr.relname::text FROM pg_catalog.pg_class rr WHERE rr.oid = c.confrelid
+               AND rr.relnamespace = (SELECT oid FROM scope) AND rr.relkind = 'r') AS ref_rel,
+           ARRAY(SELECT a.attname::text
+                   FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY k(attnum, ord)
+                   JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+                  ORDER BY k.ord) AS cols_ordered,
+           ARRAY(SELECT a.attname::text FROM pg_catalog.pg_attribute a
+                  WHERE a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey) ORDER BY a.attname) AS cols_sorted,
+           CASE WHEN c.contype = 'f' THEN
+             ARRAY(SELECT a.attname::text
+                     FROM pg_catalog.unnest(c.confkey) WITH ORDINALITY k(attnum, ord)
+                     JOIN pg_catalog.pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.attnum
+                    ORDER BY k.ord) END AS ref_cols,
+           pg_catalog.pg_get_expr(c.conbin, c.conrelid, false) AS expr
+      FROM m4a_relations r JOIN pg_catalog.pg_constraint c ON c.conrelid = r.oid
+  ),
+  m4a_expected_constraints(rel, name, kind, cols, expr, ref_rel, ref_cols, index_name, is_deferrable, is_deferred) AS (
+    VALUES ${[
+      ...M4A_TABLES.map((table) => {
+        const key = INDEXES.find(([t, , primary]) => t === table && primary);
+        return `(${lit(table)}, ${lit(`${table}_pkey`)}, 'p', ${arr(key?.[3] ?? [])}, NULL::text, NULL::text, NULL::text[], ${lit(`${table}_pkey`)}, false, false)`;
+      }),
+      ...FOREIGN_KEYS.map(
+        ([table, name, columns, refTable, refColumns, refIndex, deferred]) =>
+          `(${lit(table)}, ${lit(name)}, 'f', ${arr(columns)}, NULL, ${lit(refTable)}, ${arr(refColumns)}, ${lit(refIndex)}, ${String(deferred)}, ${String(deferred)})`,
+      ),
+      ...CHECKS.map(
+        ([table, name, columns, expression]) =>
+          `(${lit(table)}, ${lit(name)}, 'c', ${arr(columns)}, ${lit(expression)}, NULL, NULL, NULL, false, false)`,
+      ),
+    ].join(',\n           ')}
+  ),
+  m4a_triggers AS (
+    SELECT r.name AS rel, t.tgname::text AS name, t.tgtype, t.tgenabled, t.tgqual IS NULL AS unqualified,
+           t.tgnargs, t.tgattr::text AS attr, p.proname::text AS func, p.pronamespace = (SELECT oid FROM scope) AS local
+      FROM m4a_relations r JOIN pg_catalog.pg_trigger t ON t.tgrelid = r.oid
+      JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+     WHERE NOT t.tgisinternal
+  ),
+  m4a_fk_triggers AS (
+    SELECT t.tgenabled
+      FROM pg_catalog.pg_trigger t
+      JOIN pg_catalog.pg_constraint c ON c.oid = t.tgconstraint
+      JOIN m4a_relations r ON r.oid = c.conrelid
+     WHERE t.tgisinternal AND c.contype = 'f'
+  ),
+  m4a_routine AS (
+    SELECT p.* FROM pg_catalog.pg_proc p JOIN scope s ON s.oid = p.pronamespace
+     WHERE p.proname IN (${lit(M4A_ROUTINE)}, ${lit(M4A_AUDIT_ROUTINE)})
+  )`;
+
+/**
+ * True exactly when the twelve tables, their keys, their CHECKs, their triggers (and the internal ones of the foreign
+ * keys, all enabled) and the two routines are as migrated.
+ */
+export const M4A_SHAPE = `((SELECT count(*) FROM m4a_relations) = ${String(M4A_TABLES.length)}
+      AND NOT EXISTS (SELECT 1 FROM m4a_relations WHERE NOT valid)
+      AND (SELECT count(*) FROM m4a_columns) = ${String(M4A_COLUMN_COUNT)}
+      AND NOT EXISTS (
+        SELECT 1 FROM m4a_expected_columns e
+          LEFT JOIN m4a_columns c ON c.rel = e.rel AND c.name = e.name
+         WHERE c.name IS NULL OR c.atttypid IS DISTINCT FROM e.type OR c.atttypmod <> e.modifier
+            OR c.attnotnull <> e.required OR c.attidentity <> '' OR c.attgenerated <> ''
+            OR c.atthasmissing OR NOT c.default_collation OR c.def IS NOT NULL
+      )
+      AND (SELECT count(*) FROM m4a_constraints) = ${String(M4A_CONSTRAINT_COUNT)}
+      AND NOT EXISTS (
+        SELECT 1 FROM m4a_constraints c
+          LEFT JOIN m4a_expected_constraints e ON e.rel = c.rel AND e.name = c.conname
+         WHERE e.name IS NULL OR c.kind <> e.kind
+            OR (CASE WHEN c.kind IN ('p', 'f') THEN c.cols_ordered ELSE c.cols_sorted END) IS DISTINCT FROM e.cols
+            OR c.expr IS DISTINCT FROM e.expr OR c.connamespace <> (SELECT oid FROM scope)
+            OR NOT c.convalidated OR NOT c.conislocal OR c.coninhcount <> 0 OR c.conparentid <> 0
+            OR c.condeferrable IS DISTINCT FROM e.is_deferrable OR c.condeferred IS DISTINCT FROM e.is_deferred
+            OR c.connoinherit <> (c.kind <> 'c')
+            OR c.index_name IS DISTINCT FROM e.index_name
+            OR (c.kind = 'f' AND (c.on_update <> 'r' OR c.on_delete <> 'r' OR c.matching <> 's'
+                OR c.ref_rel IS DISTINCT FROM e.ref_rel OR c.ref_cols IS DISTINCT FROM e.ref_cols))
+      )
+      AND (SELECT count(*) FROM m4a_indexes) = ${String(M4A_INDEX_COUNT)}
+      AND NOT EXISTS (
+        SELECT 1 FROM m4a_indexes i
+          LEFT JOIN m4a_expected_indexes e ON e.rel = i.rel AND e.name = i.name
+         WHERE e.name IS NULL OR NOT i.plain OR NOT i.indisunique
+            OR i.indisprimary IS DISTINCT FROM e.primary_key
+            OR i.indnkeyatts <> cardinality(e.cols) OR i.indnatts <> i.indnkeyatts
+            OR ARRAY(SELECT k.col FROM m4a_index_keys k WHERE k.indexrelid = i.indexrelid ORDER BY k.ord)
+               IS DISTINCT FROM e.cols
+            OR EXISTS (SELECT 1 FROM m4a_index_keys k WHERE k.indexrelid = i.indexrelid AND NOT k.ok)
+      )
+      AND (SELECT count(*) FROM m4a_triggers) = ${String(M4A_TRIGGER_COUNT)}
+      AND NOT EXISTS (
+        SELECT 1 FROM m4a_triggers t
+         WHERE NOT ((t.name = t.rel || '_append_only' AND t.tgtype = ${String(M4A_TRIGGER_TYPES.append_only)}
+                     AND t.func = ${lit(M4A_ROUTINE)})
+                 OR (t.name = t.rel || '_no_truncate' AND t.tgtype = ${String(M4A_TRIGGER_TYPES.no_truncate)}
+                     AND t.func = ${lit(M4A_ROUTINE)})
+                 OR (t.name = t.rel || '_audit_bound' AND t.tgtype = ${String(M4A_TRIGGER_TYPES.audit_bound)}
+                     AND t.func = ${lit(M4A_AUDIT_ROUTINE)} AND t.rel IN (${M4A_AUDITED_TABLES.map(lit).join(', ')})))
+            OR NOT t.local OR t.tgenabled NOT IN ('O', 'A')
+            OR NOT t.unqualified OR t.tgnargs <> 0 OR t.attr <> ''
+      )
+      AND (SELECT count(*) FROM m4a_fk_triggers) = ${String(M4A_FK_TRIGGER_COUNT)}
+      AND NOT EXISTS (SELECT 1 FROM m4a_fk_triggers WHERE tgenabled NOT IN ('O', 'A'))
+      AND (SELECT count(*) FROM m4a_routine) = 2
+      AND NOT EXISTS (
+        SELECT 1 FROM m4a_routine p
+         WHERE p.proowner <> (SELECT oid FROM actor) OR p.prokind <> 'f' OR p.pronargs <> 0 OR p.prosecdef
+            OR p.prorettype <> 'pg_catalog.trigger'::pg_catalog.regtype
+            OR p.prolang <> (SELECT oid FROM pg_catalog.pg_language WHERE lanname = 'plpgsql')
+            OR p.proconfig IS NOT NULL
+            OR p.prosrc <> CASE p.proname WHEN ${lit(M4A_ROUTINE)} THEN ${lit(M4A_ROUTINE_BODY)}
+                                          ELSE ${lit(M4A_AUDIT_ROUTINE_BODY)} END
+      ))`;
+
+/** The runtime login's own read-only look (`$1` the schema, `$2` the owner's oid). */
+export const M4A_ATTESTATION = `/* acl: m4a shape */
+  WITH scope AS (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = $1),
+  actor AS (SELECT $2::pg_catalog.oid AS oid),
+  types AS (SELECT t.* FROM pg_catalog.pg_type t JOIN scope s ON t.typnamespace = s.oid),
+  ${M4A_CTES}
+  SELECT (SELECT count(*)::int FROM m4a_relations) AS m4a_tables, ${M4A_SHAPE} AS m4a_shape`;

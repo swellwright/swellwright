@@ -79,8 +79,11 @@ M4 are unchanged.
 4. Redeploy and M4 acceptance.
 
 The first step is defined by [ADR 0057](../adr/0057-m4a-one-reversible-lab-action.md)
-(accepted on 2026-12-26): one reversible action on one disposable lab target. Only its
-contract types and fixtures exist, with no route, policy, step, emulator, table or screen.
+(accepted on 2026-12-26): one reversible action on one disposable lab target. Its contract
+types and fixtures exist, and so do its records: one migration of append-only tables with
+the slot guard, and an internal store (in memory and over PostgreSQL) that no route, job or
+workflow calls yet. There is no route, policy, step, emulator or screen, and no action has
+been run.
 
 The M4 rollback criterion ("restores the pre-run snapshot") is read as
 [ADR 0054](../adr/0054-m4-policy-admission-and-recovery.md) defines it: restore only the

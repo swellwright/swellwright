@@ -2,7 +2,9 @@
 
 Status: accepted on 2026-12-26. Acceptance of this ADR is not authorization to access a host.
 
-Nothing in this ADR is implemented except what the pull request that publishes it adds: the contract types and
+Implementation status at acceptance (what has been built since is recorded in
+[project status](../en/project-status.md), not here): nothing in this ADR is implemented except what the pull request
+that publishes it adds: the contract types and
 fixtures in `packages/contracts` (`m4a.ts`, `m4a-fixtures.ts`). There is no route, no policy, no step, no emulator,
 no database table and no screen yet, and no host has been contacted. Everything below that is phrased as a rule
 describes what the slices listed under "Delivery" must build and prove; none of it has been run.

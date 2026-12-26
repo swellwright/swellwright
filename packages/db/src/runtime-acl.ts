@@ -1,6 +1,17 @@
 import type pg from 'pg';
 
 import { DatabaseNotReadyError } from './errors.js';
+import {
+  M4A_ATTESTATION,
+  M4A_AUDITED_TABLES,
+  M4A_AUDIT_ROUTINE,
+  M4A_CTES,
+  M4A_ROUTINE,
+  M4A_SHAPE,
+  M4A_TABLES,
+  M4A_TRIGGER_TYPES,
+  m4aTriggers,
+} from './m4a-catalog.js';
 
 export type RuntimeAclClient = Pick<pg.Client, 'query'>;
 
@@ -39,6 +50,19 @@ export const RUNTIME_TABLE_PRIVILEGES: Readonly<Record<string, readonly Dml[]>> 
   convention_packs: WRITE,
   credentials: CRUD,
   invitations: PRUNE,
+  // The M4a records (ADR 0057) are history: appended, never changed or deleted by the application.
+  m4a_attempts: APPEND,
+  m4a_decisions: APPEND,
+  m4a_dispatches: APPEND,
+  m4a_evidence: APPEND,
+  m4a_guard_releases: APPEND,
+  m4a_idempotency_keys: APPEND,
+  m4a_observations: APPEND,
+  m4a_outcomes: APPEND,
+  m4a_requests: APPEND,
+  m4a_resolutions: APPEND,
+  m4a_revocation_effects: APPEND,
+  m4a_revocations: APPEND,
   panel_connections: CRUD,
   panel_snapshot_contents: APPEND,
   panel_snapshots: CRUD,
@@ -166,11 +190,20 @@ const INVENTORY = `/* acl: inventory */
     JOIN pg_catalog.pg_namespace s ON s.oid = p.pronamespace WHERE s.nspname = $1
   UNION ALL
   SELECT 'trigger', t.tgname::text,
-         (c.relname = 'audit_events' AND p.proname = 'audit_events_refuse_change'
-          AND p.pronamespace = c.relnamespace AND p.pronargs = 0 AND t.tgenabled IN ('O', 'A')
+         (p.pronamespace = c.relnamespace AND p.pronargs = 0 AND t.tgenabled IN ('O', 'A')
           AND t.tgqual IS NULL AND t.tgnargs = 0 AND t.tgattr::text = ''
-          AND ((t.tgname = 'audit_events_append_only' AND t.tgtype = 27)
-            OR (t.tgname = 'audit_events_no_truncate' AND t.tgtype = 34)))
+          AND ((c.relname = 'audit_events' AND p.proname = 'audit_events_refuse_change'
+                AND ((t.tgname = 'audit_events_append_only' AND t.tgtype = 27)
+                  OR (t.tgname = 'audit_events_no_truncate' AND t.tgtype = 34)))
+            -- The append-only walls of the M4a records: one routine, two triggers per table, named after it.
+            OR (c.relname IN (${M4A_TABLES.map((name) => `'${name}'`).join(', ')})
+                AND p.proname = '${M4A_ROUTINE}'
+                AND ((t.tgname = c.relname || '_append_only' AND t.tgtype = ${String(M4A_TRIGGER_TYPES.append_only)})
+                  OR (t.tgname = c.relname || '_no_truncate' AND t.tgtype = ${String(M4A_TRIGGER_TYPES.no_truncate)})))
+            -- And the binding of an audited record to its own audit event: one routine, one trigger per audited table.
+            OR (c.relname IN (${M4A_AUDITED_TABLES.map((name) => `'${name}'`).join(', ')})
+                AND p.proname = '${M4A_AUDIT_ROUTINE}'
+                AND t.tgname = c.relname || '_audit_bound' AND t.tgtype = ${String(M4A_TRIGGER_TYPES.audit_bound)})))
      FROM pg_catalog.pg_trigger t JOIN relations c ON c.oid = t.tgrelid
      JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid WHERE NOT t.tgisinternal
   UNION ALL
@@ -191,7 +224,7 @@ const DEFAULTS = `/* acl: defaults */
       AND a.grantee IN (0, (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $2))
   ) AS unsafe`;
 
-// The three immutable copy-intent tables (ADR 0055) are absent in every predecessor layout and exact in the current one:
+// The three immutable copy-intent tables (ADR 0055) are absent in every layout before `pre_m4a_records` and exact from it on:
 // columns, CHECK expressions, primary keys, every unique index, and the foreign keys with their referenced columns,
 // actions and deferrability (the three reverse keys from the attempt are what the database enforces: no commit of an
 // attempt without its two exact entries and its receipt). The same definition serves the migration coordinator (as the
@@ -527,6 +560,7 @@ const COORDINATOR = `/* acl: coordinator */
      WHERE name IN ('snapshot_read_revision', 'snapshot_applied_revision', 'snapshot_published_revision')
   ),
   ${COPY_CTES},
+  ${M4A_CTES},
   expected(name, type, modifier, required, def) AS (
     VALUES ('id', 'pg_catalog.varchar'::pg_catalog.regtype, 40, true, NULL::text),
            ('checksum', 'pg_catalog.varchar'::pg_catalog.regtype, 68, true, NULL),
@@ -642,6 +676,8 @@ const COORDINATOR = `/* acl: coordinator */
       )) AS snapshot_shape,
     (SELECT count(*)::int FROM copy_relations) AS copy_tables,
     ${COPY_SHAPE} AS copy_shape,
+    (SELECT count(*)::int FROM m4a_relations) AS m4a_tables,
+    ${M4A_SHAPE} AS m4a_shape,
     ((SELECT count(*) FROM columns) = 8 AND NOT EXISTS (
       SELECT 1 FROM expected e LEFT JOIN columns c USING (name)
        WHERE c.name IS NULL OR c.atttypid <> e.type OR c.atttypmod <> e.modifier
@@ -742,6 +778,7 @@ function assertCatalog(
   mode: RuntimeAclOptions['mode'],
   absent: readonly string[] = [],
 ): void {
+  const m4a = M4A_TABLES.filter((name) => !absent.includes(name));
   const missing = new Set([
     ...Object.keys(RUNTIME_TABLE_PRIVILEGES)
       .filter((name) => !absent.includes(name))
@@ -749,6 +786,11 @@ function assertCatalog(
     ...(mode === 'managed' ? [objectKey('table', HISTORY)] : []),
     objectKey('routine', AUDIT_ROUTINE),
     ...AUDIT_TRIGGERS.map((name) => objectKey('trigger', name)),
+    // The routine of the M4a walls exists exactly when its tables do (one migration made them together).
+    ...(m4a.length > 0
+      ? [objectKey('routine', M4A_ROUTINE), objectKey('routine', M4A_AUDIT_ROUTINE)]
+      : []),
+    ...m4a.flatMap((table) => m4aTriggers(table).map((name) => objectKey('trigger', name))),
   ]);
   for (const object of inventory) {
     if (!object.valid || !missing.delete(objectKey(object.kind, object.name))) {
@@ -842,6 +884,28 @@ export async function assertCopyCatalog(
   }
 }
 
+/**
+ * The runtime's own read-only look at the M4a records (ADR 0057): every column, CHECK, key, unique index and foreign key
+ * (with its deferrability), the append-only triggers and the body of their routine, as migrated. Like the copy-intent
+ * attestation, it exists because history, inventory and grants can all look right while a wall of these records is gone.
+ */
+export async function assertM4aCatalog(
+  client: RuntimeAclClient,
+  schema: string,
+  ownerOid: string,
+): Promise<void> {
+  const { rows } = await client.query<{ m4a_tables: number; m4a_shape: boolean }>(M4A_ATTESTATION, [
+    schema,
+    ownerOid,
+  ]);
+  if (rows[0]?.m4a_tables !== M4A_TABLES.length || !rows[0].m4a_shape) {
+    throw new RuntimeAclError(
+      'unexpected_catalog',
+      'The M4a record tables do not match the migrated catalog.',
+    );
+  }
+}
+
 /** Verify as the runtime login in the caller's read-only transaction. No owner connection or repair. */
 export async function assertRuntimeAcl(
   client: RuntimeAclClient,
@@ -903,6 +967,7 @@ export async function assertRuntimeAcl(
     throw new RuntimeAclError('unexpected_catalog', 'Expected an owner-managed schema.');
   }
   await assertCopyCatalog(client, schema, login.owner_oid);
+  await assertM4aCatalog(client, schema, login.owner_oid);
   await assertDefaults(client, names, login.owner_oid);
   assertGrants(grants, expectedGrants(schema, 'managed'));
 }
@@ -913,9 +978,13 @@ function isSystemSchema(schema: string): boolean {
 
 /** Refuse an unowned scope, an unsafe role or explicit defaults before Prisma creates anything. */
 export type ManagedMigrationLayout =
-  'pre_launch_attempts' | 'pre_snapshot_equality' | 'pre_artifact_copy_attempts' | 'managed';
+  | 'pre_launch_attempts'
+  | 'pre_snapshot_equality'
+  | 'pre_artifact_copy_attempts'
+  | 'pre_m4a_records'
+  | 'managed';
 
-/** Tables created by the newest migration; every predecessor layout lacks both. */
+/** Tables created by the copy-intent migration; every layout before `pre_m4a_records` lacks all three. */
 const COPY_TABLES: readonly string[] = [
   'artifact_copy_attempts',
   'artifact_copy_holds',
@@ -956,6 +1025,8 @@ export async function assertRuntimeMigrationScope(
     snapshot_shape: boolean;
     copy_tables: number;
     copy_shape: boolean;
+    m4a_tables: number;
+    m4a_shape: boolean;
     history_shape: boolean;
   }>(COORDINATOR, [schema]);
   const reject = () =>
@@ -965,9 +1036,15 @@ export async function assertRuntimeMigrationScope(
     );
   if (scope?.extra !== false) throw reject();
   if (phase !== 'reconcile' && inventory.length === 0 && scope.enums.length === 0) return 'empty';
-  // Both copy tables or neither: the newest migration is atomic, so a half-present pair is drift.
+  // All the tables of one migration or none: each migration is atomic, so a half-present set is drift.
   const copyHeld = inventory.some(({ name }) => COPY_TABLES.includes(name));
-  assertCatalog(inventory, 'managed', copyHeld ? [] : COPY_TABLES);
+  const m4aHeld = inventory.some(
+    ({ kind, name }) => kind === 'table' && (M4A_TABLES as readonly string[]).includes(name),
+  );
+  assertCatalog(inventory, 'managed', [
+    ...(copyHeld ? [] : COPY_TABLES),
+    ...(m4aHeld ? [] : M4A_TABLES),
+  ]);
   if (
     !scope.history_shape ||
     !scope.snapshot_shape ||
@@ -975,20 +1052,25 @@ export async function assertRuntimeMigrationScope(
     !scope.panel_connection_shape ||
     scope.copy_tables !== (copyHeld ? COPY_TABLES.length : 0) ||
     (copyHeld && !scope.copy_shape) ||
+    scope.m4a_tables !== (m4aHeld ? M4A_TABLES.length : 0) ||
+    (m4aHeld && !scope.m4a_shape) ||
     scope.revision_columns !== (scope.equality_column ? 3 : 0) ||
     !sameNames(scope.enums, COORDINATOR_ENUMS) ||
     (scope.equality_column && !scope.launch_column) ||
     (copyHeld && !scope.equality_column) ||
-    (phase === 'reconcile' && !copyHeld)
+    (m4aHeld && !copyHeld) ||
+    (phase === 'reconcile' && !m4aHeld)
   )
     throw reject();
-  return copyHeld
+  return m4aHeld
     ? 'managed'
-    : scope.equality_column
-      ? 'pre_artifact_copy_attempts'
-      : scope.launch_column
-        ? 'pre_snapshot_equality'
-        : 'pre_launch_attempts';
+    : copyHeld
+      ? 'pre_m4a_records'
+      : scope.equality_column
+        ? 'pre_artifact_copy_attempts'
+        : scope.launch_column
+          ? 'pre_snapshot_equality'
+          : 'pre_launch_attempts';
 }
 
 function sameNames(actual: readonly string[], expected: readonly string[]): boolean {
@@ -1060,6 +1142,8 @@ export async function applyRuntimeAcl(
       ...columnRevokes,
       ...tables.map((table) => `REVOKE ALL PRIVILEGES ON TABLE ${qualified(table)} ${from}`),
       `REVOKE ALL PRIVILEGES ON FUNCTION ${qualified(AUDIT_ROUTINE)}() ${from}`,
+      `REVOKE ALL PRIVILEGES ON FUNCTION ${qualified(M4A_ROUTINE)}() ${from}`,
+      `REVOKE ALL PRIVILEGES ON FUNCTION ${qualified(M4A_AUDIT_ROUTINE)}() ${from}`,
       `GRANT USAGE ON SCHEMA ${schema} TO ${role}`,
     ];
     for (const [table, rights] of Object.entries(RUNTIME_TABLE_PRIVILEGES)) {

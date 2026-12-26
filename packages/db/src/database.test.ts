@@ -273,9 +273,16 @@ describe('users against a migrated database', { skip: !databaseUrl }, () => {
       );
       await assert.rejects(client.auditEvent.delete({ where: { seq: 1n } }), refused);
       await assert.rejects(client.auditEvent.deleteMany(), refused);
-      // Raw SQL is not qualified by the client: name the schema of this test.
+      // Raw SQL is not qualified by the client: name the schema of this test. The M4a records name their audit events by
+      // foreign keys, so a plain TRUNCATE is refused for them first; with CASCADE the trigger of the chain refuses it.
       await assert.rejects(
         client.$executeRawUnsafe(`TRUNCATE "${isolated.schema}"."audit_events"`),
+        (error: unknown) =>
+          error instanceof Error &&
+          error.message.includes('cannot truncate a table referenced in a foreign key constraint'),
+      );
+      await assert.rejects(
+        client.$executeRawUnsafe(`TRUNCATE "${isolated.schema}"."audit_events" CASCADE`),
         refused,
       );
       // No foreign key: removing the user neither fails nor removes the record.
