@@ -1,7 +1,7 @@
 # ADR 0058: First enrollment of a clean host from an address, `root` and a password
 
-Status: proposed on 2026-12-26 (revised after a security review). Nothing in this ADR is implemented or proven.
-Acceptance would not authorize access to any host.
+Status: accepted on 2026-12-26 (revised after a security review). Nothing in this ADR is implemented or proven.
+Acceptance of this ADR is not authorization to access a host.
 
 ## Context
 
