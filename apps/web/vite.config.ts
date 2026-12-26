@@ -1,10 +1,12 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 
 import react from '@vitejs/plugin-react';
 import { defineConfig, type Plugin } from 'vite';
+
+import { monacoDompurify } from './vite.monaco-dompurify.js';
 
 function readFontLicense(root: string, input: string): Buffer {
   let source: Buffer;
@@ -254,6 +256,22 @@ function browserNotices(): Plugin {
         fileName: 'licenses/floating-ui-mit.txt',
         source: floatingLicense,
       });
+      // monaco-editor declares dompurify (MPL-2.0 OR Apache-2.0), and the bundle holds that package's copy (the build
+      // redirect and guard of vite.monaco-dompurify.ts, ADR 0038). The package ships a text for each license of the
+      // choice: both are shipped as they are, without choosing between them.
+      const dompurifyEntry = createRequire(realpathSync(join(monaco, 'package.json'))).resolve(
+        'dompurify',
+      );
+      for (const [file, name] of [
+        ['LICENSE', 'dompurify-apache-2.0.txt'],
+        ['LICENSE-MPL', 'dompurify-mpl-2.0.txt'],
+      ] as const) {
+        const source = readPackageLicense(dompurifyEntry, 'dompurify', file);
+        if (!source.toString('utf8').trim()) {
+          throw new Error(`Required browser notice is empty: ${name}`);
+        }
+        this.emitFile({ type: 'asset', fileName: `licenses/${name}`, source });
+      }
       const notices = [
         [join(monaco, 'LICENSE'), 'monaco-editor-mit.txt'],
         [join(monaco, 'ThirdPartyNotices.txt'), 'monaco-editor-third-party-notices.txt'],
@@ -282,8 +300,12 @@ function browserNotices(): Plugin {
   };
 }
 
+const dompurify = monacoDompurify();
+
 export default defineConfig({
-  plugins: [react(), fontNotices(), browserNotices()],
+  plugins: [dompurify.redirect, dompurify.guard, react(), fontNotices(), browserNotices()],
+  // The dev server pre-bundles Monaco with its own plugins, so the redirect is given to it as well.
+  optimizeDeps: { rolldownOptions: { plugins: [dompurify.redirect] } },
   server: {
     host: '127.0.0.1',
     port: 5173,

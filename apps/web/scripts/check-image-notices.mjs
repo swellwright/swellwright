@@ -43,6 +43,9 @@ const notices = [
     'b9adc17ad75a847d8743be2843935f0842a0ea4f45e7b0c7e17ed0be98614b9b',
   ],
   ['dayjs-mit.txt', '5faab7526d055651be3aab769d58897be6bd91f3d39d137f25f12dba1b31d5dc'],
+  // DOMPurify is MPL-2.0 OR Apache-2.0; the package ships a text for each, and both are shipped as they are.
+  ['dompurify-apache-2.0.txt', 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30'],
+  ['dompurify-mpl-2.0.txt', 'fab3dd6bdab226f1c08630b1dd917e11fcb4ec5e1e020e2c16f83a0a13863e85'],
 ];
 
 function failure(name, category) {
