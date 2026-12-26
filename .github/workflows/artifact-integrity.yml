@@ -22,15 +22,24 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: trusted/.nvmrc
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: candidate
-          fetch-depth: 0
-          persist-credentials: false
-          allow-unsafe-pr-checkout: true
+      # The pull request is fetched as Git objects into the trusted checkout and never checked out: no file, hook, attribute,
+      # configuration or nested repository of the candidate is ever on disk where Git or a program could use it.
+      - name: Fetch the candidate commit as objects only
+        env:
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          case $HEAD in ''|*[!0-9a-f]*) echo "The head commit id is not a plain hex id" >&2; exit 1 ;; esac
+          git -C trusted fetch --no-tags --no-recurse-submodules --depth=1 origin "+$HEAD:refs/remotes/candidate/head"
+          test "$(git -C trusted rev-parse --verify "refs/remotes/candidate/head^{commit}")" = "$HEAD"
       - name: Verify candidate data using only target-branch code
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-        run: sh trusted/scripts/check-artifact-base.sh "$GITHUB_WORKSPACE/candidate" "$BASE" "$HEAD"
+        run: |
+          # Whatever the candidate makes the verifier print is data: the runner is told to ignore commands until the token.
+          token=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+          echo "::stop-commands::$token"
+          status=0
+          sh trusted/scripts/check-artifact-base.sh "$GITHUB_WORKSPACE/trusted/.git" "$BASE" "$HEAD" || status=$?
+          echo "::$token::"
+          exit "$status"
