@@ -2,20 +2,36 @@
   "name": "@swellwright/steps",
   "version": "0.0.0",
   "private": true,
-  "description": "Step library (ssh, node, panel, dns, certs, provider, http, probe, notify, approval)",
+  "description": "Steps of the engine. Today the steps and workflows of the M4a lab action, the port to its receiver, and an emulator of that receiver that contacts no host (ADR 0057)",
   "license": "AGPL-3.0-only",
   "type": "module",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./emulator": {
+      "types": "./dist/emulator/index.d.ts",
+      "default": "./dist/emulator/index.js"
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.test.*",
+    "!dist/**/test-util.*"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test \"dist/**/*.test.js\""
+  },
+  "dependencies": {
+    "@swellwright/contracts": "workspace:*",
+    "@swellwright/engine": "workspace:*",
+    "@swellwright/policy": "workspace:*",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6"
   }
 }

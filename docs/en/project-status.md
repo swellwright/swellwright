@@ -79,8 +79,12 @@ M4 are unchanged.
 4. Redeploy and M4 acceptance.
 
 The first step is defined by [ADR 0057](../adr/0057-m4a-one-reversible-lab-action.md)
-(accepted on 2026-12-26): one reversible action on one disposable lab target. Only its
-contract types and fixtures exist, with no route, policy, step, emulator, table or screen.
+(accepted on 2026-12-26): one reversible action on one disposable lab target. Its contract
+types and fixtures exist, and so do, unconnected to any route, job or table, the pure
+admission policy (`packages/policy`), the versioned steps and workflows with a narrow receiver
+port whose default mode is `disabled`, and an in-memory receiver emulator with fault injection
+(`packages/steps`). There is no store, route, screen or real receiver, and no host was
+contacted: the emulator proves nothing about a server, its clock or a restore.
 
 The M4 rollback criterion ("restores the pre-run snapshot") is read as
 [ADR 0054](../adr/0054-m4-policy-admission-and-recovery.md) defines it: restore only the
@@ -92,8 +96,9 @@ After a database restore, writes stay disabled until a person has checked the re
 manual check does not remove uncertainty about external effects already sent.
 
 Phases 5–10 (DNS and certificates, fleet operations, Remnawave write features, probes,
-terminal and hardening, release) are not started. `apps/worker`, `apps/cli`,
-`apps/probe-agent`, `packages/policy` and `packages/steps` are skeletons. See the
+terminal and hardening, release) are not started. `apps/worker`, `apps/cli` and
+`apps/probe-agent` are skeletons; `packages/policy` and `packages/steps` hold only the M4a
+pieces above. See the
 [roadmap](roadmap.md).
 
 ## Other notes

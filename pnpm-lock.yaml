@@ -276,7 +276,15 @@ importers:
         specifier: 4.6.7
         version: 4.6.7
 
-  packages/policy: {}
+  packages/policy:
+    dependencies:
+      '@swellwright/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+    devDependencies:
+      '@types/node':
+        specifier: 26.6.6
+        version: 26.6.6
 
   packages/remnawave:
     dependencies:
@@ -307,7 +315,24 @@ importers:
         specifier: 1.15.6
         version: 1.15.6
 
-  packages/steps: {}
+  packages/steps:
+    dependencies:
+      '@swellwright/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@swellwright/engine':
+        specifier: workspace:*
+        version: link:../engine
+      '@swellwright/policy':
+        specifier: workspace:*
+        version: link:../policy
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/node':
+        specifier: 26.6.6
+        version: 26.6.6
 
   packages/testing: {}
 

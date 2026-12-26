@@ -2,9 +2,9 @@
 
 Status: accepted on 2026-12-26. Acceptance of this ADR is not authorization to access a host.
 
-Nothing in this ADR is implemented except what the pull request that publishes it adds: the contract types and
-fixtures in `packages/contracts` (`m4a.ts`, `m4a-fixtures.ts`). There is no route, no policy, no step, no emulator,
-no database table and no screen yet, and no host has been contacted. Everything below that is phrased as a rule
+Implemented so far: the contract types and fixtures in `packages/contracts` (`m4a.ts`, `m4a-fixtures.ts`, slice 1)
+and, not wired into the product, the admission policy, the steps and the receiver emulator (slice 2, `packages/policy`
+and `packages/steps`). There is no route, no database table and no screen yet, and no host has been contacted. Everything below that is phrased as a rule
 describes what the slices listed under "Delivery" must build and prove; none of it has been run.
 
 ## Context
@@ -193,7 +193,7 @@ unchanged history and a retained guard whenever the outcome is unknown.
 
 ## Delivery
 
-Planned, in order of dependency. Only the first row is this change.
+In order of dependency. Slices 1 and 2 exist (slice 2 is not wired into the product); the others are planned.
 
 | Slice | Work | Depends on |
 | --- | --- | --- |
@@ -208,6 +208,51 @@ Planned, in order of dependency. Only the first row is this change.
 The view schemas of the contract check that a response is consistent. Enforcement of admission, ordering and release
 belongs to the policy, the receiver and the store of the later slices, with the tests listed under Delivery and in the
 mandatory negative tests above.
+
+Obligations that the review of slice 2 added (2026-12-26):
+
+- What one call of a step did is not the outcome of the attempt. The outcome is final only when the store closed the
+  attempt without a send, or when the receiver answered for this attempt, this envelope and the expected effect; every
+  other result is unknown. A receiver answer `rejected` (a malformed request, the wrong operation, another installation,
+  a disabled build) concerns one delivery and records nothing; it is not a refusal of the attempt.
+- Slice 3: the store implements `M4aSenderPort` of `packages/steps` with two atomic compare-and-set transitions over the
+  same request `{runId, attemptId, envelopeHash, fence, at}`, each in one transaction that also reads the fence and the
+  current holder of the slot guard. `claimDispatch` moves `reserved` to `dispatched` (recording when a send became
+  possible) and answers `claimed`, `not_owner` or `not_reserved`. `abandonDispatch` moves `reserved` to `abandoned` and
+  answers `abandoned`, `not_owner` or `not_reserved`. The two are exclusive: of all concurrent callers of either on one
+  attempt exactly one makes a transition, every other caller, then and later, gets `not_owner`, and no claim succeeds
+  after `abandoned`. `not_owner` and `not_reserved` change nothing. A call that throws has an unknown commit outcome: it
+  is not a refusal, the guard stays held, and the attempt is read back by its original ID without a resend.
+- Slice 4: a step answer `not_owner` changes nothing about the attempt: the executor that claimed it owns its outcome.
+  After `claim_unknown` or `abandon_unknown` the orchestration reads the attempt back by its original ID, never sends it
+  again, and keeps the guard held. The phase it reads back says what the store committed, not who owns the outcome:
+  - `reserved` (the transition did not commit): nothing was or will be sent under this read; the attempt is never sent
+    by this executor, an authorized executor may close it with `abandonDispatch`, and until a transition is confirmed the
+    guard stays held and the attempt has no final outcome. `lost` is not available: the contract allows it only after a
+    send became possible, and no `dispatchedAt` is invented for it.
+  - `dispatched` (a claim committed; `dispatchedAt` is the time the store recorded in that transaction): a send became
+    possible. That is not proof that an answer was lost, nor that the reader made the claim: another executor may have
+    won it and still be waiting for the receiver. The phase alone records no outcome. `lost`, with the retained guard and
+    the run state `awaiting_input` in one transaction, is recorded only by the executor that claimed, when the answer to
+    its own send is unknown, or by an executor that has taken the run over under a newer fence, after which the earlier
+    holder can record nothing. An executor whose own claim ended in `claim_unknown` sends nothing and releases the run,
+    so that a takeover settles it.
+  - `abandoned`: nothing was sent and nothing can be; it is the only store fact that proves that.
+  A generic worker never completes an M4a workflow as succeeded because its steps returned: `succeeded` needs the
+  receiver's bound terminal answer and a fresh observation that proves no late writer for this envelope.
+- Slices 3 and 4, tests: an answer lost before and after the commit of each of the two transitions, each also with a
+  competing claim, and the read-back that follows; no resend and a held guard in every case. One of them delays the
+  winner's successful answer while the loser, its acknowledgement lost, reads `dispatched`: the loser records no outcome
+  and the winner then records its result.
+- Slice 4 builds `M4aSenderPort.reserved(runId)` from the facts that hold now (current access and destination
+  revisions, lab set and member, the slot as last observed, the guard and the bound of the control plane's clock), never
+  from the approved plan: the step's last check is worth only what these facts are.
+- An observation proves no late writer only for an attempt the receiver has a final record of, at this installation
+  (host pin and epoch). For an attempt the receiver never saw it proves nothing, so the guard of such an attempt stays
+  held until another proof exists; which proof that is (for example a receiver-side retirement of the attempt) is not
+  decided here.
+- A receiver's access, destination and lab-set revisions only grow, and every change of the lab set has a new revision:
+  a revision that came back would admit a delivery that waited for it.
 
 Reused rather than rebuilt: `planRun` (creation and `queue` are separate steps there), the PostgreSQL run store with
 its lock, fence and events, and strict audit inside a caller's transaction. No new scheduler, queue or general policy
