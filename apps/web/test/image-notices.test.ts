@@ -44,8 +44,10 @@ const notices = [
   'monaco-editor-third-party-notices.txt',
   'react-transition-group-bsd-3-clause.txt',
   'dayjs-mit.txt',
+  'dompurify-apache-2.0.txt',
+  'dompurify-mpl-2.0.txt',
 ] as const;
-// The 14 notices added to the verifier after the first ten.
+// The 16 notices added to the verifier after the first ten.
 const added = notices.slice(10);
 
 function differences(actual: readonly string[], expected: readonly string[]) {
@@ -89,7 +91,7 @@ it('verifies selected files without imposing a complete notice inventory', () =>
     const result = run(root);
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout.trim(), 'image-notices: 24/24');
+    assert.equal(result.stdout.trim(), 'image-notices: 26/26');
     assert.equal(result.stderr, '');
   });
 });
@@ -105,7 +107,7 @@ it('covers exactly the notices the fresh web build declares, in both directions'
     .flat();
   assert.equal(new Set(listed).size, listed.length, 'the verifier names a notice twice');
   assert.deepEqual(differences(listed, notices), { missing: [], extra: [] });
-  assert.equal(notices.length, 24);
+  assert.equal(notices.length, 26);
 });
 
 it('reports a stale list or an unreviewed output in the inventory comparison', () => {
@@ -207,6 +209,19 @@ it('rejects a changed React Router notice and its exchange with another valid no
     rejects(root, name, 'digest-mismatch');
     copyFileSync(join(root, 'tanstack-query-mit.txt'), filename);
     rejects(root, name, 'digest-mismatch');
+  });
+});
+
+it('rejects the two DOMPurify license texts when their bytes are exchanged', () => {
+  withNotices((root) => {
+    const apache = join(root, 'dompurify-apache-2.0.txt');
+    const mpl = join(root, 'dompurify-mpl-2.0.txt');
+    const apacheBytes = readFileSync(apache);
+    writeFileSync(apache, readFileSync(mpl));
+    writeFileSync(mpl, apacheBytes);
+    rejects(root, 'dompurify-apache-2.0.txt', 'digest-mismatch');
+    copyFileSync(join(web, 'dist/licenses/dompurify-apache-2.0.txt'), apache);
+    rejects(root, 'dompurify-mpl-2.0.txt', 'digest-mismatch');
   });
 });
 
