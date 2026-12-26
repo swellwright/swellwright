@@ -16,6 +16,12 @@
 // revision of the repository (SW_ARTIFACT_BASE_REF, by default origin/main when it exists; CI sets the target branch of a
 // pull request): every version recorded there, and the version of the manifest there, must be recorded here with the same
 // bytes, so neither a changed script nor an edited releases.json can give one version two contents.
+//
+// Checking a commit that is not trusted (the trusted CI workflow for a pull request, scripts/check-artifact-base.sh): set
+// SW_ARTIFACT_GIT_DIR (a git directory the caller created, never one found inside the candidate), SW_ARTIFACT_BASE_REF and
+// SW_ARTIFACT_HEAD_REF (full commit ids). Then the base and the candidate are read as Git objects from that one git directory
+// with an explicit --git-dir: nothing is checked out, no file or repository of the candidate is opened, the artifacts/ tree
+// of the candidate may hold only regular files, and the raw blobs are hashed. Everything printed passes through printable().
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -27,10 +33,19 @@ import { fileURLToPath } from 'node:url';
 const root = env.SW_ARTIFACTS_ROOT
   ? join(resolvePath(env.SW_ARTIFACTS_ROOT), '/')
   : fileURLToPath(new URL('../artifacts/', import.meta.url));
+const GIT_DIR = env.SW_ARTIFACT_GIT_DIR ?? '';
+const HEAD_REF = env.SW_ARTIFACT_HEAD_REF ?? '';
+const COMMIT_MODE = GIT_DIR !== '' || HEAD_REF !== '';
+const TREE = 'artifacts/';
 const SCRIPT = 'install.sh';
 const MANIFEST = 'manifest.json';
 const README = 'README.md';
 const RELEASES = 'releases.json';
+const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+// The name contract of an artifact directory (ARTIFACT_NAME_PATTERN, packages/contracts/src/artifacts.ts): plain ASCII, so the
+// bytes of a name are the same however a tool decodes them.
+const ARTIFACT_NAME = /^[a-z](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+const REGULAR = /^100(?:644|755)$/;
 
 class ArtifactError extends Error {}
 const VERSION = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
@@ -38,6 +53,29 @@ const VERSION = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 function fail(message) {
   throw new ArtifactError(message);
 }
+
+/**
+ * One safe line of output. Names, fields and parser messages may come from a pull request: every character outside printable
+ * ASCII (newlines, escapes, other control characters, anything non-ASCII) is written as an escape, the length is bounded, and a
+ * line that does not start with a letter or digit gets a fixed prefix, so a CI runner never reads a line as a workflow command
+ * (`::...`, `##[...`).
+ */
+function printable(text) {
+  let line = String(text).replace(/[^\x20-\x7e]/gu, (c) => {
+    const n = c.codePointAt(0);
+    return n <= 0xff ? `\\x${n.toString(16).padStart(2, '0')}` : `\\u{${n.toString(16)}}`;
+  });
+  // The runner also reads the legacy `##[command]` form anywhere in a line, not only at its start.
+  line = line.replaceAll('##[', '#\\x23[');
+  if (line.length > 1000) line = `${line.slice(0, 1000)}...`;
+  return /^[A-Za-z0-9]/.test(line) ? line : `> ${line}`;
+}
+const say = (text) => {
+  console.log(printable(text));
+};
+const complain = (text) => {
+  console.error(printable(text));
+};
 
 /** The text of `NAME=value` (quoted or a bare word) at the start of a line of the script. */
 function constantOf(script, name) {
@@ -278,12 +316,35 @@ function compareVersions(a, b) {
   return 0;
 }
 
+/** The environment of every git call: nothing inherited can redirect Git to another repository, work tree or object store. */
+function gitEnvironment() {
+  const clean = { ...env, GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1' };
+  for (const name of Object.keys(clean))
+    if (
+      /^GIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|NAMESPACE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|CEILING_DIRECTORIES|DISCOVERY_ACROSS_FILESYSTEM)$/.test(
+        name,
+      )
+    )
+      delete clean[name];
+  if (COMMIT_MODE) clean.GIT_CONFIG_NOSYSTEM = '1';
+  return clean;
+}
+
+/** In commit mode Git is told its directory explicitly and never looks for a repository around a candidate path. */
 function git(args, encoding = 'utf8') {
-  return execFileSync('git', ['-C', root, ...args], {
+  const where = COMMIT_MODE ? ['--git-dir', resolvePath(GIT_DIR)] : ['-C', root];
+  return execFileSync('git', [...where, ...args], {
     encoding,
     stdio: ['ignore', 'pipe', 'ignore'],
-    env: { ...env, GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1' },
+    env: gitEnvironment(),
+    maxBuffer: 256 * 1024 * 1024,
+    timeout: 120_000,
   });
+}
+
+/** The path of the artifacts directory inside the repository tree (Git reports paths from the repository root). */
+function treePrefix() {
+  return COMMIT_MODE ? TREE : git(['rev-parse', '--show-prefix']).trimEnd();
 }
 
 function hasRevision(ref) {
@@ -295,9 +356,95 @@ function hasRevision(ref) {
   }
 }
 
+/** A full commit id, which the trusted git directory must hold as a commit (commit mode only). */
+function exactCommit(ref, name) {
+  if (!COMMIT_MODE) return fail(`${name} is only used with SW_ARTIFACT_GIT_DIR`);
+  if (!COMMIT_ID.test(ref)) fail(`${name} must be a full lower-case commit id`);
+  let id;
+  try {
+    id = git(['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`]).trim();
+  } catch {
+    fail(`${name} is not a commit of the trusted git directory`);
+  }
+  if (id !== ref) fail(`${name} does not name a commit by its id`);
+  return id;
+}
+
+/**
+ * The files of artifacts/ in the candidate commit, read from its tree object: a Map from the path below artifacts/ to the
+ * blob id. Anything that is not a regular file (a symbolic link, a submodule, an executable of a strange mode) fails.
+ */
+function candidateTree(commit) {
+  let top;
+  let listing;
+  try {
+    top = git(['ls-tree', '-z', '--full-tree', commit, '--', `:(literal)${TREE.slice(0, -1)}`]);
+    listing = git(['ls-tree', '-r', '-z', '--full-tree', commit, '--', TREE], 'latin1');
+  } catch {
+    return fail('cannot read the artifacts/ tree of the candidate commit');
+  }
+  if (!/^040000 tree [0-9a-f]{40,64}\tartifacts\0$/.test(top))
+    fail('artifacts/ is not a directory in the candidate commit');
+  const files = new Map();
+  for (const record of listing.split('\0')) {
+    if (record === '') continue;
+    const m = /^(\d{6}) (\w+) ([0-9a-f]{40,64})\t([\s\S]*)$/.exec(record);
+    if (m === null || !m[4].startsWith(TREE)) fail('cannot read an entry of the candidate tree');
+    const [, mode, type, oid, path] = m;
+    if (type !== 'blob' || !REGULAR.test(mode))
+      fail(
+        `${path}: the candidate has a ${type} of mode ${mode} here, only regular files are allowed under ${TREE}`,
+      );
+    const below = path.slice(TREE.length);
+    if (files.has(below)) fail(`${path}: listed twice in the candidate tree`);
+    files.set(below, oid);
+  }
+  return files;
+}
+
+/**
+ * The attribute files that can apply to artifacts/ at a commit: a .gitattributes (any letter case) at the root and any below
+ * artifacts/. Returns a Map from path to "mode type id". Attributes (eol, ident, working-tree-encoding, filter) decide the bytes
+ * a checkout writes, so they can change what an image built from a checkout carries while every blob stays the same.
+ */
+function attributeFiles(commit) {
+  let root;
+  let below;
+  try {
+    // The whole top level, unfiltered: a name is matched case-insensitively below, so `.GITATTRIBUTES` is seen too.
+    root = git(['ls-tree', '-z', '--full-tree', commit], 'latin1');
+    below = git(['ls-tree', '-r', '-z', '--full-tree', commit, '--', TREE], 'latin1');
+  } catch {
+    return fail(`cannot list the attribute files at ${commit}`);
+  }
+  const found = new Map();
+  for (const record of `${root}${below}`.split('\0')) {
+    if (record === '') continue;
+    const m = /^(\d{6} \w+ [0-9a-f]{40,64})\t([\s\S]*)$/.exec(record);
+    if (m === null) fail(`cannot read a tree entry at ${commit}`);
+    if (m[2].slice(m[2].lastIndexOf('/') + 1).toLowerCase() === '.gitattributes')
+      found.set(m[2], m[1]);
+  }
+  return found;
+}
+
+/** Fails unless the attribute files that apply to artifacts/ are the same in the base and the candidate (presence, mode, id). */
+function checkAttributes(base, head) {
+  const was = attributeFiles(base);
+  const now = attributeFiles(head);
+  const differing = [...new Set([...was.keys(), ...now.keys()])]
+    .filter((path) => was.get(path) !== now.get(path))
+    .sort();
+  if (differing.length > 0)
+    fail(
+      `${differing.join(', ')}: an attribute file that applies to ${TREE} is added, removed or changed. Attributes change the bytes a checkout writes (line endings, ident, encoding, filters) without changing a blob, so this change needs a manual review`,
+    );
+}
+
 /** The revision --check compares with: SW_ARTIFACT_BASE_REF (it must exist), else origin/main when it exists, else none. */
 function baseRevision() {
   const asked = env.SW_ARTIFACT_BASE_REF;
+  if (COMMIT_MODE) return exactCommit(asked ?? '', 'SW_ARTIFACT_BASE_REF');
   if (asked) {
     if (!hasRevision(asked))
       fail(`SW_ARTIFACT_BASE_REF=${asked} is not a revision of this repository (fetch it first)`);
@@ -308,7 +455,7 @@ function baseRevision() {
 
 /** The text of a file of an artifact directory at a revision, or null when it is not there. */
 function atRevision(ref, path, encoding = 'utf8') {
-  const fullPath = `${git(['rev-parse', '--show-prefix']).trimEnd()}${path}`;
+  const fullPath = `${treePrefix()}${path}`;
   let entry;
   try {
     entry = git(['ls-tree', '-z', '--full-tree', ref, '--', `:(literal)${fullPath}`]);
@@ -316,7 +463,7 @@ function atRevision(ref, path, encoding = 'utf8') {
     fail(`cannot list ${fullPath} at ${ref}`);
   }
   if (entry === '') return null;
-  const oid = /^100[67][0-7]{2} blob ([a-f0-9]{40,64})\t/.exec(entry)?.[1];
+  const oid = /^100(?:644|755) blob ([a-f0-9]{40,64})\t/.exec(entry)?.[1];
   if (!oid) fail(`expected a regular file for ${fullPath} at ${ref}`);
   try {
     return git(['cat-file', 'blob', oid], encoding);
@@ -373,62 +520,85 @@ function baseProblems(ref, label, versions) {
   return problems;
 }
 
-function artifactDirs() {
+/** The names of the artifact directories: in a checkout the directories that hold the script, in commit mode the tree entries. */
+function artifactDirs(candidate) {
+  if (candidate !== null) {
+    const names = [...candidate.keys()]
+      .filter((p) => p.endsWith(`/${SCRIPT}`) && p.indexOf('/') === p.length - SCRIPT.length - 1)
+      .map((p) => p.slice(0, -SCRIPT.length - 1));
+    for (const name of names)
+      if (!ARTIFACT_NAME.test(name))
+        fail(
+          `${name}: not a valid artifact directory name (1 to 64 lower-case ASCII letters, digits or hyphens, starting with a letter)`,
+        );
+    return names.sort();
+  }
   if (!lstatSync(resolvePath(root)).isDirectory())
     fail('artifacts root is not a regular directory');
   return readdirSync(root, { withFileTypes: true })
     .filter((d) => d.isDirectory() && existsSync(join(root, d.name, SCRIPT)))
-    .map((d) => join(root, d.name));
+    .map((d) => d.name);
 }
 
-function readArtifact(path, optional = false) {
+/** The bytes of a file of an artifact directory: from the checkout, or from the blob of the candidate commit (raw, no filters). */
+function readArtifact(candidate, label, name, optional = false) {
+  if (candidate !== null) {
+    const oid = candidate.get(`${label}/${name}`);
+    if (oid === undefined) {
+      if (optional) return undefined;
+      fail(`${label}/${name}: expected a regular file in the candidate commit`);
+    }
+    try {
+      return git(['cat-file', 'blob', oid], null);
+    } catch {
+      return fail(`${label}/${name}: cannot read the blob of the candidate commit`);
+    }
+  }
+  const path = join(root, label, name);
   const stat = lstatSync(path, { throwIfNoEntry: false });
   if ((stat !== undefined || !optional) && !stat?.isFile())
     fail(`${path}: expected a regular file`);
-  const actual = stat === undefined ? undefined : readFileSync(path);
-  const candidate = env.SW_ARTIFACT_HEAD_REF;
-  if (candidate) {
-    // Ignore any checkout text conversion controlled by the candidate's attributes.
-    const relative = path.slice(root.length).replaceAll('\\', '/');
-    const tracked = atRevision(candidate, relative, null);
-    if (tracked === null ? actual !== undefined : !actual?.equals(tracked))
-      fail(`${relative}: working tree bytes do not match the candidate commit`);
-  }
-  return actual;
+  return stat === undefined ? undefined : readFileSync(path);
 }
 
 function run(mode) {
-  const dirs = artifactDirs();
+  let candidate = null;
+  let head = null;
+  if (COMMIT_MODE) {
+    if (mode === 'build') fail('build works on a checkout, not on SW_ARTIFACT_GIT_DIR');
+    if (
+      GIT_DIR === '' ||
+      !lstatSync(resolvePath(GIT_DIR), { throwIfNoEntry: false })?.isDirectory()
+    )
+      fail('SW_ARTIFACT_GIT_DIR must name an existing git directory');
+    head = exactCommit(HEAD_REF, 'SW_ARTIFACT_HEAD_REF');
+    candidate = candidateTree(head);
+  }
+  const dirs = artifactDirs(candidate);
   const base = baseRevision();
-  if (env.SW_ARTIFACT_HEAD_REF && !hasRevision(env.SW_ARTIFACT_HEAD_REF))
-    fail('SW_ARTIFACT_HEAD_REF is not a revision of this repository');
+  if (head !== null) checkAttributes(base, head);
   if (base !== null) {
     // Git reports paths relative to the repository root, even when run from artifacts/.
-    const prefix = git(['rev-parse', '--show-prefix']).trimEnd();
-    const scripts = git([
-      'ls-tree',
-      '-r',
-      '-z',
-      '--full-name',
-      '--name-only',
-      base,
-      '--',
-      '.',
-    ]).split('\0');
+    const prefix = treePrefix();
+    // In commit mode the names of both sides are the same bytes (Latin-1 keeps every byte), so one name is one name.
+    const scripts = git(
+      ['ls-tree', '-r', '-z', '--full-name', '--name-only', base, '--', COMMIT_MODE ? TREE : '.'],
+      COMMIT_MODE ? 'latin1' : 'utf8',
+    ).split('\0');
     for (const path of scripts) {
       const [label, file, extra] = path.slice(prefix.length).split('/');
-      if (file === SCRIPT && extra === undefined && !dirs.includes(join(root, label))) {
+      if (file === SCRIPT && extra === undefined && !dirs.includes(label)) {
         fail(`${label}: artifact exists at ${base} but not here`);
       }
     }
   }
   if (dirs.length === 0) fail('no artifact found under artifacts/');
   let bad = 0;
-  for (const dir of dirs) {
-    const label = dir.slice(root.length);
-    const manifest = buildManifest(readArtifact(join(dir, SCRIPT)));
+  for (const label of dirs) {
+    const dir = join(root, label);
+    const manifest = buildManifest(readArtifact(candidate, label, SCRIPT));
     const releasesPath = join(dir, RELEASES);
-    const releasesHave = readArtifact(releasesPath, true)?.toString('utf8') ?? '';
+    const releasesHave = readArtifact(candidate, label, RELEASES, true)?.toString('utf8') ?? '';
     const versions = readReleases(releasesHave, label);
     const higher = Object.keys(versions).filter((v) => compareVersions(v, manifest.version) > 0);
     if (higher.length > 0)
@@ -442,11 +612,11 @@ function run(mode) {
       recorded.size === manifest.size;
     const wantJson = `${JSON.stringify(manifest, null, 2)}\n`;
     const readmePath = join(dir, README);
-    const readme = readArtifact(readmePath, true)?.toString('utf8') ?? '';
+    const readme = readArtifact(candidate, label, README, true)?.toString('utf8') ?? '';
     const tables = renderTables(manifest);
     let wantReadme = readme;
     for (const s of SECTIONS) wantReadme = replaceSection(wantReadme, s, tables[s]);
-    const haveJson = readArtifact(join(dir, MANIFEST), true)?.toString('utf8') ?? '';
+    const haveJson = readArtifact(candidate, label, MANIFEST, true)?.toString('utf8') ?? '';
     if (mode === 'build') {
       // A version recorded with other bytes may be recorded again only while the base revision does not have it (the work
       // on a new version before it is merged); without a base revision to ask, it may not.
@@ -463,7 +633,7 @@ function run(mode) {
       }
       writeFileSync(join(dir, MANIFEST), wantJson);
       writeFileSync(readmePath, wantReadme);
-      console.log(
+      say(
         `${label}: wrote ${MANIFEST} (version ${manifest.version}, sha256 ${manifest.sha256.slice(0, 12)}...)${sameBytes ? '' : `, recorded the version in ${RELEASES}`} and the tables of ${README}`,
       );
       continue;
@@ -471,41 +641,47 @@ function run(mode) {
     const before = bad;
     if (recorded === undefined) {
       bad += 1;
-      console.error(
+      complain(
         `${label}: version ${manifest.version} is not recorded in ${RELEASES}. Run: pnpm run artifacts:build`,
       );
     } else if (!sameBytes) {
       bad += 1;
-      console.error(
+      complain(
         `${label}: version ${manifest.version} is recorded in ${RELEASES} with other bytes than ${SCRIPT} has. A released version is never edited: raise the version`,
       );
     }
     if (releasesHave !== '' && releasesHave !== releasesText(versions)) {
       bad += 1;
-      console.error(`${label}: ${RELEASES} is not in the form the tool writes`);
+      complain(`${label}: ${RELEASES} is not in the form the tool writes`);
     }
     for (const p of problems) {
       bad += 1;
-      console.error(`${label}: ${p}`);
+      complain(`${label}: ${p}`);
     }
     if (haveJson !== wantJson) {
       bad += 1;
-      const have = haveJson === '' ? {} : JSON.parse(haveJson);
+      let have = {};
+      try {
+        have = haveJson === '' ? {} : JSON.parse(haveJson);
+      } catch {
+        // Not JSON at all: every field differs.
+      }
+      if (typeof have !== 'object' || have === null) have = {};
       const why = ['sha256', 'size', 'version', 'steps', 'params'].filter(
         (k) => JSON.stringify(have[k]) !== JSON.stringify(manifest[k]),
       );
-      console.error(
+      complain(
         `${label}: ${MANIFEST} is out of date (differs in: ${why.join(', ') || 'formatting'}). Run: pnpm run artifacts:build`,
       );
     }
     if (readme !== wantReadme) {
       bad += 1;
-      console.error(
+      complain(
         `${label}: the generated tables of ${README} are out of date. Run: pnpm run artifacts:build`,
       );
     }
     if (bad === before)
-      console.log(
+      say(
         `${label}: ${MANIFEST}, ${README} and ${RELEASES} are up to date (version ${manifest.version}, sha256 ${manifest.sha256.slice(0, 12)}...; ${base === null ? 'no base revision to compare with' : `compared with ${base}`})`,
       );
   }
@@ -514,15 +690,17 @@ function run(mode) {
 
 const mode = argv[2];
 if (mode !== 'build' && mode !== '--check' && mode !== 'check') {
-  console.error('usage: node scripts/artifact-manifest.mjs build | --check');
+  complain('usage: node scripts/artifact-manifest.mjs build | --check');
   exit(2);
 }
 try {
   exit(run(mode === 'build' ? 'build' : 'check') ? 0 : 1);
 } catch (e) {
-  if (e instanceof ArtifactError) {
-    console.error(`error: ${e.message}`);
-    exit(1);
-  }
-  throw e;
+  // Any failure, expected or not, is one escaped line and exit code 1 (no stack trace, no raw parser message).
+  complain(
+    e instanceof ArtifactError
+      ? `error: ${e.message}`
+      : `error: unexpected failure (${String(e?.name)}): ${String(e?.message)}`,
+  );
+  exit(1);
 }

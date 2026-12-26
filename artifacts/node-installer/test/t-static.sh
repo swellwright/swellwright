@@ -202,8 +202,8 @@ t_artifact_base_guard_uses_trusted_code_and_fails_on_a_missing_blob() {
     _g() { git -C "$_a" -c user.name=test -c user.email=test -c commit.gpgsign=false -c core.hooksPath=/dev/null -c core.autocrlf=false "$@"; }
     _g init -q && _g add -A && _g commit -q -m base || fail "cannot make a temporary git repository"
     _base=$(_g rev-parse HEAD) || fail "cannot read the base commit"
-    _guard() { env PATH="$(dirname "$REAL_NODE"):$PATH" sh "$REPO/scripts/check-artifact-base.sh" "$_a" "$_base" "$@" >"$T/out" 2>"$T/err"; RC=$?; }
-    _guard "$_base"
+    _guard() { env PATH="$(dirname "$REAL_NODE"):$PATH" sh "$REPO/scripts/check-artifact-base.sh" "$_a/.git" "$1" "$2" >"$T/out" 2>"$T/err"; RC=$?; }
+    _guard "$_base" "$_base"
     assert_rc 0
     printf '# changed without raising the version\n' >>"$_a/artifacts/x/install.sh"
     "$REAL_NODE" -e '
@@ -222,16 +222,321 @@ t_artifact_base_guard_uses_trusted_code_and_fails_on_a_missing_blob() {
     printf 'process.exit(0);\n' >"$_a/scripts/artifact-manifest.mjs"
     _g add -A && _g commit -q -m candidate || fail "cannot record the test candidate"
     _candidate=$(_g rev-parse HEAD) || fail "cannot read the candidate commit"
-    _guard "$_candidate"
+    _guard "$_base" "$_candidate"
     assert_rc 1
     assert_out "recorded here with other bytes than at"
     cp "$INSTALLER" "$HERE/../manifest.json" "$HERE/../releases.json" "$_a/artifacts/x/"
     _blob=$(_g rev-parse "$_base:artifacts/x/releases.json") || fail "cannot read the base ledger object id"
     _rest=${_blob#??}
     rm -f "$_a/.git/objects/${_blob%"$_rest"}/$_rest"
-    _guard
+    _guard "$_base" "$_candidate"
     assert_rc 1
     assert_out "cannot read artifacts/x/releases.json at"
+}
+
+# --- The trusted check of a pull request reads Git objects of one explicit git directory (finding: nested repository, and
+# --- output that a CI runner could read as workflow commands). The candidate is never checked out. ---
+
+_cg() { git -C "$_a" -c user.name=test -c user.email=test -c commit.gpgsign=false -c core.hooksPath=/dev/null -c core.autocrlf=false -c core.protectNTFS=false -c core.ignoreCase=false "$@"; }
+
+# A throwaway repository: its first commit (_base) holds the real artifact as artifacts/x and the verifier.
+_candidate_repo() {
+    _a="$T/candidate"
+    mkdir -p "$_a/artifacts/x" "$_a/scripts"
+    cp "$INSTALLER" "$HERE/../manifest.json" "$HERE/../README.md" "$HERE/../releases.json" "$_a/artifacts/x/"
+    cp "$REPO/scripts/artifact-manifest.mjs" "$_a/scripts/"
+    _cg init -q >/dev/null 2>&1 && _cg add -A >/dev/null 2>&1 && _cg commit -q -m base >/dev/null 2>&1 || fail "cannot make a temporary git repository"
+    _base=$(_cg rev-parse HEAD) || fail "cannot read the base commit"
+}
+
+# _put MODE FILE PATH: add a blob of FILE to the index at PATH (any bytes in PATH, a newline included).
+_put() {
+    _oid=$(_cg hash-object -w --no-filters "$2") || fail "cannot store an object"
+    { printf '%s %s\t' "$1" "$_oid"; printf '%s' "$3"; printf '\0'; } | _cg update-index -z --index-info || fail "cannot update the index"
+}
+
+# _commit: the index as a commit on top of _base (the candidate); prints its id.
+_commit() { _t=$(_cg write-tree) && _cg commit-tree -m candidate -p "$_base" "$_t"; }
+
+_guard_commit() {
+    env PATH="$(dirname "$REAL_NODE"):$PATH" sh "$REPO/scripts/check-artifact-base.sh" "$_a/.git" "$_base" "$1" >"$T/out" 2>"$T/err"
+    RC=$?
+}
+
+# Nothing the runner could take for a command: no line starts with :: or ##[, and every byte is printable ASCII.
+assert_no_runner_command() {
+    ! cat "$T/out" "$T/err" | grep -qE '^[[:space:]]*::' || fail "a line of the output can be read as a workflow command"
+    # The runner reads the legacy ##[command] form anywhere in a line.
+    ! cat "$T/out" "$T/err" | grep -qF '##[' || fail "the output holds the marker ##[ of a legacy workflow command"
+    ! cat "$T/out" "$T/err" | LC_ALL=C grep -q '[^[:print:]]' || fail "the output holds a control or non-ASCII byte"
+}
+
+t_artifact_check_ignores_a_nested_repository_and_the_worktree() {
+    [ -n "$REAL_NODE" ] || skip "node is not installed"
+    command -v git >/dev/null 2>&1 || skip "git is not installed"
+    _candidate_repo
+    # The candidate puts a bare repository where the old check ran Git (artifacts/): HEAD, objects/, refs/ and a configuration
+    # with a repository extension nobody knows, so any Git that discovers it there refuses to work.
+    printf 'ref: refs/heads/main\n' >"$T/nested-head"
+    printf '[core]\n\trepositoryformatversion = 1\n[extensions]\n\tswellwrightprobe = true\n' >"$T/nested-config"
+    _cg read-tree "$_base" || fail "cannot reset the index"
+    _put 100644 "$T/nested-head" artifacts/HEAD
+    _put 100644 "$T/nested-config" artifacts/config
+    _put 100644 "$T/nested-head" artifacts/refs/heads/main
+    _put 100644 "$T/nested-head" artifacts/objects/info/packs
+    _candidate=$(_commit) || fail "cannot record the candidate"
+    # The same files in a worktree, as a checkout would have left them, and a worktree that disagrees with the commit.
+    mkdir -p "$_a/artifacts/refs/heads" "$_a/artifacts/objects/info"
+    cp "$T/nested-head" "$_a/artifacts/HEAD"; cp "$T/nested-config" "$_a/artifacts/config"
+    cp "$T/nested-head" "$_a/artifacts/refs/heads/main"; cp "$T/nested-head" "$_a/artifacts/objects/info/packs"
+    printf '# not in the commit\n' >>"$_a/artifacts/x/install.sh"
+    ( cd "$_a/artifacts" && ! git rev-parse --git-dir >/dev/null 2>&1 ) || fail "the fixture is not a repository Git refuses"
+    _guard_commit "$_candidate"
+    assert_rc 0
+    assert_out "compared with $_base"
+    assert_no_runner_command
+    # Not even the worktree has to exist.
+    rm -rf "$_a/artifacts" "$_a/scripts"
+    _guard_commit "$_candidate"
+    assert_rc 0
+}
+
+t_artifact_check_rejects_a_changed_released_version_in_a_commit() {
+    [ -n "$REAL_NODE" ] || skip "node is not installed"
+    command -v git >/dev/null 2>&1 || skip "git is not installed"
+    _candidate_repo
+    { cat "$INSTALLER"; printf '# one more byte, the same version\n'; } >"$T/changed.sh"
+    _cg read-tree "$_base" || fail "cannot reset the index"
+    _put 100644 "$T/changed.sh" artifacts/x/install.sh
+    _candidate=$(_commit) || fail "cannot record the candidate"
+    _guard_commit "$_candidate"
+    assert_rc 1
+    assert_out "x: version "
+    assert_out "is recorded in releases.json with other bytes"
+    assert_no_runner_command
+    # A released artifact that the candidate deletes.
+    _cg read-tree "$_base" || fail "cannot reset the index"
+    _cg rm -q --cached artifacts/x/install.sh >/dev/null 2>&1 || fail "cannot drop the script"
+    _candidate=$(_commit) || fail "cannot record the candidate"
+    _guard_commit "$_candidate"
+    assert_rc 1
+    assert_out "x: artifact exists at $_base but not here"
+}
+
+t_artifact_check_rejects_links_and_submodules_in_a_commit() {
+    [ -n "$REAL_NODE" ] || skip "node is not installed"
+    command -v git >/dev/null 2>&1 || skip "git is not installed"
+    _candidate_repo
+    printf 'install.sh' >"$T/target"
+    _cg read-tree "$_base" || fail "cannot reset the index"
+    _put 120000 "$T/target" artifacts/x/link
+    _candidate=$(_commit) || fail "cannot record the symbolic link"
+    _guard_commit "$_candidate"
+    assert_rc 1
+    assert_out "artifacts/x/link: the candidate has a blob of mode 120000 here, only regular files are allowed"
+    # A link in the place of the script itself is no better.
+    _cg read-tree "$_base" || fail "cannot reset the index"
+    _put 120000 "$T/target" artifacts/x/install.sh
+    _candidate=$(_commit) || fail "cannot record the link in place of the script"
+    _guard_commit "$_candidate"
+    assert_rc 1
+    assert_out "only regular files are allowed"
+    # A submodule entry (mode 160000, a commit id).
+    _cg read-tree "$_base" || fail "cannot reset the index"
+    printf '160000 %s\tartifacts/sub\0' "$_base" | _cg update-index -z --index-info || fail "cannot add a submodule entry"
+    _candidate=$(_commit) || fail "cannot record the submodule"
+    _guard_commit "$_candidate"
+    assert_rc 1
+    assert_out "artifacts/sub: the candidate has a commit of mode 160000 here, only regular files are allowed"
+    # artifacts/ itself replaced by a link.
+    _cg read-tree "$_base" || fail "cannot reset the index"
+    _cg rm -r -q --cached artifacts >/dev/null 2>&1 || fail "cannot drop artifacts/"
+    _put 120000 "$T/target" artifacts
+    _candidate=$(_commit) || fail "cannot record the link in place of artifacts/"
+    _guard_commit "$_candidate"
+    assert_rc 1
+    assert_out "artifacts/ is not a directory in the candidate commit"
+}
+
+t_artifact_check_prints_nothing_a_runner_can_read_as_a_command() {
+    [ -n "$REAL_NODE" ] || skip "node is not installed"
+    command -v git >/dev/null 2>&1 || skip "git is not installed"
+    _candidate_repo
+    # Directory names that begin with a command, contain a line break and then a command, or hide a legacy marker after text
+    # are refused by the name contract, and the refusal names them without letting them act.
+    for _d in "::error::name" "$(printf 'line\n::warning::break')" "$(printf '\033[31mcolour')" "text ##[error]mid"; do
+        _cg read-tree "$_base" || fail "cannot reset the index"
+        _put 100644 "$INSTALLER" "artifacts/$_d/install.sh"
+        _candidate=$(_commit) || fail "cannot record the directory name"
+        _guard_commit "$_candidate"
+        assert_rc 1
+        assert_out "not a valid artifact directory name"
+        assert_no_runner_command
+    done
+    assert_out 'text #\x23[error]mid: not a valid artifact directory name'
+    # A metadata value of the script (a parameter name) with a line break and a command in it, and a legacy marker after text.
+    { cat "$INSTALLER"; printf '%s\n' '#@param {"name":"BAD\n::error::pwned text ##[warning]mid","group":"node"}'; } >"$T/evil.sh"
+    _cg read-tree "$_base" || fail "cannot reset the index"
+    _put 100644 "$T/evil.sh" artifacts/x/install.sh
+    _candidate=$(_commit) || fail "cannot record the metadata"
+    _guard_commit "$_candidate"
+    assert_rc 1
+    assert_out 'parameter name BAD\x0a::error::pwned text #\x23[warning]mid is not upper case'
+    assert_no_runner_command
+    # A manifest that is not JSON must neither crash with a stack trace nor print its own text.
+    printf '{"version":\n::error::from-the-manifest\n' >"$T/bad-manifest.json"
+    _cg read-tree "$_base" || fail "cannot reset the index"
+    _put 100644 "$T/bad-manifest.json" artifacts/x/manifest.json
+    _candidate=$(_commit) || fail "cannot record the manifest"
+    _guard_commit "$_candidate"
+    assert_rc 1
+    assert_not_out "from-the-manifest"
+    assert_no_runner_command
+}
+
+t_artifact_check_commit_mode_needs_a_git_directory_and_full_ids() {
+    [ -n "$REAL_NODE" ] || skip "node is not installed"
+    command -v git >/dev/null 2>&1 || skip "git is not installed"
+    _candidate_repo
+    _tool() { env "$@" "$REAL_NODE" "$REPO/scripts/artifact-manifest.mjs" --check >"$T/out" 2>"$T/err"; RC=$?; }
+    # A head with no git directory, and a git directory with no head, are refused, not run on a checkout.
+    _tool SW_ARTIFACT_HEAD_REF="$_base" SW_ARTIFACT_BASE_REF="$_base"
+    assert_rc 1
+    assert_out "SW_ARTIFACT_GIT_DIR must name an existing git directory"
+    _tool SW_ARTIFACT_GIT_DIR="$_a/.git" SW_ARTIFACT_BASE_REF="$_base"
+    assert_rc 1
+    assert_out "SW_ARTIFACT_HEAD_REF must be a full lower-case commit id"
+    # A name that is not a full id is not accepted, not even HEAD.
+    _tool SW_ARTIFACT_GIT_DIR="$_a/.git" SW_ARTIFACT_BASE_REF="$_base" SW_ARTIFACT_HEAD_REF=HEAD
+    assert_rc 1
+    assert_out "SW_ARTIFACT_HEAD_REF must be a full lower-case commit id"
+    _tool SW_ARTIFACT_GIT_DIR="$_a/.git" SW_ARTIFACT_HEAD_REF="$_base" SW_ARTIFACT_BASE_REF=HEAD
+    assert_rc 1
+    assert_out "SW_ARTIFACT_BASE_REF must be a full lower-case commit id"
+    # An id the git directory does not hold.
+    _tool SW_ARTIFACT_GIT_DIR="$_a/.git" SW_ARTIFACT_HEAD_REF="$_base" SW_ARTIFACT_BASE_REF=0123456789012345678901234567890123456789
+    assert_rc 1
+    assert_out "SW_ARTIFACT_BASE_REF is not a commit of the trusted git directory"
+    # The same, given right, passes.
+    _tool SW_ARTIFACT_GIT_DIR="$_a/.git" SW_ARTIFACT_HEAD_REF="$_base" SW_ARTIFACT_BASE_REF="$_base"
+    assert_rc 0
+}
+
+# Attribute files decide the bytes a checkout writes (line endings, ident, encoding, filters), and the image is built from a
+# checkout: changing them changes the shipped bytes with no change to a blob, a version or the ledger. A commit that adds,
+# removes or changes one that applies to artifacts/ is refused (manual review); the same files on both sides are fine.
+t_artifact_check_rejects_a_change_of_attribute_files() {
+    [ -n "$REAL_NODE" ] || skip "node is not installed"
+    command -v git >/dev/null 2>&1 || skip "git is not installed"
+    _candidate_repo
+    _plain_base=$_base
+    printf '* text=auto eol=lf\n' >"$T/lf"
+    printf '* text eol=crlf\n' >"$T/crlf"
+    printf '*.sh text eol=crlf\n' >"$T/sh-crlf"
+    # Added: at the root, below artifacts/ and below the artifact.
+    for _p in .gitattributes artifacts/.gitattributes artifacts/x/.gitattributes artifacts/x/deep/.gitattributes; do
+        _cg read-tree "$_base" || fail "cannot reset the index"
+        _put 100644 "$T/crlf" "$_p"
+        _candidate=$(_commit) || fail "cannot record the candidate"
+        _guard_commit "$_candidate"
+        assert_rc 1
+        assert_out "$_p: an attribute file that applies to artifacts/ is added, removed or changed"
+        assert_out "needs a manual review"
+        assert_no_runner_command
+    done
+    # Another spelling of the name, next to an unchanged original, is an attribute file on a case-insensitive checkout too.
+    printf '* text=auto eol=lf\n' >"$T/lf-root"
+    _cg read-tree "$_base" || fail "cannot reset the index"
+    _put 100644 "$T/lf-root" .gitattributes
+    _base=$(_commit) || fail "cannot record the base with root rules"
+    _cg read-tree "$_base" || fail "cannot reset the index"
+    printf '# comment only\n' >"$T/comment"
+    _put 100644 "$T/comment" .GITATTRIBUTES
+    _candidate=$(_commit) || fail "cannot record the upper-case root rules"
+    _guard_commit "$_candidate"
+    assert_rc 1
+    assert_out ".GITATTRIBUTES: an attribute file that applies to artifacts/ is added, removed or changed"
+    assert_not_out ".gitattributes,"
+    _base=$_plain_base
+    # The same files on both sides pass; changing or removing one of them is refused.
+    _cg read-tree "$_base" || fail "cannot reset the index"
+    _put 100644 "$T/lf" .gitattributes
+    _put 100644 "$T/lf" artifacts/x/.gitattributes
+    _base=$(_commit) || fail "cannot record the base with attributes"
+    _guard_commit "$_base"
+    assert_rc 0
+    _cg read-tree "$_base" || fail "cannot reset the index"
+    _put 100644 "$T/crlf" .gitattributes
+    _candidate=$(_commit) || fail "cannot record the changed root rules"
+    _guard_commit "$_candidate"
+    assert_rc 1
+    assert_out ".gitattributes: an attribute file that applies to artifacts/"
+    _cg read-tree "$_base" || fail "cannot reset the index"
+    _put 100644 "$T/sh-crlf" artifacts/x/.gitattributes
+    _candidate=$(_commit) || fail "cannot record the changed nested rules"
+    _guard_commit "$_candidate"
+    assert_rc 1
+    assert_out "artifacts/x/.gitattributes: an attribute file that applies to artifacts/"
+    _cg read-tree "$_base" || fail "cannot reset the index"
+    _cg rm -q --cached .gitattributes >/dev/null 2>&1 || fail "cannot drop the root rules"
+    _candidate=$(_commit) || fail "cannot record the removed root rules"
+    _guard_commit "$_candidate"
+    assert_rc 1
+    assert_out ".gitattributes: an attribute file that applies to artifacts/"
+    # A change of the mode of an attribute file is a change too.
+    _cg read-tree "$_base" || fail "cannot reset the index"
+    _put 100755 "$T/lf" .gitattributes
+    _candidate=$(_commit) || fail "cannot record the changed mode"
+    _guard_commit "$_candidate"
+    assert_rc 1
+}
+
+# The names of artifact directories are plain ASCII (the contract of artifact names), so a name is the same bytes on both sides
+# of the comparison: a name that is not plain is refused, not misread as removed.
+t_artifact_check_applies_the_name_contract_to_directories() {
+    [ -n "$REAL_NODE" ] || skip "node is not installed"
+    command -v git >/dev/null 2>&1 || skip "git is not installed"
+    _candidate_repo
+    _plain=$_base
+    # A non-ASCII directory that is the same in the base and the candidate is refused by its name, not read as a removed one.
+    _cg read-tree "$_base" || fail "cannot reset the index"
+    _put 100644 "$INSTALLER" "$(printf 'artifacts/caf\303\251/install.sh')"
+    _base=$(_commit) || fail "cannot record the base"
+    _guard_commit "$_base"
+    assert_rc 1
+    assert_not_out "but not here"
+    assert_out "not a valid artifact directory name"
+    _base=$_plain
+    for _d in "Upper" "$(printf 'caf\303\251')" "-dash" "with space" "under_score" "a$(printf '%064d' 0)"; do
+        _cg read-tree "$_base" || fail "cannot reset the index"
+        _put 100644 "$INSTALLER" "artifacts/$_d/install.sh"
+        _candidate=$(_commit) || fail "cannot record the directory"
+        _guard_commit "$_candidate"
+        assert_rc 1
+        assert_out "not a valid artifact directory name"
+    done
+    # An unchanged tree of valid names passes (base and candidate are the same commit).
+    _guard_commit "$_base"
+    assert_rc 0
+    assert_out "compared with $_base"
+}
+
+# The runner reads the legacy ##[command] marker anywhere in a line, on either stream.
+t_artifact_check_escapes_the_legacy_marker_on_both_streams() {
+    [ -n "$REAL_NODE" ] || skip "node is not installed"
+    _a=$T/arts; mkdir -p "$_a/##[error]x"
+    cp "$INSTALLER" "$HERE/../manifest.json" "$HERE/../README.md" "$HERE/../releases.json" "$_a/##[error]x/"
+    _tool() { env SW_ARTIFACTS_ROOT="$_a" SW_ARTIFACT_BASE_REF= "$REAL_NODE" "$REPO/scripts/artifact-manifest.mjs" --check >"$T/out" 2>"$T/err"; RC=$?; }
+    _tool
+    assert_rc 0
+    grep -qF 'x23[error]x: manifest.json' "$T/out" || fail "the label is not escaped on the standard output"
+    ! grep -qF '##[' "$T/out" || fail "the standard output holds ##["
+    printf '# one more byte, the same version\n' >>"$_a/##[error]x/install.sh"
+    _tool
+    assert_rc 1
+    grep -qF 'x23[error]x: version ' "$T/err" || fail "the label is not escaped on the standard error"
+    ! grep -qF '##[' "$T/err" || fail "the standard error holds ##["
+    assert_no_runner_command
 }
 
 # Every row of validators.tsv: accept|NAME|value or reject|NAME|value, optionally a fourth column y/n: does the
