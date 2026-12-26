@@ -45,7 +45,7 @@ Swellwright turns each of them into a **plan, approve, apply, verify, roll back*
 
 ## Highlights
 
-The cards describe the target. What is built today is: password/TOTP sign-in with roles and step-up, the vault, the audit chain, server inventory with pinned SSH host keys and detached commands, read-only Remnawave browsers with snapshots, diff, conventions and impact calculation, baseline checks, and the plugin runtime. Durable runs exist as an engine core without workflows; the hop-chain builder, probes, web terminal, SDKs and CLI are not built. Details: [project status](docs/en/project-status.md).
+The cards describe the target. What is built today is: password/TOTP sign-in with roles and step-up, the vault, the audit chain, server inventory with pinned SSH host keys and detached commands, read-only Remnawave browsers with snapshots, diff, conventions and impact calculation, baseline checks, and the plugin runtime. Durable runs exist as an engine core; the first M4a workflows (an admission policy, steps and an in-memory receiver emulator) exist in code but are not wired into the product, so no workflow can run; the hop-chain builder, probes, web terminal, SDKs and CLI are not built. Details: [project status](docs/en/project-status.md).
 
 <table>
 <tr>
@@ -161,7 +161,7 @@ assets/            logo, favicon and banners
 docs/              en (canonical), ru, adr
 ```
 
-Not everything listed is built. `apps/worker`, `apps/cli`, `apps/probe-agent`, `packages/policy`, `packages/steps`, `packages/testing`, `packages/node-assets` and `packages/vault` are placeholders (the vault lives in `apps/api/src/vault`), most of `plugins/official/` holds only a README (`notify-telegram` has code), and most of `examples/` is "planned" notes.
+Not everything listed is built. `apps/worker`, `apps/cli`, `apps/probe-agent`, `packages/testing`, `packages/node-assets` and `packages/vault` are placeholders (the vault lives in `apps/api/src/vault`), `packages/policy` and `packages/steps` hold only the M4a admission policy, steps and receiver emulator (no route or real receiver uses them), most of `plugins/official/` holds only a README (`notify-telegram` has code), and most of `examples/` is "planned" notes.
 
 ## Contributing and security
 
