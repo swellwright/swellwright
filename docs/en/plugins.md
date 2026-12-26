@@ -2,6 +2,8 @@
 
 The core is universal. Everything that depends on a vendor, protocol, script or naming scheme is a plugin or an example, the way login providers are options in the Remnawave panel.
 
+> **Status.** The plugin runtime is built: discovery, SHA-256 approval, settings, a restricted process, declarative drivers and the sidecar gateway. Of the plugins named below only `notify-telegram` has code; the other directories in `plugins/official/` hold a README, and `examples/policies`, `examples/templates`, `examples/chains` and `examples/declarative-drivers` hold only a "planned" note (`examples/conventions`, `examples/baselines` and `examples/sidecar-node` have content). No product feature calls the extension methods of a plugin yet. Core features in the table (workflow engine, DNS, certificates, terminal, WebAuthn, probes) are targets unless [project status](project-status.md) says otherwise.
+
 ## What is core and what is a plugin
 
 | Area | Core | Plugin |
@@ -74,6 +76,8 @@ Discover (a mounted `plugins/` directory, npm packages `@swellwright/plugin-*`, 
 
 `registry/index.json` in this repository lists community plugins (links, versions, hashes, trust level), added through pull requests. Swellwright never downloads anything without an explicit operator action.
 
-## Examples shipped in this repository
+## Examples in this repository
+
+Only the conventions, baselines and sidecar examples have content; the others are planned (see the status note above).
 
 `examples/conventions` (naming and remark patterns), `examples/policies` (hop service and route ranges, panel and node on one host, API-port allow-list changes), `examples/templates` (subscription templates without credentials or real domains), `examples/chains` (hop presets), declarative driver samples.

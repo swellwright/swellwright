@@ -1,6 +1,6 @@
 # Architecture
 
-This page includes the target architecture. See [project status](project-status.md) for implemented features; the general worker/engine and full workflow lifecycle remain planned.
+This page includes the target architecture. See [project status](project-status.md) for implemented features; the general worker/engine and full workflow lifecycle remain planned. In the stack table, the target-only items are CQRS, Kysely, `@nestjs/schedule`, Terminus, Prometheus, Scalar and xterm.js: none is a dependency or an endpoint today. The panel client is own code on `node:https`; `@remnawave/backend-contract` is a dependency of `packages/remnawave` and is used for contract checks in tests (ADR 0041).
 
 ## Stack (aligned with Remnawave 3.4.x)
 
@@ -89,7 +89,7 @@ stateDiagram-v2
 
 ## Node-side artifacts
 
-A POSIX `sh` installer (versioned, in `artifacts/node-installer/`, ADR 0036) and a small Python engine for snapshot, undo plan, undo and a safety timer for SSH and firewall changes. They are uploaded as versioned artifacts with hash verification; nothing is installed permanently on the node except what the workflow installs.
+A POSIX `sh` installer (versioned, in `artifacts/node-installer/`, ADR 0036) is built. A small Python engine for snapshot, undo plan, undo and a safety timer for SSH and firewall changes (`node-engine`) is **planned and not built**. Artifacts are uploaded as versioned artifacts with hash verification; nothing is installed permanently on the node except what the workflow installs.
 
 ## Deployment topologies
 

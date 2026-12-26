@@ -110,4 +110,4 @@ Refused unless the policy allows them: loopback (`127.0.0.0/8`, `::1`, `localhos
 | `SW_TEST_SSH_SUDO_PASSWORD` | optional, the user's sudo password (enables the sudo cases) |
 | `SW_TEST_SSH_BASE_DIR` | optional, a directory the user may fill and delete; its path must contain `test` (default `/tmp/swellwright-test-steps`) |
 
-These tests never send a wrong password or key; failure paths of authentication are tested against the in-process server only. CI starts a small sshd (`packages/ssh/test/sshd/`, Ubuntu 24.04, key logins only, a throwaway key and sudo password made in the job) and runs them against it.
+These tests never send a wrong password or key; failure paths of authentication are tested against the in-process server only. CI starts a small sshd (`packages/ssh/test/sshd/`, Ubuntu 26.04, key logins only, a throwaway key and sudo password made in the job) and runs them against it. Ubuntu 24.04 is not covered by this suite: the retained read of ADR 0053 was proved separately on a disposable 24.04 host.

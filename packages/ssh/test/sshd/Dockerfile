@@ -5,7 +5,7 @@
 #   docker run -d --init -p 127.0.0.1:2222:22 -e SWTEST_PUBLIC_KEY="$(cat key.pub)" -e SWTEST_SUDO_PASSWORD=... swellwright-test-sshd
 #
 # Run it with --init: detached steps leave orphans that something has to reap, as init does on a real server.
-# Ubuntu 24.04 like the servers the tool is built for: dash as /bin/sh, util-linux (setsid), coreutils, sudo.
+# Ubuntu 26.04, not the 24.04 of the servers the tool targets, so 24.04 is not covered here: dash as /bin/sh, util-linux (setsid), coreutils, sudo.
 # The base image is pinned by digest; Dependabot proposes new ones.
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
