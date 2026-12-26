@@ -27,7 +27,7 @@
 <br>
 
 > [!WARNING]
-> **Pre-alpha, phases 1–3 implemented.** The console, security foundation, inventory/SSH and read-only panel integration are implemented. The general workflow engine and full deploy/rollback flows are still planned. See [current status](docs/en/project-status.md) and [development setup](docs/en/development.md); interfaces may change before the first release.
+> **Pre-alpha: phases 1–3 largely built, phase 4 in progress.** The console, security foundation, inventory/SSH and read-only panel integration exist. The engine core and protective slices of phase 4 exist, but no workflow can be started yet: adopt, verify, deploy, redeploy and rollback are still planned. Everything below that describes deployment, hop chains, probes, the terminal, SDKs or a CLI is the **target design, not built**. See [current status](docs/en/project-status.md) and [development setup](docs/en/development.md); interfaces may change before the first release.
 
 > [!NOTE]
 > Swellwright is an independent community project. It is **not affiliated with or endorsed by Remnawave**.
@@ -44,6 +44,8 @@ Swellwright turns each of them into a **plan, approve, apply, verify, roll back*
 </p>
 
 ## Highlights
+
+The cards describe the target. What is built today is: password/TOTP sign-in with roles and step-up, the vault, the audit chain, server inventory with pinned SSH host keys and detached commands, read-only Remnawave browsers with snapshots, diff, conventions and impact calculation, baseline checks, and the plugin runtime. Durable runs exist as an engine core without workflows; the hop-chain builder, probes, web terminal, SDKs and CLI are not built. Details: [project status](docs/en/project-status.md).
 
 <table>
 <tr>
@@ -64,7 +66,7 @@ Run state lives in PostgreSQL. Steps on a node are detached processes that survi
 <td valign="top">
 
 ### 🔌 Deep Remnawave integration
-A typed client for every panel operation, a convention linter, an impact calculator, config snapshots and diff, a hop-chain builder, subscription template and rule rollouts, scoped token management.
+A typed read-only client for the panel (writes are planned), a convention linter, an impact calculator, config snapshots and diff, a hop-chain builder, subscription template and rule rollouts, scoped token management.
 
 </td>
 <td valign="top">
@@ -115,7 +117,7 @@ The full list is in the [overview](docs/en/index.md#principles).
 
 ## Stack
 
-The same stack as the Remnawave panel, so the UI feels familiar and contributors can work on both:
+The same stack as the Remnawave panel, so the UI feels familiar and contributors can work on both. The table is the target; Scalar docs, a generated SDK and CLI and the xterm.js terminal are not built yet:
 
 | Layer | Choice |
 |---|---|
@@ -138,7 +140,8 @@ Details: [architecture](docs/en/architecture.md).
 | [Plugins](docs/en/plugins.md) | extension points, manifest, trust levels |
 | [Security](docs/en/security.md) | threat model, vault, access methods, terminal, audit |
 | [API](docs/en/api.md) | OpenAPI conventions, resource groups, events |
-| [Roadmap](docs/en/roadmap.md) | phases and acceptance criteria |
+| [Project status](docs/en/project-status.md) | what is built, what is missing, what comes next |
+| [Roadmap](docs/en/roadmap.md) | phases, acceptance criteria and status |
 | [Design documents](docs/en/design/00-index.md) | the complete design: data model, scenario catalog, engine, testing, risks |
 | [Decisions](docs/adr/) | architecture decision records |
 | [Русская документация](docs/ru/README.md) | full design set in Russian |
@@ -157,6 +160,8 @@ scripts/           repository hygiene checks, the artifact manifest tool
 assets/            logo, favicon and banners
 docs/              en (canonical), ru, adr
 ```
+
+Not everything listed is built. `apps/worker`, `apps/cli`, `apps/probe-agent`, `packages/policy`, `packages/steps`, `packages/testing`, `packages/node-assets` and `packages/vault` are placeholders (the vault lives in `apps/api/src/vault`), most of `plugins/official/` holds only a README (`notify-telegram` has code), and most of `examples/` is "planned" notes.
 
 ## Contributing and security
 

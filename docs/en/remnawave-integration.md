@@ -1,12 +1,12 @@
 # Remnawave integration
 
-Checked against the Remnawave 3.4.x OpenAPI document (every operation of every controller group is covered by the typed client).
+Checked against the Remnawave 3.4.x OpenAPI document. The built client reads selected `GET` operations; all operations are catalogued for the read API console, and writes, the connection wizard that creates tokens, and most of the "adds on top" list below are planned, not built (see [project status](project-status.md)).
 
 ## Compatibility
 
-- The panel client uses `@remnawave/backend-contract`, pinned to the panel version; version adapters isolate major changes in one package.
+- The panel client is own code over `node:https` (ADR 0041); `@remnawave/backend-contract`, pinned to the panel version, is used only to check it in tests. Version adapters are planned.
 - Capability detection through `GET /api/system/metadata`, `/api/system/configuration` and `/api/system/health`.
-- CI compares the frozen spec with new releases (`oasdiff`) and supports the current and previous minor version.
+- Supported window today: Remnawave 3.4.x only (`SUPPORTED_PANEL_LINES` in `packages/remnawave/src/version.ts`); another minor is reported as unsupported with the reason instead of being read. The frozen spec in the repository is 3.4.11. Support for the previous minor and a CI comparison of the frozen spec with new panel releases are **planned, not built** (the `oasdiff` job in CI compares Swellwright's own API description, not panel releases).
 
 ## Panel authentication
 

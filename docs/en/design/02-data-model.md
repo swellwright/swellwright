@@ -2,7 +2,7 @@
 
 > English translation of the [Russian design document](../../ru/design/02-data-model.md).
 
-The Prisma schema ([`packages/db`](../../../packages/db/README.md), ADR 0013) is built from this description, entity by entity; so far `User`, `Credential`, `RecoveryCode`, `Session`, `Invitation` and `AuditEvent` are implemented. Sensitive fields are encrypted at the application level (the `vault`), not only at the disk level. Data classes: **S** secret (vault only), **P** personal or sensitive (masked by default), **N** normal.
+The Prisma schema ([`packages/db`](../../../packages/db/README.md), ADR 0013) is built from this description, entity by entity; the schema now has 42 models. Not every entity below is a table: some are computed or use other models (a panel diff is computed on demand, baseline results use other models), so read `packages/db/prisma/schema.prisma` for what is stored. Sensitive fields are encrypted at the application level (the `vault`), not only at the disk level. Data classes: **S** secret (vault only), **P** personal or sensitive (masked by default), **N** normal.
 
 ## 1. Access and audit
 | Entity | Fields | Class |

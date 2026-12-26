@@ -2,7 +2,7 @@
 
 > English translation of the [Russian design document](../../ru/design/00-index.md).
 
-Status: **plan**, no code yet. Tagline: "Swellwright: deployment and operations for Remnawave nodes". The project is **unofficial**, is not part of Remnawave, and does not claim any affiliation with it.
+Status: **design**, written before the code. Phases 1–3 are largely built, phase 4 is in progress and the rest is not started; see [project status](../project-status.md) for what exists. This document describes the target, not the implementation. Tagline: "Swellwright: deployment and operations for Remnawave nodes". The project is **unofficial**, is not part of Remnawave, and does not claim any affiliation with it.
 
 ## 1. Purpose
 A single web console and API for the whole lifecycle of a Remnawave fleet: servers (inventory, SSH, terminal), deployment and maintenance of nodes, DNS, certificates, panel objects (profiles, hosts, squads, templates, hops), updates, security, backups, monitoring, and probes from different networks. This covers everything administrators usually do with scattered scripts (deploying, renaming, and replacing nodes, editing DNS, rolling out subscription templates), and the things scripts handle poorly: resuming after a failure, schedules, drift control, monitoring, a terminal, and a role model.

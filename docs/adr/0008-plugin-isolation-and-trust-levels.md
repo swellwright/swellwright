@@ -1,6 +1,6 @@
 # ADR 0008: Plugin isolation and trust levels
 
-Status: accepted
+Status: accepted; the process and sidecar mechanics are refined by [ADR 0028](0028-running-plugins-in-a-restricted-process.md) and [ADR 0031](0031-sidecar-containers.md), and the loop that runs inside the API process by [ADR 0048](0048-engine-core.md), so plugins do not run in a separate worker today
 
 ## Context
 Plugins are third-party code that may receive secrets. ADR 0003 decided that everything specific is a plugin; this record fixes how plugins are isolated.

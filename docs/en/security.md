@@ -2,6 +2,8 @@
 
 Swellwright holds the keys to a whole fleet, so it is the most valuable target in it. The goal: compromise of any single part (a node, the panel, a container, a dependency, a browser) does not reveal everything else.
 
+> **Target design, partly built.** This page describes the intended security model. Not built yet: WebAuthn passkeys, OIDC, Shamir shares of the recovery key, an SSH certificate authority, the web terminal and its recording, SBOM and image scanning, the node safety timer and cosign signatures. Where the code differs: the key-encryption key is random and wrapped by the passphrase and a recovery key, not derived from the passphrase ([ADR 0018](../adr/0018-the-vault-key-hierarchy-and-its-first-slice.md)); cross-site protection is an `Origin` check plus `SameSite` cookies, not CSRF tokens; the content security policy allows inline styles (`style-src 'self' 'unsafe-inline'`); wrong passwords throttle a source and an account instead of locking it ([ADR 0049](../adr/0049-soft-lockout-and-the-credential-epoch.md)); decrypted values are handled in the API process, because the engine loop runs there ([ADR 0048](../adr/0048-engine-core.md)). What is implemented is recorded in [project status](project-status.md) and the ADRs.
+
 ## Threat model (summary)
 
 | Asset | Threat | Main controls |

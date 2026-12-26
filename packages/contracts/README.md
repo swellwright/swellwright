@@ -1,6 +1,6 @@
 # packages/contracts
 
-For the full implemented scope through API 0.31.0, see [current project status](../../docs/en/project-status.md).
+For the full implemented scope through API 0.34.0, see [current project status](../../docs/en/project-status.md).
 The introductory list below covers the foundation; the route registry is authoritative for current endpoints.
 
 Zod schemas shared by API, UI, CLI and SDK; the source of the OpenAPI document.
