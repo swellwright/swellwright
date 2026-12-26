@@ -49,7 +49,10 @@ or acceptance of phase 4.
    in the API process because the vault key lives there). [ADR 0054](../adr/0054-m4-policy-admission-and-recovery.md)
    records the accepted design for policies P-001 through P-016, action admission,
    recovery after an uncertain effect, and rollback limits. Enforcement and acceptance
-   tests are still pending. Follow-ups also include operator access to `panel:console`,
+   tests are still pending. [ADR 0057](../adr/0057-m4a-one-reversible-lab-action.md)
+   (accepted on 2026-12-26) narrows the first proof of them to one reversible action on
+   one disposable lab target; only its contract types and fixtures exist, with no route,
+   policy, step, emulator, table or screen. Follow-ups also include operator access to `panel:console`,
    restricted SSH admin keys, snapshot
    retention and how a separate worker process would get secrets. Built so far: the pure
    core in `packages/engine`: the state tables of a run and of a step (the run diagram in
