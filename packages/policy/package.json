@@ -2,7 +2,7 @@
   "name": "@swellwright/policy",
   "version": "0.0.0",
   "private": true,
-  "description": "Policy rules and their evaluation",
+  "description": "Policy rules and their evaluation: pure functions, no I/O. The admission policy of the M4a action (ADR 0057)",
   "license": "AGPL-3.0-only",
   "type": "module",
   "exports": {
@@ -12,10 +12,18 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.test.*"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test \"dist/**/*.test.js\""
+  },
+  "dependencies": {
+    "@swellwright/contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6"
   }
 }

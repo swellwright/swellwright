@@ -80,10 +80,13 @@ M4 are unchanged.
 
 The first step is defined by [ADR 0057](../adr/0057-m4a-one-reversible-lab-action.md)
 (accepted on 2026-12-26): one reversible action on one disposable lab target. Its contract
-types and fixtures exist, and so do its records: one migration of append-only tables with
-the slot guard, and an internal store (in memory and over PostgreSQL) that no route, job or
-workflow calls yet. There is no route, policy, step, emulator or screen, and no action has
-been run.
+types and fixtures exist, and so do, unconnected to any route or job, the pure admission
+policy (`packages/policy`), the versioned steps and workflows with a narrow receiver port
+whose default mode is `disabled`, an in-memory receiver emulator with fault injection
+(`packages/steps`), and the records: one migration of append-only tables with the slot guard
+and an internal store (in memory and over PostgreSQL) that the steps do not use yet. There is
+no route, screen or real receiver, no action has been run and no host was contacted: the
+emulator proves nothing about a server, its clock or a restore.
 
 The M4 rollback criterion ("restores the pre-run snapshot") is read as
 [ADR 0054](../adr/0054-m4-policy-admission-and-recovery.md) defines it: restore only the
@@ -95,8 +98,9 @@ After a database restore, writes stay disabled until a person has checked the re
 manual check does not remove uncertainty about external effects already sent.
 
 Phases 5–10 (DNS and certificates, fleet operations, Remnawave write features, probes,
-terminal and hardening, release) are not started. `apps/worker`, `apps/cli`,
-`apps/probe-agent`, `packages/policy` and `packages/steps` are skeletons. See the
+terminal and hardening, release) are not started. `apps/worker`, `apps/cli` and
+`apps/probe-agent` are skeletons; `packages/policy` and `packages/steps` hold only the M4a
+pieces above. See the
 [roadmap](roadmap.md).
 
 ## Other notes
