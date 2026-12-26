@@ -2,4 +2,4 @@
 
 Versioned node-side artifacts: installer, node engine, baseline checks.
 
-Status: planned, no code yet. See `docs/en/` for the design.
+Status: empty placeholder, superseded by the `artifacts/` directory with hashed files (ADR 0036). The installer is built there; the node engine is planned.

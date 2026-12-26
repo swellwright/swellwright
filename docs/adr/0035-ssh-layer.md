@@ -48,3 +48,6 @@ The package ships an in-process SSH server built on the server half of `ssh2` (`
 
 ## Consequences
 The rest of the system gets one typed, secret-safe way to run things on a node, and the engine can re-attach to a step after a worker restart with nothing but the step id and the byte offsets. The wrapper scripts are code that runs on every managed server, so they are plain POSIX sh, small, and covered by tests on a real shell and a real sshd. The price is a dependency with a slow release rhythm, and the limits listed above.
+
+## Note on current test coverage (2026-12-26)
+The real-sshd fixture (packages/ssh/test/sshd/) now runs Ubuntu 26.04. Ubuntu 24.04, the OS this record names, is not covered by that suite. This note does not change the decision above.

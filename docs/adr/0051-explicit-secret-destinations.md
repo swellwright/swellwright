@@ -1,6 +1,7 @@
 # ADR 0051: Explicit destinations for stored credentials
 
-Status: draft
+Status: accepted and implemented (merged in PR #85 with its migration and the `ServerSecretDestination` model; the
+text below keeps the wording of the original proposal)
 
 ## Context
 
