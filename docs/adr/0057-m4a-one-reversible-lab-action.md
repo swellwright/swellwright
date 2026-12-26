@@ -9,7 +9,7 @@ describes what the slices listed under "Delivery" must build and prove; none of 
 
 Note (2026-12-26): a prepared receiver (helper, private directory, ledger) is a precondition of this marker protocol, not
 a prerequisite imposed on the user, and a test on a host where it was installed by hand is not acceptance of a clean
-host. How a clean host is enrolled from an address, `root` and a password is proposed in
+host. How a clean host is enrolled from an address, `root` and a password is decided in
 [ADR 0058](0058-first-enrollment-of-a-clean-host.md); nothing in this ADR depends on it being accepted.
 
 ## Context
