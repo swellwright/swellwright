@@ -67,6 +67,7 @@ export const M4A_GENERIC_ENTRIES = [
   'recordEvidence',
   'recordOutcome',
   'resolveNoEffect',
+  'recordObservation',
   'registerRun',
   'setRun',
 ] as const;

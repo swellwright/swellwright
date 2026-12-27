@@ -342,16 +342,22 @@ const EXPECTED_EFFECT: Readonly<Record<M4aDirection, M4aEffect>> = {
 };
 
 /**
- * What the receiver's answer to this call says about the attempt. A refusal or a terminal answer is final only when it
- * names this attempt and this envelope, and a terminal one the effect the attempt was for; anything else is unknown.
+ * What a receiver's answer to a dispatch says about the attempt of `binding`, the one rule that the step and the recovery
+ * of an executor share (ADR 0057, "What a receiver answer proves"). Pure: it reads nothing but its arguments. `null` is a
+ * send whose answer could not be read: unknown. A refusal or a terminal answer is final only when it names this attempt and
+ * this envelope (a refusal only with its place in the receiver order), and a terminal one the effect of `direction`;
+ * anything else, a rejected delivery included, is unknown.
  */
-function attemptResult(
-  answer: M4aDispatchResult,
+export function classifyM4aAnswer(
+  answer: M4aDispatchResult | null,
   binding: M4aPlan['binding'],
   direction: M4aDirection,
 ): M4aAttemptResult {
+  if (answer === null) {
+    return { kind: 'unknown', uncertainty: 'admission' };
+  }
   if (answer.kind === 'unknown') {
-    return answer;
+    return { kind: 'unknown', uncertainty: answer.uncertainty };
   }
   if (answer.kind === 'rejected') {
     // One delivery was not taken; the attempt is not closed by that.
@@ -367,13 +373,14 @@ function attemptResult(
       // have had no effect (the store keeps its guard; the attempt is lost).
       return { kind: 'unknown', uncertainty: 'admission' };
     }
-    return { kind: 'refused', refusal, replayed, receiverSeq };
+    // A copy: what the caller does to its answer afterwards is not in the result.
+    return { kind: 'refused', refusal: structuredClone(refusal), replayed, receiverSeq };
   }
   if (answer.effect !== EXPECTED_EFFECT[direction]) {
     return { kind: 'unknown', uncertainty: 'effect' };
   }
   const { effect, admission, replayed } = answer;
-  return { kind: 'terminal', effect, admission, replayed };
+  return { kind: 'terminal', effect, admission: { ...admission }, replayed };
 }
 
 /** The claim the receiver is given. `null` when the fact is not a granted decision (the policy refused it already). */
@@ -519,10 +526,7 @@ async function dispatch(
     const parsed = M4aDispatchResultSchema.safeParse(raw);
     // An answer that cannot be read proves nothing about what happened.
     answer = parsed.success ? parsed.data : null;
-    result =
-      answer === null
-        ? { kind: 'unknown', uncertainty: 'admission' }
-        : attemptResult(answer, plan.binding, direction);
+    result = classifyM4aAnswer(answer, plan.binding, direction);
   } catch {
     answer = null;
     result = { kind: 'unknown', uncertainty: 'send' };

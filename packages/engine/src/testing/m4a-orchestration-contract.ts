@@ -22,6 +22,7 @@ import {
 
 import { serverResource } from '../locks.js';
 import type { M4aStoreHooks } from '../m4a/memory-store.js';
+import { m4aIssueObservation } from '../m4a/observation-seal.js';
 import {
   M4A_LOST_WAITING,
   M4aAuthorityError,
@@ -40,6 +41,7 @@ import {
   M4aRefusedError,
   type M4aActorRef,
   type M4aExecutionRecords,
+  type NewM4aObservation,
   type NewM4aOutcome,
 } from '../m4a/records.js';
 import { M4aGenericEntryError } from '../m4a/workflow.js';
@@ -421,18 +423,14 @@ const terminalOf = (n: number) =>
     envelopeHash: m4aBoundPlan(n).plan.binding.envelopeHash,
   });
 
-/** The executor's steps after the send: the terminal answer checkpointed with the send, the verification observed. */
-async function checkpointed(t: Suite, n: number, claim: Claim, at = T0 + 4 * MIN) {
-  const terminal = terminalOf(n);
-  t.clock.time = at;
-  await t.runs.beginStep(claim, 0, { now: at });
-  await t.runs.checkpointStep(claim, 0, {
-    now: at,
-    output: { answer: terminal as unknown as JsonValue },
-    undo: [],
-  });
+/** The look that verifies the create of the n-th run at `at`, as the receiver adapter makes it from the live answer. */
+function verifiedLook(
+  n: number,
+  at: number,
+  extra: Partial<NewM4aObservation> = {},
+): NewM4aObservation {
   const ids = m4aIds(n);
-  const observation = await t.store.recordObservation({
+  return {
     observationId: m4aTestId(n * 0x100 + 0x41),
     runId: ids.run,
     attemptId: ids.attempt,
@@ -447,6 +445,26 @@ async function checkpointed(t: Suite, n: number, claim: Claim, at = T0 + 4 * MIN
     unrelatedEntries: 'unchanged',
     noLateWriter: 'proven',
     ledger: 'consistent',
+    ...extra,
+  };
+}
+
+/** The executor's steps after the send: the terminal answer checkpointed with the send, the verification observed. */
+async function checkpointed(t: Suite, n: number, claim: Claim, at = T0 + 4 * MIN) {
+  const terminal = terminalOf(n);
+  t.clock.time = at;
+  await t.runs.beginStep(claim, 0, { now: at });
+  await t.runs.checkpointStep(claim, 0, {
+    now: at,
+    output: { answer: terminal as unknown as JsonValue },
+    undo: [],
+  });
+  const ids = m4aIds(n);
+  // The one product writer of an observation: sealed as the receiver adapter seals what the receiver answered, and under
+  // the live hold of the run.
+  const observation = await t.store.recordHeldObservation({
+    claim,
+    observation: m4aIssueObservation(verifiedLook(n, at)),
   });
   await t.runs.beginStep(claim, 1, { now: at });
   await t.runs.checkpointStep(claim, 1, {
@@ -1380,6 +1398,179 @@ export function runM4aOrchestrationContract(
         assert.equal(cancelled.kind, 'cancelled');
         assert.equal(cancelled.run.state, 'cancelled');
         assert.equal(await t.store.getAttempt(r.ids.attempt), null);
+      });
+    });
+
+    describe('what a holder reads and observes (slice 4b)', () => {
+      it('writes only an observation the trusted receiver adapter sealed, field for field', async () => {
+        await withSuite(make, {}, async (t) => {
+          const { ids, claim } = await sent(t, 40);
+          t.clock.time = T0 + 4 * MIN;
+          const look = verifiedLook(40, T0 + 4 * MIN);
+          const sealed = m4aIssueObservation(look);
+          const forged: unknown[] = [
+            // No seal at all: findings a caller made up, the ones a step checkpoint could carry.
+            look,
+            { ...look, seal: '0'.repeat(64) },
+            // The seal of the adapter over other findings: a proof of no late writer it never saw.
+            { ...sealed, noLateWriter: 'not_proven' },
+            {
+              ...m4aIssueObservation({ ...look, noLateWriter: 'not_proven' }),
+              noLateWriter: 'proven',
+            },
+            { ...m4aIssueObservation({ ...look, ledger: 'missing' }), ledger: 'consistent' },
+            { ...sealed, observedAt: T0 + 4 * MIN - 1 },
+            // A field more, or one fewer, than the adapter sealed.
+            { ...sealed, extra: true },
+            Object.fromEntries(Object.entries(sealed).filter(([key]) => key !== 'ledger')),
+            null,
+            'sealed',
+          ];
+          for (const observation of forged) {
+            await assert.rejects(
+              t.store.recordHeldObservation({ claim, observation: observation as never }),
+              InvalidDataError,
+              JSON.stringify(observation),
+            );
+          }
+          assert.deepEqual(await t.store.listObservations(ids.run), []);
+          // The product surface has no writer of an observation with the findings a caller gives.
+          const raw = (t.store as unknown as Record<string, unknown>)['recordObservation'];
+          if (typeof raw === 'function') {
+            await assert.rejects(
+              (raw as (input: unknown) => Promise<unknown>).call(t.store, look),
+              genericEntry,
+            );
+          }
+          assert.deepEqual(await t.store.listObservations(ids.run), []);
+          // What the adapter sealed is written once; the same again is a replay of that record, never dated again.
+          const first = await t.store.recordHeldObservation({ claim, observation: sealed });
+          assert.equal(first.replayed, false);
+          assert.equal(first.record.noLateWriter, 'proven');
+          t.clock.time = T0 + 4 * MIN + 5;
+          const again = await t.store.recordHeldObservation({ claim, observation: sealed });
+          assert.deepEqual(again, { record: first.record, replayed: true });
+          // Another look under the same ID is not a replay.
+          await assert.rejects(
+            t.store.recordHeldObservation({
+              claim,
+              observation: m4aIssueObservation({ ...look, observedAt: T0 + 4 * MIN + 1 }),
+            }),
+            StateConflictError,
+          );
+          assert.equal((await t.store.listObservations(ids.run)).length, 1);
+        });
+      });
+
+      it('writes only the verification of the attempt of its own run, under its live hold', async () => {
+        await withSuite(make, {}, async (t) => {
+          const { ids, claim } = await sent(t, 41);
+          t.clock.time = T0 + 4 * MIN;
+          const at = T0 + 4 * MIN;
+          const other = m4aIds(42);
+          const refusedLooks: [Partial<NewM4aObservation>, string][] = [
+            [{ runId: other.run }, 'another run'],
+            [{ attemptId: null }, 'no attempt'],
+            [{ attemptId: other.attempt }, 'another attempt'],
+            [{ purpose: 'verify_rollback' }, 'the other direction'],
+            [{ purpose: 'inspect' }, 'a look in general'],
+            [{ purpose: 'reconcile' }, 'a reconcile'],
+            [{ targetEpoch: 4 }, 'another installation'],
+            [{ targetAlias: 'lab-two' }, 'another target'],
+            [{ observedAt: at + 1 }, 'a look after now'],
+          ];
+          for (const [extra, label] of refusedLooks) {
+            await assert.rejects(
+              t.store.recordHeldObservation({
+                claim,
+                observation: m4aIssueObservation(verifiedLook(41, at, extra)),
+              }),
+              InvalidDataError,
+              label,
+            );
+          }
+          const sealed = m4aIssueObservation(verifiedLook(41, at));
+          for (const stale of [
+            { ...claim, fence: claim.fence + 1 },
+            { ...claim, workerId: 'm4a-worker-b' },
+          ]) {
+            await assert.rejects(
+              t.store.recordHeldObservation({ claim: stale, observation: sealed }),
+              FenceLostError,
+            );
+          }
+          // At the exact deadline of the lease the hold has run out, whatever the look says.
+          t.clock.time = T0 + 3 * MIN + LEASE;
+          await assert.rejects(
+            t.store.recordHeldObservation({ claim, observation: sealed }),
+            FenceLostError,
+          );
+          assert.deepEqual(await t.store.listObservations(ids.run), []);
+        });
+      });
+
+      it('reads the run, its records, the guard and the latest look at the physical slot together, for its holder only', async () => {
+        await withSuite(make, {}, async (t) => {
+          await approved(t, 43);
+          const claim = await claimed(t, T0 + 3 * MIN);
+          t.clock.time = T0 + 3 * MIN;
+          const before = await t.store.readExecution({ claim });
+          assert.equal(before.now, T0 + 3 * MIN);
+          assert.equal(before.run.id, m4aIds(43).run);
+          assert.equal(before.request.attemptId, m4aIds(43).attempt);
+          assert.equal(before.decision?.decision, 'approved');
+          assert.equal(before.revocation, null);
+          assert.equal(before.attempt, null);
+          assert.equal(before.slotObservation, null);
+          assert.equal(before.slotObservationCurrent, true);
+          await t.store.reserveForExecution({ claim, actor: OWNER });
+          t.clock.time = T0 + 3 * MIN + 1;
+          const reserved = await t.store.readExecution({ claim });
+          assert.ok(reserved.attempt !== null);
+          assert.equal(reserved.attempt.attemptId, m4aIds(43).attempt);
+          assert.equal(reserved.attempt.dispatch, null);
+          assert.equal(reserved.slotHead?.attemptId, m4aIds(43).attempt);
+          // Not the holder: a stale fence, another worker, the exact deadline of the lease.
+          for (const stale of [
+            { ...claim, fence: claim.fence + 1 },
+            { ...claim, workerId: 'm4a-worker-b' },
+          ]) {
+            await assert.rejects(t.store.readExecution({ claim: stale }), FenceLostError);
+          }
+          t.clock.time = T0 + 3 * MIN + LEASE;
+          await assert.rejects(t.store.readExecution({ claim }), FenceLostError);
+        });
+      });
+
+      it('reads the latest look at the physical slot whatever run made it', async () => {
+        await withSuite(make, {}, async (t) => {
+          const { ids: source, claim, sendToken } = await sent(t, 44);
+          const { terminal, succeeded } = await checkpointed(t, 44, claim);
+          const [look] = await t.store.listObservations(source.run);
+          assert.ok(look !== undefined);
+          const mine = await t.store.readExecution({ claim });
+          assert.deepEqual(mine.slotObservation, look);
+          assert.equal(mine.slotObservationCurrent, true);
+          await recorded(t, 44, claim, sendToken, terminal as unknown as JsonValue);
+          t.clock.time = T0 + 5 * MIN;
+          await t.store.settle({ claim, outcome: succeeded, sendToken });
+          // The rollback of that create is another run on the same physical slot: its holder reads the look of the create.
+          const r = await requested(t, 45, 'rollback', source.attempt, T0 + 5 * MIN + 1);
+          t.clock.time = T0 + 6 * MIN;
+          await t.store.decide({
+            runId: r.ids.run,
+            request: approval(45, r.plan.planHash, r.plan.binding.envelopeHash),
+            authority: m4aAuthorityFor('approve', r.ids.run),
+          });
+          const rollbackClaim = await claimed(t, T0 + 7 * MIN);
+          assert.equal(rollbackClaim.runId, r.ids.run);
+          const theirs = await t.store.readExecution({ claim: rollbackClaim });
+          assert.equal(theirs.request.runId, r.ids.run);
+          assert.deepEqual(theirs.slotObservation, look);
+          assert.equal(theirs.attempt, null);
+          // The holder of the create has let go: it reads nothing any more.
+          await assert.rejects(t.store.readExecution({ claim }), FenceLostError);
+        });
       });
     });
   });

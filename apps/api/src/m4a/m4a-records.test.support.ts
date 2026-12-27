@@ -1,12 +1,14 @@
 // Test support only: the record-only store of PR 3 over PostgreSQL, which the shared record suite
 // (`runM4aStoreContract`) drives. Its writers (a request, a decision, a reservation, an outcome, a resolution, the
-// revocation records, evidence) leave the run behind, so nothing in the product may construct it (ADR 0057, slice 4a):
+// revocation records, evidence, and an observation with the findings the caller gives: slice 4b) leave the run or the
+// trusted receiver adapter behind, so nothing in the product may construct it (ADR 0057, slice 4a):
 // the product reaches only `PrismaM4aRecords` and the orchestration. A test asserts that no product module imports this.
 
 import {
   m4aAssertId,
   m4aRecordDecision,
   m4aRecordEvidence,
+  m4aRecordObservation,
   m4aRecordOutcome,
   m4aRecordRequest,
   m4aRecordRevocationEffect,
@@ -17,12 +19,14 @@ import {
   type M4aAttemptRecord,
   type M4aDecisionRecord,
   type M4aEvidenceRecord,
+  type M4aObservationRecord,
   type M4aRequestRecord,
   type M4aRevocationRecord,
   type M4aStore,
   type M4aWrite,
   type NewM4aDecision,
   type NewM4aEvidence,
+  type NewM4aObservation,
   type NewM4aOutcome,
   type NewM4aRequest,
   type NewM4aReservation,
@@ -92,6 +96,15 @@ export class PrismaM4aStore extends PrismaM4aRecords implements M4aStore {
     const input = m4aSnapshot(given);
     return this.write('recordOutcome', { runId: null, attemptId: input.attemptId }, (u) =>
       m4aRecordOutcome(u, input),
+    );
+  }
+
+  recordObservation(given: NewM4aObservation): Promise<M4aWrite<M4aObservationRecord>> {
+    const input = m4aSnapshot(given);
+    return this.write(
+      'recordObservation',
+      { runId: input.runId, attemptId: input.attemptId },
+      (u) => m4aRecordObservation(u, input),
     );
   }
 

@@ -638,13 +638,20 @@ export interface M4aStore extends M4aExecutionRecords {
   recordEvidence(input: NewM4aEvidence): Promise<M4aWrite<M4aEvidenceRecord>>;
   recordOutcome(input: NewM4aOutcome): Promise<M4aWrite<M4aAttemptRecord>>;
   resolveNoEffect(input: NewM4aResolution): Promise<M4aWrite<M4aAttemptRecord>>;
+  /**
+   * An observation with the findings the caller gives. Record-only (slice 4b): what an observation says about a late
+   * writer and the ledger may come only from the trusted receiver adapter, so the product writes observations only
+   * through the orchestration's `recordHeldObservation`, sealed by that adapter and under a live hold.
+   */
+  recordObservation(input: NewM4aObservation): Promise<M4aWrite<M4aObservationRecord>>;
 }
 
 /**
- * What a store that the product reaches gives besides the M4a transactions (slice 4a): the reads, the send's own commits
- * and the observations. None of them moves a run or its guard, so none of them is a way around the orchestration. The
- * record writers that would leave the run behind (`M4aStore`: a request, a decision, a reservation, an outcome, a
- * resolution, the revocation records, evidence) are the record-only stores' of the tests alone.
+ * What a store that the product reaches gives besides the M4a transactions (slice 4a): the reads and the send's own
+ * commits. None of them moves a run or its guard, so none of them is a way around the orchestration. The record writers
+ * that would leave the run behind (`M4aStore`: a request, a decision, a reservation, an outcome, a resolution, the
+ * revocation records, evidence) are the record-only stores' of the tests alone, and so is the writer of an observation
+ * with findings the caller gives (slice 4b).
  */
 export interface M4aExecutionRecords extends M4aRecordReads {
   /** The one compare-and-set from reserved to dispatched (see `M4aDispatchClaim`). */
@@ -653,7 +660,6 @@ export interface M4aExecutionRecords extends M4aRecordReads {
   abandonDispatch(input: M4aDispatchClaimRequest): Promise<M4aDispatchAbandon>;
   /** The winner's record of its send, once (see `M4aSendResultRecord`, `M4aSendResultWrite`). */
   recordSendResult(input: NewM4aSendResult): Promise<M4aSendResultWrite>;
-  recordObservation(input: NewM4aObservation): Promise<M4aWrite<M4aObservationRecord>>;
 }
 
 export interface M4aRecordReads {

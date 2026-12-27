@@ -27,6 +27,7 @@ import {
   type M4aOrchestrationUnderTest,
   type M4aTestSessions,
 } from '@swellwright/engine/testing';
+import { m4aIssueObservation } from '@swellwright/engine/m4a-observation-issuer';
 import type { M4aPlanningFactsSource } from '@swellwright/steps';
 
 import { AuditService, type AuditInput, type AuditWriter } from '../audit/audit.service.js';
@@ -41,6 +42,7 @@ import {
   createPrismaM4aOrchestration,
   type PrismaM4aOrchestrationOptions,
 } from './prisma-m4a-orchestration.js';
+import { M4A_SLOT_LOCK_NAMESPACE, m4aSlotLockName } from './prisma-m4a-store.js';
 
 const skip = databaseUrl === undefined ? 'no PostgreSQL test database is configured' : false;
 /** The development stand serialises everything on one connection: no second connection, no race. */
@@ -451,6 +453,59 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
       assert.equal(run.fence, claim.fence);
     });
   });
+
+  it('refuses a held observation and a holder read whose lease ran out while they waited for the slot', async () => {
+    await withTwo(async (a, b, clock) => {
+      const { ids, plan } = await request(a.store, 51);
+      clock.time = T0 + MIN;
+      await a.store.decide(approve(51, plan.binding.envelopeHash, plan.planHash));
+      clock.time = T0 + 2 * MIN;
+      const claim = await claimed(a.store, a.runs, T0 + 2 * MIN);
+      assert.equal((await a.store.reserveForExecution({ claim, actor: OWNER })).kind, 'reserved');
+      const until = T0 + 2 * MIN + LEASE;
+      const request51 = await a.store.getRequest(ids.run);
+      assert.ok(request51 !== null);
+      const observation = m4aIssueObservation({
+        observationId: m4aIds(51).decisionKey,
+        runId: ids.run,
+        attemptId: ids.attempt,
+        purpose: 'verify_apply',
+        observedAt: T0 + 2 * MIN + 1,
+        targetAlias: plan.targetAlias,
+        targetEpoch: request51.targetEpoch,
+        accessRevision: 4,
+        destinationRevision: 7,
+        slot: 'present_owned',
+        ownerAttemptId: ids.attempt,
+        unrelatedEntries: 'unchanged',
+        noLateWriter: 'proven',
+        ledger: 'consistent',
+      });
+      const slotLock = m4aSlotLockName(request51.targetEpoch, request51.slot);
+      let write: Promise<unknown> = Promise.resolve(null);
+      let read: Promise<unknown> = Promise.resolve(null);
+      // Another transaction holds the slot (as any look at it does). Both start with their lease live and wait; the lease
+      // runs out meanwhile, and the time they decide at is the one read after the wait.
+      await b.database.client.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(${M4A_SLOT_LOCK_NAMESPACE}::int, hashtext(${slotLock}))`;
+        clock.time = until - 1;
+        write = a.store.recordHeldObservation({ claim, observation }).then(
+          () => 'written',
+          (error: unknown) => error,
+        );
+        await blockedBy(tx);
+        read = b.store.readExecution({ claim }).then(
+          () => 'read',
+          (error: unknown) => error,
+        );
+        clock.time = until;
+      }, HOLDING);
+      for (const value of [await write, await read]) {
+        assert.ok(value instanceof FenceLostError, String(value));
+      }
+      assert.deepEqual(await a.store.listObservations(ids.run), []);
+    });
+  });
 });
 
 const WRITERS = [
@@ -462,6 +517,8 @@ const WRITERS = [
   'recordEvidence',
   'recordOutcome',
   'resolveNoEffect',
+  // An observation with the findings a caller gives: only `recordHeldObservation`, sealed by the receiver adapter.
+  'recordObservation',
   'registerRun',
   'setRun',
 ] as const;

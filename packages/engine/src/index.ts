@@ -244,6 +244,8 @@ export {
   type M4aRunRow,
   type M4aUnit,
 } from './m4a/operations.js';
+// The type of a sealed observation only: its issuer is the separate entry `@swellwright/engine/m4a-observation-issuer`.
+export type { M4aSealedObservation } from './m4a/observation-seal.js';
 export {
   MemoryM4aOrchestrationStore,
   MemoryM4aStore,
@@ -265,9 +267,14 @@ export {
   m4aClaimNext,
   m4aDecide,
   m4aOneTime,
+  m4aReadExecution,
+  m4aRecordHeldObservation,
   m4aRequestRun,
   m4aReserveForExecution,
   m4aSettle,
+  type M4aExecutionRead,
+  type M4aExecutionReadInput,
+  type M4aHeldObservationInput,
   type M4aAuthority,
   type M4aAuthorityOperation,
   type M4aAuthorityRefusal,

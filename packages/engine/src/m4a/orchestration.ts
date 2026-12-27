@@ -18,7 +18,11 @@
 //     lease and resource locks, and (only through `recordOutcome`) the release of the guard. After a claim of the send an
 //     outcome stands only on what the winner of that claim recorded (`M4aSendResultRecord`);
 //   - `m4aCancel`: the request of a person; it ends the run at once only while nothing was or can be sent (no attempt, or
-//     an attempt whose send it closes atomically with an abandonment), and is only a request once a send was possible.
+//     an attempt whose send it closes atomically with an abandonment), and is only a request once a send was possible;
+//   - `m4aReadExecution` (slice 4b): under a live claim, the one consistent read of the run, its records, the guard of the
+//     slot and the latest look at it, from which the API builds what a step is about to send on; it writes nothing;
+//   - `m4aRecordHeldObservation` (slice 4b): under a live claim, the one product writer of an observation, which takes
+//     only an observation that the trusted receiver adapter sealed (`observation-seal.ts`).
 //
 // A person's transaction (a request, a decision, a cancel) carries an `M4aAuthority`, which it checks again inside the
 // transaction against the session rows (`M4aRunUnit.session`), replays included: the session is live and of an active
@@ -74,19 +78,25 @@ import {
   m4aRequestReplay,
   m4aSnapshot,
   recordDecision,
+  recordObservation,
   recordOutcome,
   recordRequest,
   reserve,
   stageDispatch,
   type M4aUnit,
 } from './operations.js';
+import { m4aUnsealObservation, type M4aSealedObservation } from './observation-seal.js';
 import {
   M4aRefusedError,
   type M4aActorRef,
   type M4aAttemptRecord,
   type M4aDecisionRecord,
+  type M4aObservationRecord,
   type M4aRequestContext,
   type M4aRequestRecord,
+  type M4aRevocationRecord,
+  type M4aSlotHead,
+  type M4aWrite,
   type NewM4aOutcome,
 } from './records.js';
 import { m4aDirectionOf } from './workflow.js';
@@ -470,6 +480,46 @@ export type M4aCancelResult =
   /** A send was possible, or nobody holds the run live: the cancel is a request, kept on the run and in its events. */
   | { readonly kind: 'requested'; readonly run: RunRecord };
 
+export interface M4aExecutionReadInput {
+  /** The live hold of the run that reads (ADR 0048): a read for anybody else is refused (`FenceLostError`). */
+  readonly claim: Claim;
+}
+
+/**
+ * What the holder of an M4a run reads in one transaction, under the locks of the run, its slot and its resources and at
+ * the store's clock read after them (slice 4b): the run, its request, the decision and a revocation of its approval, the
+ * attempt, the head of the chain of guards of the physical slot, and the latest look at that slot in any run. Nothing
+ * of it is read apart from the rest, so no fact of it is older or newer than another.
+ */
+export interface M4aExecutionRead {
+  /** The store's clock, read once after the locks: the time every fact here holds at. */
+  readonly now: number;
+  readonly run: RunRecord;
+  readonly request: M4aRequestRecord;
+  readonly decision: M4aDecisionRecord | null;
+  readonly revocation: M4aRevocationRecord | null;
+  /** Null while nothing is reserved for the run. */
+  readonly attempt: M4aAttemptRecord | null;
+  readonly slotHead: M4aSlotHead | null;
+  /** The look at the physical slot `(targetEpoch, slot)` with the highest place among its looks, in any run; or null. */
+  readonly slotObservation: M4aObservationRecord | null;
+  /**
+   * Whether that look is the current one: no other look at the slot was made at or after it (`newerObservation`). False
+   * when the looks disagree on their order; true when there is none.
+   */
+  readonly slotObservationCurrent: boolean;
+}
+
+export interface M4aHeldObservationInput {
+  /** The live hold of the run the observation is of. */
+  readonly claim: Claim;
+  /**
+   * The observation as the trusted receiver adapter made it from the live answer of one look, with its seal
+   * (`@swellwright/engine/m4a-observation-issuer`): anything else is refused before a lock is taken.
+   */
+  readonly observation: M4aSealedObservation;
+}
+
 /**
  * The transactions of the M4a orchestration, each one commit (see the head of `orchestration.ts`). A call that throws
  * something other than a refusal of the store has an unknown outcome (`M4aCommitUnknownError`): nothing it would have
@@ -482,6 +532,14 @@ export interface M4aOrchestrationStore {
   reserveForExecution(input: M4aReserveInput): Promise<M4aReservation>;
   settle(input: M4aSettleInput): Promise<M4aSettleWrite>;
   cancel(input: M4aCancelInput): Promise<M4aCancelResult>;
+  /** The holder's one consistent read of what its executor decides on (see `M4aExecutionRead`). Writes nothing. */
+  readExecution(input: M4aExecutionReadInput): Promise<M4aExecutionRead>;
+  /**
+   * The one product writer of an observation (slice 4b): under a live hold, with its locks, the seal of the trusted
+   * receiver adapter checked, and only the verification of the attempt of this run, of its target and in its direction;
+   * a repeat of the same observation is a replay (its record as it was written, never dated again).
+   */
+  recordHeldObservation(input: M4aHeldObservationInput): Promise<M4aWrite<M4aObservationRecord>>;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1204,6 +1262,83 @@ export async function m4aReserveForExecution(
       revoked,
     };
   }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// What a holder reads and observes (slice 4b).
+
+export async function m4aReadExecution(
+  u: M4aRunUnit,
+  given: M4aExecutionReadInput,
+): Promise<M4aExecutionRead> {
+  const input = m4aSnapshot(given);
+  assertClaim(input.claim);
+  const { claim } = input;
+  const { run, request, direction } = await lockAll(u, claim.runId);
+  const now = clock(u);
+  assertHolder(run, claim, direction, now);
+  await u.verifyLocks(run, claim);
+  const decision = await u.decision(run.id);
+  const revocation = await u.revocation(request.approvalId);
+  const attempt = await u.attempt(request.attemptId);
+  const slotHead = await u.slotHead(request.targetEpoch, request.slot);
+  // Under the lock of the slot, which every observation of it takes: no look appears between these two reads.
+  const last = await u.lastSlotSeq(request.targetEpoch, request.slot);
+  const slotObservation =
+    last === 0 ? null : await u.observationAt(request.targetEpoch, request.slot, last);
+  if (last !== 0 && slotObservation === null) {
+    throw new StateConflictError('The latest look at the slot is missing.');
+  }
+  // The latest by its place is the current one only when no other look was made at or after it (a late record of an
+  // older look, or two looks in the same millisecond, leave the slot without a current look).
+  const slotObservationCurrent =
+    slotObservation === null || !(await u.newerObservation(slotObservation, request.slot));
+  return {
+    now,
+    run,
+    request,
+    decision,
+    revocation,
+    attempt,
+    slotHead,
+    slotObservation,
+    slotObservationCurrent,
+  };
+}
+
+/** The purpose of an observation that verifies each direction. */
+const VERIFY_PURPOSE = { apply: 'verify_apply', rollback: 'verify_rollback' } as const;
+
+export async function m4aRecordHeldObservation(
+  u: M4aRunUnit,
+  given: M4aHeldObservationInput,
+): Promise<M4aWrite<M4aObservationRecord>> {
+  const input = m4aSnapshot(given);
+  assertClaim(input.claim);
+  const { claim } = input;
+  // Only what the trusted receiver adapter sealed, field for field: findings a caller made up are refused before a lock.
+  const observation = m4aUnsealObservation(input.observation);
+  if (observation.runId !== claim.runId) {
+    invalid('The observation is of another run than the hold.');
+  }
+  const { run, request, direction } = await lockAll(u, claim.runId);
+  const now = clock(u);
+  assertHolder(run, claim, direction, now);
+  await u.verifyLocks(run, claim);
+  if (
+    observation.targetEpoch !== request.targetEpoch ||
+    observation.targetAlias !== request.plan.targetAlias
+  ) {
+    invalid('The observation is of another target than the run.');
+  }
+  // Under a hold, only the verification of the attempt of the run, in its direction: the one look its executor makes.
+  if (
+    observation.attemptId !== request.attemptId ||
+    observation.purpose !== VERIFY_PURPOSE[direction]
+  ) {
+    invalid('The observation is not the verification of the attempt of this run.');
+  }
+  return recordObservation(u, observation);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

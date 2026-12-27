@@ -40,6 +40,7 @@ import {
   M4aObserveStepInputSchema,
   M4aRemoveStepInputSchema,
   M4aRollbackParamsSchema,
+  classifyM4aAnswer,
   m4aCreateStep,
   m4aObserveStep,
   m4aRemoveStep,
@@ -479,6 +480,79 @@ describe('the M4a steps', () => {
         JSON.stringify(result),
       );
     }
+  });
+
+  it('classify an answer with one pure rule, the same the step uses and a recovery will', () => {
+    const emulator = createM4aEmulator();
+    const create = envelope(emulator, 'apply', 0x570);
+    const undo = envelope(emulator, 'rollback', 0x580, {
+      rollbackOfAttemptId: create.binding.attemptId,
+    });
+    const admission = { admittedAt: '2026-12-26T10:00:00.000Z', receiverSeq: 3 };
+    const bound = (binding: M4aBinding) => ({
+      attemptId: binding.attemptId,
+      envelopeHash: binding.envelopeHash,
+    });
+    const refusedBy = m4aRefusal('policy', 'm4a_admission_refused', { reason: 'window_closed' });
+    const created = {
+      kind: 'terminal',
+      ...bound(create.binding),
+      effect: 'created',
+      admission,
+      replayed: false,
+    } as const;
+    // No readable answer, an unknown one, a rejected delivery: unknown, whatever the attempt.
+    assert.deepEqual(classifyM4aAnswer(null, create.binding, 'apply'), {
+      kind: 'unknown',
+      uncertainty: 'admission',
+    });
+    assert.deepEqual(
+      classifyM4aAnswer({ kind: 'unknown', uncertainty: 'effect' }, create.binding, 'apply'),
+      { kind: 'unknown', uncertainty: 'effect' },
+    );
+    assert.deepEqual(
+      classifyM4aAnswer({ kind: 'rejected', rejection: 'disabled' }, create.binding, 'apply'),
+      { kind: 'unknown', uncertainty: 'admission' },
+    );
+    // The terminal answer of the create is final for the create, and for nothing else: not for the remove of the same
+    // marker, not in the other direction.
+    assert.deepEqual(classifyM4aAnswer(created, create.binding, 'apply'), {
+      kind: 'terminal',
+      effect: 'created',
+      admission,
+      replayed: false,
+    });
+    assert.deepEqual(classifyM4aAnswer(created, undo.binding, 'rollback'), {
+      kind: 'unknown',
+      uncertainty: 'admission',
+    });
+    assert.deepEqual(classifyM4aAnswer(created, create.binding, 'rollback'), {
+      kind: 'unknown',
+      uncertainty: 'effect',
+    });
+    // A recorded refusal of this attempt and envelope is final; an unrecorded one is not.
+    const refused = {
+      kind: 'refused',
+      ...bound(undo.binding),
+      refusal: refusedBy,
+      replayed: true,
+      receiverSeq: 9,
+    } as const;
+    assert.deepEqual(classifyM4aAnswer(refused, undo.binding, 'rollback'), {
+      kind: 'refused',
+      refusal: refusedBy,
+      replayed: true,
+      receiverSeq: 9,
+    });
+    assert.deepEqual(
+      classifyM4aAnswer({ ...refused, receiverSeq: null }, undo.binding, 'rollback'),
+      { kind: 'unknown', uncertainty: 'admission' },
+    );
+    // What it returns is its own: changing the answer afterwards changes nothing it gave.
+    const answer = structuredClone(created) as { admission: { receiverSeq: number } };
+    const result = classifyM4aAnswer(answer as never, create.binding, 'apply');
+    answer.admission.receiverSeq = 99;
+    assert.equal(result.kind === 'terminal' && result.admission.receiverSeq, 3);
   });
 
   it('call it unknown when the store does not answer whether it closed the attempt', async () => {
