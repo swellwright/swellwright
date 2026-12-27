@@ -15,21 +15,22 @@
 // the admission's). They are what the look is made with and what is recorded; an installation that changed while the
 // receiver was asked makes the look `not_current`, and nothing is written.
 //
-// One observation ID names at most one stored record (the store enforces it). Before anything is asked the record of
-// that ID is read, of any run: one of this run, attempt and purpose is the answer (a replay), any other is a conflict.
-// Otherwise a fresh look is made, dated at its own ask time, and written under the hold it was made under. After a
-// write that fails (its answer lost, the hold gone, or a look made at the same time written first) the record is read
-// back by its ID the same way, or the failure is passed on: nothing sealed is kept for a later call, so no earlier
-// answer is ever written later or under another fence. The store's own check of the envelope hash against the request
-// under its lock refuses a look whose binding changed while the receiver was asked. A later call with the same ID makes
-// a new honest look of its own (a new look is not a re-dating). The claim and the request are copied when a call comes
+// Every call is one fresh look with an ID of its own, made here (random, never the caller's): every answered look is
+// recorded as itself, with its own place among the looks at the slot, so a newer look can never be folded into an
+// older one. It is written under the hold it was made under. After a write that fails, this call's own ID is read
+// back: the record is the answer only when it is exactly this look (its answer was lost); otherwise the failure is
+// passed on. Nothing is kept for a later call, so no answer is ever written later or under another fence. The store's
+// own check of the envelope hash against the request under its lock refuses a look whose binding changed while the
+// receiver was asked. `recorded` says only that this look is stored: it is no proof of a live hold or that the look is
+// still the latest (the outcome decides that under its locks). The claim and the request are copied when a call comes
 // in, before anything is awaited. Only the allowlist of `m4a-trusted-sources.test.ts` may name this factory or the
 // issuer of the seal.
 
 import { M4A_SLOT, type M4aObservationView } from '@swellwright/contracts';
 import {
   InvalidDataError,
-  StateConflictError,
+  canonicalJson,
+  uuidv7,
   type Claim,
   type M4aObservationRecord,
   type M4aOrchestrationStore,
@@ -66,20 +67,18 @@ export interface M4aEmulatorAdapterDeps {
   readonly clock: () => number;
 }
 
+/** What a verification is of: the attempt and the purpose. The ID of the look is the adapter's own. */
 export interface M4aVerifyRequest {
   readonly attemptId: string;
   readonly purpose: M4aVerifyPurpose;
-  /** The one ID of this observation, chosen by the caller before it asks, and used again after a lost answer. */
-  readonly observationId: string;
 }
 
 export type M4aVerification =
-  /** The observation is recorded (`replayed`: it was already, under this ID). */
-  | {
-      readonly kind: 'recorded';
-      readonly observation: M4aObservationRecord;
-      readonly replayed: boolean;
-    }
+  /**
+   * This call's look is recorded, under its own ID. Not a proof of a live hold or of freshness: only the outcome,
+   * under its locks, decides whether it is still the latest look at the slot.
+   */
+  | { readonly kind: 'recorded'; readonly observation: M4aObservationRecord }
   /** The receiver gave no finding this call (refused, unknown, or about something else): nothing was written. */
   | { readonly kind: 'not_observed'; readonly result: M4aObserveResult }
   /**
@@ -116,68 +115,41 @@ function factsOnly(facts: M4aSenderFacts): M4aSenderPort {
   };
 }
 
-const conflict = (): StateConflictError =>
-  new StateConflictError('The observation ID is used for another observation.');
+/** The stored record is exactly this look, field for field (the store's places aside). */
+const isThisLook = (look: NewM4aObservation, stored: M4aObservationRecord): boolean =>
+  canonicalJson({ ...look, eventSeq: 0, slotSeq: 0 }) ===
+  canonicalJson({ ...stored, eventSeq: 0, slotSeq: 0 });
 
 export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmulatorAdapter {
   // Bound once: what the caller does to its object of dependencies afterwards changes nothing here.
   const { receiver, facts: source, store, clock } = deps;
 
   /**
-   * What is stored under the ID of the request, of any run: one of this run, attempt and purpose is the answer (a
-   * replay), any other is a conflict; `null` when nothing is.
-   */
-  const storedFor = async (
-    claim: Claim,
-    request: M4aVerifyRequest,
-  ): Promise<M4aVerification | null> => {
-    const stored = await store.getObservation(request.observationId);
-    if (stored === null) {
-      return null;
-    }
-    if (
-      stored.runId !== claim.runId ||
-      stored.attemptId !== request.attemptId ||
-      stored.purpose !== request.purpose
-    ) {
-      throw conflict();
-    }
-    return { kind: 'recorded', observation: stored, replayed: true };
-  };
-
-  /**
-   * Writes one fresh look under the hold it was made under. When the write fails, whatever the failure, the record of
-   * the ID is read back: a stored one of this run, attempt and purpose is the answer (a lost answer, or a look made at
-   * the same time that was written first), and otherwise the failure is passed on. Nothing is kept for a later call.
+   * Writes the look of this call, under its own ID, under the hold it was made under. When the write fails, whatever
+   * the failure, that ID is read back: only this call's own write can be stored under it, and the record is the answer
+   * when it is exactly this look (its answer was lost). Otherwise the failure is passed on, and nothing is kept.
    */
   const record = async (
     claim: Claim,
-    request: M4aVerifyRequest,
     observation: NewM4aObservation,
     envelopeHash: string,
   ): Promise<M4aVerification> => {
-    let written: Awaited<ReturnType<typeof store.recordHeldObservation>>;
     try {
-      written = await store.recordHeldObservation({
+      const written = await store.recordHeldObservation({
         claim,
         observation: m4aIssueObservation({ ...observation, envelopeHash }),
       });
+      return { kind: 'recorded', observation: written.record };
     } catch (error) {
-      const found = await storedFor(claim, request);
-      if (found === null) {
+      const found = await store.getObservation(observation.observationId).catch(() => null);
+      if (found === null || !isThisLook(observation, found)) {
         throw error;
       }
-      return found;
+      return { kind: 'recorded', observation: found };
     }
-    return { kind: 'recorded', observation: written.record, replayed: written.replayed };
   };
 
   const verify = async (claim: Claim, request: M4aVerifyRequest): Promise<M4aVerification> => {
-    // The record of this ID, of any run, before anything is asked.
-    const stored = await storedFor(claim, request);
-    if (stored !== null) {
-      return stored;
-    }
     const installed = await source.readInstalled(claim, claim.runId);
     const facts = installed?.facts ?? null;
     if (installed === null || facts === null) {
@@ -198,6 +170,8 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
     }
     // Dated when it was asked for, before the receiver is: the receiver read the slot at some time after it.
     const askedAt = clock();
+    // The look's own ID, fresh and random for this call: no caller names it, so no two looks share one.
+    const observationId = uuidv7(askedAt);
     const ctx: StepContext<M4aStepPorts> = {
       ports: { m4a: { receiver, sender: factsOnly(facts) } },
       signal: new AbortController().signal,
@@ -206,7 +180,7 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
       stepIndex: 1,
       attempt: 1,
       fence: claim.fence,
-      remoteId: request.observationId,
+      remoteId: observationId,
     };
     // The step's own return value, as it came back from this call: never an output read from a checkpoint.
     const output = await m4aObserveStep.apply(ctx, {
@@ -228,9 +202,8 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
     }
     return record(
       claim,
-      request,
       {
-        observationId: request.observationId,
+        observationId,
         runId: claim.runId,
         attemptId: request.attemptId,
         purpose: request.purpose,
@@ -259,21 +232,17 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
       let request: M4aVerifyRequest;
       try {
         claim = Object.freeze({ runId: given.runId, workerId: given.workerId, fence: given.fence });
-        request = structuredClone({
-          attemptId: asked.attemptId,
-          purpose: asked.purpose,
-          observationId: asked.observationId,
-        });
+        // Only the attempt and the purpose: whatever else the caller's object carries is not read.
+        request = structuredClone({ attemptId: asked.attemptId, purpose: asked.purpose });
       } catch {
         return Promise.reject(new InvalidDataError('A verification names its claim and its look.'));
       }
       if (
-        !M4aIdSchema.safeParse(request.observationId).success ||
         !M4aIdSchema.safeParse(request.attemptId).success ||
         !Object.hasOwn(DIRECTION_OF, request.purpose)
       ) {
         return Promise.reject(
-          new InvalidDataError('A verification names its attempt, its purpose and its own ID.'),
+          new InvalidDataError('A verification names its attempt and its purpose.'),
         );
       }
       return verify(claim, request);

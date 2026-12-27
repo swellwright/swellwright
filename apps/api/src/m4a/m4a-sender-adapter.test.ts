@@ -169,13 +169,23 @@ function stand(options: { readonly read?: ReadPatch } = {}) {
 }
 type Stand = ReturnType<typeof stand>;
 
-/** The n-th apply, requested, approved by another owner (or by its own, confirmed), claimed with its locks, reserved. */
-async function reservedRun(t: Stand, n: number, options: { readonly self?: boolean } = {}) {
+/**
+ * The n-th apply (or the rollback of the attempt `rollbackOf`), requested, approved by another owner (or by its own,
+ * confirmed), claimed with its locks, reserved.
+ */
+async function reservedRun(
+  t: Stand,
+  n: number,
+  options: { readonly self?: boolean; readonly rollbackOf?: string } = {},
+) {
   const ids = m4aIds(n);
   const [session, requester] =
     options.self === true ? [OWNER_SESSION, OWNER] : [REQUESTER_SESSION, REQUESTER];
   const written = await t.store.requestRun({
-    request: { idempotencyKey: ids.key },
+    request:
+      options.rollbackOf === undefined
+        ? { idempotencyKey: ids.key }
+        : { idempotencyKey: ids.key, sourceAttemptId: options.rollbackOf },
     ids: m4aRunIdsOf(n),
     authority: m4aAuthorityFor('request', ids.key, session, requester),
   });
@@ -291,10 +301,9 @@ function scopeOf(
 /** The run's send step, as an executor runs it through its scope: the scope takes it from the stored plan. */
 const create = (scope: M4aSendScope): Promise<M4aDispatchStepOutput> => scope.dispatch();
 
-const verifyOf = (n: number, observationId = OTHER_ID): M4aVerifyRequest => ({
+const verifyOf = (n: number): M4aVerifyRequest => ({
   attemptId: m4aIds(n).attempt,
   purpose: 'verify_apply',
-  observationId,
 });
 
 const recordedOf = (verification: M4aVerification) => {
@@ -314,9 +323,7 @@ async function verifiedSuccess(
   await t.runs.beginStep(claim, 0, { now: at });
   await t.runs.checkpointStep(claim, 0, { now: at, output, undo: [] });
   t.emulator.clock.advance(SEC);
-  const look = recordedOf(
-    await adaptersOf(t).verifyAndRecord(claim, verifyOf(n, m4aIds(n).decisionKey)),
-  );
+  const look = recordedOf(await adaptersOf(t).verifyAndRecord(claim, verifyOf(n)));
   await t.runs.beginStep(claim, 1, { now: t.clock() });
   await t.runs.checkpointStep(claim, 1, {
     now: t.clock(),
@@ -1196,46 +1203,38 @@ describe('the trusted source of an M4a observation', () => {
     assert.deepEqual([look.slot, look.noLateWriter], ['absent', 'not_proven']);
   });
 
-  it('answers with the stored record of an observation ID: after its answer, after a lost answer, in another adapter', async () => {
+  it('makes one fresh look per call, under an ID of its own, and reads its own ID back after a lost answer', async () => {
     const t = stand();
     const { plan, claim, ids } = await reservedRun(t, 22);
     assert.equal((await create(scopeOf(t, claim, plan))).dispatch, 'sent');
     const { asked, receiver } = counted(t);
     const adapters = adaptersOf(t, { receiver });
     t.emulator.clock.advance(SEC);
-    // After its answer: the record is the answer, and nothing is asked again.
+    // Each call asks the receiver and records its own look; an ID the caller names is not read.
     const first = recordedOf(await adapters.verifyAndRecord(claim, verifyOf(22)));
     t.emulator.clock.advance(SEC);
-    const again = await adapters.verifyAndRecord(claim, verifyOf(22));
-    assert.deepEqual(again, { kind: 'recorded', observation: first, replayed: true });
-    assert.equal(asked.observes, 1);
-    // In a new composition, with nothing in its memory: the stored record, never a new look.
-    const fresh = await adaptersOf(t, { receiver }).verifyAndRecord(claim, verifyOf(22));
-    assert.deepEqual(fresh, { kind: 'recorded', observation: first, replayed: true });
-    assert.equal(asked.observes, 1);
-    // The write committed and its answer was lost: the record is read back by its ID, and the next call asks nothing.
-    const lostId = m4aIds(22).decisionKey;
+    const second = recordedOf(
+      await adapters.verifyAndRecord(claim, {
+        ...verifyOf(22),
+        observationId: first.observationId,
+      } as never),
+    );
+    assert.equal(asked.observes, 2);
+    assert.notEqual(second.observationId, first.observationId);
+    assert.ok(second.observedAt > first.observedAt && second.slotSeq > first.slotSeq);
+    // The write committed and its answer was lost: this call's own ID is read back, and that is its answer.
+    t.emulator.clock.advance(SEC);
     t.fault.operation = 'recordHeldObservation';
     t.fault.phase = 'after';
-    const readBack = await adapters.verifyAndRecord(claim, verifyOf(22, lostId));
-    assert.equal(readBack.kind === 'recorded' && readBack.replayed, true);
-    assert.equal(asked.observes, 2);
-    recordedOf(await adapters.verifyAndRecord(claim, verifyOf(22, lostId)));
-    assert.equal(asked.observes, 2);
-    // The same ID for another verification is a conflict, and nothing is asked for it.
-    await assert.rejects(
-      adapters.verifyAndRecord(claim, { ...verifyOf(22), purpose: 'verify_rollback' }),
-      StateConflictError,
+    const readBack = recordedOf(await adapters.verifyAndRecord(claim, verifyOf(22)));
+    assert.equal(asked.observes, 3);
+    assert.deepEqual(
+      (await t.store.listObservations(ids.run)).map((look) => look.observationId),
+      [first.observationId, second.observationId, readBack.observationId],
     );
-    await assert.rejects(
-      adapters.verifyAndRecord(claim, { ...verifyOf(22, lostId), attemptId: OTHER_ID }),
-      StateConflictError,
-    );
-    assert.equal(asked.observes, 2);
-    assert.equal((await t.store.listObservations(ids.run)).length, 2);
   });
 
-  it('makes a new honest look after a write that did not commit, under the hold of whoever asks then', async () => {
+  it('throws and records nothing when the write of its look fails, and the next call makes a new look of its own', async () => {
     const t = stand();
     const { plan, claim, ids } = await reservedRun(t, 41);
     assert.equal((await create(scopeOf(t, claim, plan))).dispatch, 'sent');
@@ -1244,14 +1243,29 @@ describe('the trusted source of an M4a observation', () => {
     const adapters = adaptersOf(t, { receiver });
     t.emulator.clock.advance(SEC);
     const firstAsk = t.clock();
-    // The write did not commit: nothing is stored under the ID, so the failure is passed on and nothing is kept.
+    // The write did not commit: nothing is stored under the look's ID, so the failure is passed on and nothing is kept.
     t.fault.operation = 'recordHeldObservation';
     t.fault.phase = 'before';
     await assert.rejects(adapters.verifyAndRecord(claim, verifyOf(41)), M4aCommitUnknownError);
     assert.equal(asked.observes, 1);
     assert.deepEqual(await t.store.listObservations(ids.run), []);
-    // Meanwhile the lease runs out and another worker takes the run over. Its call with the same ID asks the receiver
-    // again and records that look, dated at its own ask, under its own fence: the earlier answer is never written.
+    // A write the store refuses outright is passed on as it came: nothing is stored under the look's ID.
+    const refusing = createM4aAdapters({
+      receiver,
+      facts: t.facts,
+      records: t.store,
+      orchestration: {
+        settle: (input) => t.store.settle(input),
+        recordHeldObservation: () => Promise.reject(new InvalidDataError('refused by the store')),
+      },
+      reads: t.store,
+      clock: t.clock,
+    });
+    await assert.rejects(refusing.verifyAndRecord(claim, verifyOf(41)), /refused by the store/u);
+    assert.equal(asked.observes, 2);
+    assert.deepEqual(await t.store.listObservations(ids.run), []);
+    // Meanwhile the lease runs out and another worker takes the run over. Its call asks the receiver again and
+    // records that look, dated at its own ask, under its own fence: the earlier answer is never written.
     t.emulator.clock.advance(LEASE);
     const got = await t.store.claimNextM4a({ workerId: 'm4a-worker-b', leaseMs: LEASE });
     assert.equal(got?.kind, 'claimed');
@@ -1260,61 +1274,122 @@ describe('the trusted source of an M4a observation', () => {
     assert.equal((await t.runs.acquireLocks(taken, { now: t.clock(), ttlMs: LEASE })).ok, true);
     const secondAsk = t.clock();
     const look = recordedOf(await adapters.verifyAndRecord(taken, verifyOf(41)));
-    assert.equal(asked.observes, 2);
+    assert.equal(asked.observes, 3);
     assert.ok(secondAsk > firstAsk);
     assert.equal(look.observedAt, secondAsk);
-    // The holder that lost the run writes nothing: the one stored record is the answer of the ID.
-    const again = await adapters.verifyAndRecord(claim, verifyOf(41));
-    assert.deepEqual(again, { kind: 'recorded', observation: look, replayed: true });
-    assert.equal(asked.observes, 2);
+    // The holder that lost the run writes nothing: its look is refused for the fence, and nothing else is stored.
+    await assert.rejects(adapters.verifyAndRecord(claim, verifyOf(41)), FenceLostError);
     assert.deepEqual(await t.store.listObservations(ids.run), [look]);
   });
 
-  it('lets looks of one ID run at once: each asks the receiver, at most one is stored, and both answer with it', async () => {
-    const t = stand();
-    const { plan, claim, ids } = await reservedRun(t, 42);
-    assert.equal((await create(scopeOf(t, claim, plan))).dispatch, 'sent');
-    const gate: { open: () => void; looking: number } = { open: () => undefined, looking: 0 };
-    const opened = new Promise<void>((resolve) => {
-      gate.open = resolve;
-    });
-    const held: M4aReceiverPort = {
-      ...t.emulator.port,
-      observe: async (request) => {
-        gate.looking += 1;
-        await opened;
-        return t.emulator.port.observe(request);
-      },
-    };
-    t.emulator.clock.advance(SEC);
-    const a = adaptersOf(t, { receiver: held }).verifyAndRecord(claim, verifyOf(42));
-    await until(() => gate.looking === 1, 'the first look was never asked for');
-    // The second is asked for later, so the two looks differ in their time.
-    t.emulator.clock.advance(SEC);
-    const b = adaptersOf(t, { receiver: held }).verifyAndRecord(claim, verifyOf(42));
-    await until(() => gate.looking === 2, 'the second look was never asked for');
-    gate.open();
-    const [first, second] = await Promise.all([a, b]);
-    assert.deepEqual(recordedOf(first), recordedOf(second));
-    assert.deepEqual(await t.store.listObservations(ids.run), [recordedOf(first)]);
-  });
-
-  it('refuses an observation ID of another run before it looks', async () => {
-    const t = stand();
-    const { plan, claim } = await reservedRun(t, 25);
-    assert.equal((await create(scopeOf(t, claim, plan))).dispatch, 'sent');
-    t.emulator.clock.advance(SEC);
-    recordedOf(await adaptersOf(t).verifyAndRecord(claim, verifyOf(25)));
-    // The same ID asked for by the holder of another run: the record of the first run is not its look.
-    const { asked, receiver } = counted(t);
-    await assert.rejects(
-      adaptersOf(t, { receiver }).verifyAndRecord(
-        { ...claim, runId: m4aIds(26).run },
-        verifyOf(26),
-      ),
-      StateConflictError,
-    );
-    assert.equal(asked.observes, 0);
+  it('records every answered look as its own: a newer look that saw a change refutes the older one in either write order', async () => {
+    for (const order of ['one look', 'older written first', 'newer written first'] as const) {
+      const t = stand();
+      // The apply of the marker, verified and succeeded; then its rollback, reserved, with the remove sent.
+      const apply = await reservedRun(t, 42);
+      const applyScope = scopeOf(t, apply.claim, apply.plan);
+      const created = await create(applyScope);
+      const applied = await verifiedSuccess(t, apply.claim, applyScope, created, 42);
+      assert.equal(applied.run.state, 'succeeded', order);
+      t.emulator.clock.advance(SEC);
+      // The stored snapshot the rollback is planned on: the marker of the apply, taken now.
+      t.snapshot.value = {
+        ...snapshotOf(),
+        preimage: {
+          slot: 'present_owned',
+          ownerAttemptId: apply.ids.attempt,
+          ledger: 'consistent',
+        },
+        takenAt: t.clock(),
+      };
+      const { plan, claim, ids } = await reservedRun(t, 43, { rollbackOf: apply.ids.attempt });
+      const scope = scopeOf(t, claim, plan);
+      const removed = await create(scope);
+      assert.deepEqual([removed.dispatch, removed.result.kind], ['sent', 'terminal'], order);
+      assert.ok(removed.answer?.kind === 'terminal', order);
+      await t.runs.beginStep(claim, 0, { now: t.clock() });
+      await t.runs.checkpointStep(claim, 0, { now: t.clock(), output: removed, undo: [] });
+      // Each verification is held after the receiver answered it, until the test lets its write go.
+      const gates: (() => void)[] = [];
+      const answered = { count: 0 };
+      const held: M4aReceiverPort = {
+        ...t.emulator.port,
+        observe: async (request) => {
+          const answer = await t.emulator.port.observe(request);
+          answered.count += 1;
+          await new Promise<void>((resolve) => gates.push(resolve));
+          return answer;
+        },
+      };
+      const adapters = adaptersOf(t, { receiver: held });
+      // A caller that still names one observation ID for both: none is taken from it.
+      const asked = {
+        attemptId: ids.attempt,
+        purpose: 'verify_rollback',
+        observationId: OTHER_ID,
+      } as never;
+      const rolledBack = (observationId: string): NewM4aOutcome => ({
+        attemptId: ids.attempt,
+        outcome: 'rolled_back',
+        failure: null,
+        uncertainty: null,
+        unverified: [],
+        verifiedByObservationId: observationId,
+        confirmation: null,
+        terminal: removed.answer as NonNullable<NewM4aOutcome['terminal']>,
+      });
+      const checkpoint = async (observationId: string) => {
+        await t.runs.beginStep(claim, 1, { now: t.clock() });
+        await t.runs.checkpointStep(claim, 1, {
+          now: t.clock(),
+          output: { observationId },
+          undo: [],
+        });
+      };
+      t.emulator.clock.advance(SEC);
+      const older = adapters.verifyAndRecord(claim, asked);
+      await until(() => answered.count === 1, 'the older look was never answered');
+      if (order === 'one look') {
+        // The control: one look, nothing changed meanwhile, and the rollback is settled on it.
+        gates[0]?.();
+        const look = recordedOf(await older);
+        await checkpoint(look.observationId);
+        const settled = await scope.settle({ outcome: rolledBack(look.observationId) });
+        assert.equal(settled.run.state, 'rolled_back', order);
+        continue;
+      }
+      // Between the two asks an unrelated entry of the directory changes: only the newer look can see it.
+      t.emulator.touchUnrelatedEntry('notes');
+      t.emulator.clock.advance(SEC);
+      const newer = adapters.verifyAndRecord(claim, asked);
+      await until(() => answered.count === 2, 'the newer look was never answered');
+      const [first, second] = order === 'older written first' ? [0, 1] : [1, 0];
+      const [one, other] = order === 'older written first' ? [older, newer] : [newer, older];
+      gates[first]?.();
+      await one;
+      gates[second]?.();
+      await other;
+      const a = recordedOf(await older);
+      const b = recordedOf(await newer);
+      assert.notEqual(a.observationId, b.observationId, order);
+      assert.deepEqual([a.unrelatedEntries, b.unrelatedEntries], ['unchanged', 'changed'], order);
+      assert.ok(b.observedAt > a.observedAt, order);
+      assert.deepEqual(
+        (await t.store.listObservations(ids.run)).map((look) => look.observationId).sort(),
+        [a.observationId, b.observationId].sort(),
+        order,
+      );
+      await checkpoint(a.observationId);
+      // Neither is a full rollback: the older one is refuted by the newer look, the newer one shows the change.
+      for (const look of [a, b]) {
+        await assert.rejects(
+          scope.settle({ outcome: rolledBack(look.observationId) }),
+          InvalidDataError,
+          `${order}: ${look.unrelatedEntries}`,
+        );
+      }
+      assert.equal((await t.store.getAttempt(ids.attempt))?.outcome, null, order);
+    }
   });
 
   it('records under the claim it was called with, whatever the caller does to its object while it looks', async () => {
@@ -1355,11 +1430,11 @@ describe('the trusted source of an M4a observation', () => {
     const { claim, ids } = await reservedRun(t, 23);
     const adapters = adaptersOf(t);
     for (const request of [
-      { attemptId: OTHER_ID, purpose: 'verify_apply', observationId: OTHER_ID },
-      { attemptId: ids.attempt, purpose: 'verify_rollback', observationId: OTHER_ID },
-      { attemptId: ids.attempt, purpose: 'inspect', observationId: OTHER_ID },
-      { attemptId: ids.attempt, purpose: 'toString', observationId: OTHER_ID },
-      { attemptId: ids.attempt, purpose: 'verify_apply', observationId: 'not-an-id' },
+      { attemptId: OTHER_ID, purpose: 'verify_apply' },
+      { attemptId: ids.attempt, purpose: 'verify_rollback' },
+      { attemptId: ids.attempt, purpose: 'inspect' },
+      { attemptId: ids.attempt, purpose: 'toString' },
+      { attemptId: 'not-an-id', purpose: 'verify_apply' },
     ] as const) {
       await assert.rejects(adapters.verifyAndRecord(claim, request as never), InvalidDataError);
     }

@@ -414,15 +414,20 @@ Slice 4b.1 (2026-12-27; the executor is not connected, slice 4b.2 connects it):
   receiver is asked. After the answer the installation is read again: a change of its identity or of its access or
   destination revision while the receiver was asked makes the look `not_current`, and nothing is written; the writer
   refuses a look whose binding changed meanwhile by the envelope hash under its lock.
-- One observation ID names at most one stored record, not one receiver call. Before anything is asked the record of
-  that ID is read, of any run; one of the same run, attempt and purpose is the answer (a replay), any other is a
-  conflict. Otherwise a fresh look is made and written under the hold it was made under. After a write that fails (a
-  lost answer, a lost hold, or a look of the same ID made at the same time and written first) the record of the ID is
-  read back the same way, or the failure is passed on. Nothing sealed is kept for a later call, so an earlier answer
-  is never written later or under another fence. A later call with the same ID, for example after a restart or a
-  takeover, makes a new honest look dated at its own ask; that is a new observation, not a re-dating of the old
-  answer. Looks of one ID that run at once are not coalesced: each asks the receiver, and at most one is stored. The
-  claim and the request are copied when a call comes in, before anything is awaited.
+- Every verification is one fresh look under an observation ID of its own: the adapter makes a random one per call
+  (`verifyAndRecord(claim, { attemptId, purpose })`), and no caller names it. So every answered look is recorded as
+  itself, with its own place among the looks at the slot, and a newer look can never be folded into an older one (two
+  looks at once that saw different things are two records, and the outcome's check of the latest look refutes the
+  older one in either write order). The look is written under the hold it was made under. After a write that fails,
+  this call's own ID is read back: the record is the answer only when it is exactly this look (its answer was lost);
+  otherwise the failure is passed on and nothing is kept. So no answer is ever written later or under another fence;
+  a later call, for example after a restart or a takeover, makes a new honest look dated at its own ask, which is a
+  new observation, not a re-dating. The claim and the request are copied when a call comes in, before anything is
+  awaited.
+- `recorded` only says that this call's look is stored. It is not proof of a live hold or that the look is still the
+  latest: the outcome decides that under its locks (a look of the slot recorded after it, or made no earlier than it,
+  refutes it). Obligation of slice 4b.2: after a failed or lost verification the executor takes a new look before any
+  positive settlement (`succeeded`, `rolled_back`), and never settles on an older stored one.
 - Facts of a send: `m4a-execution-facts.ts` builds `M4aSenderPort.reserved` from one read of the store under the live
   hold (`readExecution`) and from two other sources: the installation as the control plane holds it now, read after
   the stored planning snapshot, and that snapshot. The plan hash and the envelope hash are computed again from the
