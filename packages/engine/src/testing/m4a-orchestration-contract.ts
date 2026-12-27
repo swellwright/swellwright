@@ -1,0 +1,1386 @@
+// The rules of the M4a orchestration (ADR 0057, Delivery slice 4a), as tests that the store in memory and the one over
+// PostgreSQL both run: every change of an M4a run moves its row, its steps, its records, its events and their strict audit
+// in one transaction, a person's transaction holds only on a sealed authority whose session is live inside it, the run is
+// planned by the server's planner from the intent and the identifiers alone, an outcome after a send stands only on what
+// the winner of the send recorded, and no generic entry point of the run store moves an M4a run at all. Every value is
+// synthetic.
+//
+// Usage: `runM4aOrchestrationContract('memory', (options) => Promise.resolve({ ... }))` inside a test file.
+
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+
+import {
+  M4A_ACTION_FOR_DIRECTION,
+  M4A_ERROR_MESSAGES,
+  M4A_WORKFLOW_KEYS,
+  type CreateM4aRunRequest,
+  type M4aDirection,
+  type M4aPlan,
+  type RequestM4aRollbackRequest,
+} from '@swellwright/contracts';
+
+import { serverResource } from '../locks.js';
+import type { M4aStoreHooks } from '../m4a/memory-store.js';
+import {
+  M4A_LOST_WAITING,
+  M4aAuthorityError,
+  m4aIssueAuthority,
+  type M4aAuthority,
+  type M4aAuthorityOperation,
+  type M4aAuthorityRefusal,
+  type M4aOrchestrationStore,
+  type M4aPlannedRun,
+  type M4aRunIds,
+  type M4aRunPlanner,
+  type M4aSessionRow,
+} from '../m4a/orchestration.js';
+import {
+  M4aCommitUnknownError,
+  M4aRefusedError,
+  type M4aActorRef,
+  type M4aExecutionRecords,
+  type NewM4aOutcome,
+} from '../m4a/records.js';
+import { M4aGenericEntryError } from '../m4a/workflow.js';
+import { buildPlan, planHash, type JsonValue, type RunPlan } from '../plan.js';
+import {
+  FenceLostError,
+  InvalidDataError,
+  StateConflictError,
+  type Claim,
+  type RunStore,
+} from '../store.js';
+import { FakeClock } from './fixtures.js';
+import { m4aClaimOf, m4aIds, m4aPlan, m4aTerminalOf, m4aTestId } from './m4a-store-contract.js';
+
+export interface M4aOrchestrationTestOptions {
+  /** Asked before every strict audit entry: true makes the auditor fail. */
+  readonly failAudit?: () => boolean;
+  readonly hooks?: M4aStoreHooks;
+  /** The trusted clock of the database: the M4a transactions and every write of a holder of an M4a run read it. */
+  readonly clock: () => number;
+  /** The planner the store plans every request with. */
+  readonly planner: M4aRunPlanner;
+}
+
+/** The sessions and users a transaction reads, as a test sets them up (memory: a fake; PostgreSQL: real rows). */
+export interface M4aTestSessions {
+  /** Makes the session (and its user) exactly this, replacing what was there. */
+  put(row: M4aSessionRow): Promise<void>;
+  /** Ends the session, as a sign-out or a revocation does. */
+  remove(sessionId: string): Promise<void>;
+}
+
+/** An entry of the strict audit that committed: its number in the chain and its action. */
+export interface M4aAuditSeen {
+  readonly seq: number;
+  readonly action: string;
+}
+
+export interface M4aOrchestrationUnderTest {
+  /** The orchestration, with the reads and the send's own commits of the same store: no record-only writer. */
+  readonly store: M4aOrchestrationStore & M4aExecutionRecords;
+  /** The generic run store over the same database. */
+  readonly runs: RunStore;
+  /** The strict audit entries of the writes that committed, oldest first. */
+  readonly audit: () => Promise<readonly M4aAuditSeen[]>;
+  readonly sessions: M4aTestSessions;
+  readonly close?: () => Promise<void>;
+}
+
+export type MakeM4aOrchestration = (
+  options: M4aOrchestrationTestOptions,
+) => Promise<M4aOrchestrationUnderTest>;
+
+const T0 = Date.parse('2026-12-26T10:00:00.000Z');
+const MIN = 60_000;
+const HOUR = 60 * MIN;
+const LEASE = 10 * MIN;
+
+/** The owner who decides; a second owner asks for the runs, so no approval in these tests is one's own. */
+const OWNER: M4aActorRef = { id: '0193f5a0-7b3c-7000-8000-0000000000a1', name: 'owner' };
+const REQUESTER: M4aActorRef = { id: '0193f5a0-7b3c-7000-8000-0000000000a2', name: 'operator' };
+const OWNER_SESSION = '0193f5a0-7b3c-7000-8000-0000000000b1';
+const REQUESTER_SESSION = '0193f5a0-7b3c-7000-8000-0000000000b2';
+const CONTEXT = { ip: '192.0.2.10', requestId: 'req-orchestration' } as const;
+
+/** A live, finished session of an active owner of epoch 1, with a step-up that stays fresh through every test. */
+export function m4aSessionRow(
+  sessionId: string,
+  actor: M4aActorRef,
+  extra: Partial<M4aSessionRow> = {},
+): M4aSessionRow {
+  return {
+    sessionId,
+    userId: actor.id,
+    actor,
+    role: 'owner',
+    userActive: true,
+    stage: 'active',
+    expiresAt: T0 + 24 * HOUR,
+    absoluteExpiresAt: T0 + 48 * HOUR,
+    elevatedUntil: T0 + 24 * HOUR,
+    sameEpoch: true,
+    credentialEpoch: '1',
+    ...extra,
+  };
+}
+
+/** The step that verifies each direction (synthetic: the registered workflow's own step keys are the steps package's). */
+const VERIFY_STEP = {
+  apply: 'lab.marker.verify-present.v1',
+  rollback: 'lab.marker.verify-absent.v1',
+} as const;
+
+/** The engine plan of the n-th synthetic M4a run: the send, then its verification, with the lock of the lab target. */
+export function m4aRunPlanOf(n: number, direction: M4aDirection = 'apply'): RunPlan {
+  return buildPlan({
+    workflowKey: M4A_WORKFLOW_KEYS[direction],
+    params: { n },
+    steps: [
+      {
+        key: M4A_ACTION_FOR_DIRECTION[direction],
+        title: 'Send',
+        estimateSeconds: 1,
+        input: null,
+        locks: [serverResource('lab-one')],
+        items: [],
+      },
+      {
+        key: VERIFY_STEP[direction],
+        title: 'Verify',
+        estimateSeconds: 1,
+        input: null,
+        locks: [],
+        items: [],
+      },
+    ],
+  });
+}
+
+/** The M4a plan of the n-th run, bound to its engine plan by the plan hash. */
+export function m4aBoundPlan(
+  n: number,
+  direction: M4aDirection = 'apply',
+  source: string | null = null,
+): { readonly runPlan: RunPlan; readonly plan: M4aPlan } {
+  const runPlan = m4aRunPlanOf(n, direction);
+  const base = m4aPlan(n, direction, source);
+  const hash = planHash(runPlan);
+  return {
+    runPlan,
+    plan: { ...base, planHash: hash, binding: { ...base.binding, planHash: hash } },
+  };
+}
+
+/** The identifiers the server would choose for the n-th run. */
+export const m4aRunIdsOf = (n: number): M4aRunIds => {
+  const ids = m4aIds(n);
+  return {
+    runId: ids.run,
+    attemptId: ids.attempt,
+    approvalId: ids.approval,
+  };
+};
+
+/** The number of the synthetic run these identifiers are of, or null for any others. */
+function runNumberOf(ids: M4aRunIds): number | null {
+  const n = (Number.parseInt(ids.runId.slice(-12), 16) - 1) / 0x100;
+  if (!Number.isSafeInteger(n) || n < 0) {
+    return null;
+  }
+  const expected = m4aRunIdsOf(n);
+  return expected.runId === ids.runId &&
+    expected.attemptId === ids.attemptId &&
+    expected.approvalId === ids.approvalId
+    ? n
+    : null;
+}
+
+/** The test's stand-in for the server's planner: it plans the synthetic runs, and a test can break or disable it. */
+export interface M4aTestPlanner extends M4aRunPlanner {
+  /** Changes what the next plans are, after they were built (a planner that does not keep its own rules). */
+  tamper: ((planned: M4aPlannedRun) => M4aPlannedRun) | null;
+  /** Refuses every plan as the disabled build does. */
+  disabled: boolean;
+  /** How many plans it built. */
+  readonly planned: () => number;
+}
+
+export function m4aTestPlanner(): M4aTestPlanner {
+  let count = 0;
+  const planner: M4aTestPlanner = {
+    tamper: null,
+    disabled: false,
+    planned: () => count,
+    slotOf: () => Promise.resolve({ targetEpoch: 3, slot: 'lab-marker' }),
+    plan: ({ request, ids }) => {
+      if (planner.disabled) {
+        return Promise.reject(new M4aRefusedError('m4a_disabled', { reason: 'build_disabled' }));
+      }
+      const n = runNumberOf(ids);
+      if (n === null) {
+        return Promise.reject(
+          new InvalidDataError('The test planner plans only the synthetic runs.'),
+        );
+      }
+      const source = 'sourceAttemptId' in request ? request.sourceAttemptId : null;
+      const { runPlan, plan } = m4aBoundPlan(n, source === null ? 'apply' : 'rollback', source);
+      count += 1;
+      const planned: M4aPlannedRun = { runPlan, risk: 'high', plan };
+      return Promise.resolve(planner.tamper === null ? planned : planner.tamper(planned));
+    },
+  };
+  return planner;
+}
+
+interface Suite extends M4aOrchestrationUnderTest {
+  readonly clock: FakeClock;
+  readonly planner: M4aTestPlanner;
+}
+
+async function withSuite(
+  make: MakeM4aOrchestration,
+  options: Omit<M4aOrchestrationTestOptions, 'clock' | 'planner'>,
+  body: (t: Suite) => Promise<void>,
+): Promise<void> {
+  const clock = new FakeClock(T0);
+  const planner = m4aTestPlanner();
+  const t = await make({ ...options, clock: clock.now, planner });
+  try {
+    await t.sessions.put(m4aSessionRow(OWNER_SESSION, OWNER));
+    await t.sessions.put(m4aSessionRow(REQUESTER_SESSION, REQUESTER));
+    await body({ ...t, clock, planner });
+  } finally {
+    await t.close?.();
+  }
+}
+
+/** The sealed authority of a person for one operation on one subject, as the API issues it from the session. */
+export function m4aAuthorityFor(
+  operation: M4aAuthorityOperation,
+  subject: string,
+  sessionId = OWNER_SESSION,
+  actor: M4aActorRef = OWNER,
+): M4aAuthority {
+  return m4aIssueAuthority({
+    sessionId,
+    userId: actor.id,
+    sessionEpoch: '1',
+    operation,
+    subject,
+    context: CONTEXT,
+  });
+}
+
+const refusedWith =
+  (code: string) =>
+  (error: unknown): boolean => {
+    assert.ok(error instanceof M4aRefusedError, String(error));
+    assert.equal(error.code, code);
+    return true;
+  };
+
+const authorityRefused =
+  (reason: M4aAuthorityRefusal) =>
+  (error: unknown): boolean => {
+    assert.ok(error instanceof M4aAuthorityError, String(error));
+    assert.equal(error.reason, reason);
+    return true;
+  };
+
+const genericEntry = (error: unknown): boolean => {
+  assert.ok(error instanceof M4aGenericEntryError, String(error));
+  return true;
+};
+
+const actions = async (t: Suite): Promise<readonly string[]> =>
+  (await t.audit()).map((entry) => entry.action);
+
+function clientRequest(
+  n: number,
+  source: string | null,
+): CreateM4aRunRequest | RequestM4aRollbackRequest {
+  const key = m4aIds(n).key;
+  return source === null
+    ? { idempotencyKey: key }
+    : { idempotencyKey: key, sourceAttemptId: source };
+}
+
+/** The requester asks for the n-th run at `at`: the intent and the server's identifiers, nothing planned by the caller. */
+async function requested(
+  t: Suite,
+  n: number,
+  direction: M4aDirection = 'apply',
+  source: string | null = null,
+  at = T0,
+) {
+  const ids = m4aIds(n);
+  const { runPlan, plan } = m4aBoundPlan(n, direction, source);
+  t.clock.time = at;
+  const write = await t.store.requestRun({
+    request: clientRequest(n, source),
+    ids: m4aRunIdsOf(n),
+    authority: m4aAuthorityFor('request', ids.key, REQUESTER_SESSION, REQUESTER),
+  });
+  return { ids, plan, runPlan, write };
+}
+
+function approval(
+  n: number,
+  planHashOf: string,
+  envelopeHash: string,
+  key = m4aIds(n).decisionKey,
+) {
+  return {
+    decision: 'approve' as const,
+    idempotencyKey: key,
+    planHash: planHashOf,
+    envelopeHash,
+  };
+}
+
+async function approved(
+  t: Suite,
+  n: number,
+  direction: M4aDirection = 'apply',
+  source: string | null = null,
+) {
+  const r = await requested(t, n, direction, source);
+  t.clock.time = T0 + 2 * MIN;
+  const decision = await t.store.decide({
+    runId: r.ids.run,
+    request: approval(n, r.plan.planHash, r.plan.binding.envelopeHash),
+    authority: m4aAuthorityFor('approve', r.ids.run),
+  });
+  return { ...r, decision };
+}
+
+/** The M4a executor takes the next run at `at` and takes the locks of its plan. */
+async function claimed(t: Suite, at: number, worker = 'm4a-worker-a'): Promise<Claim> {
+  t.clock.time = at;
+  const got = await t.store.claimNextM4a({ workerId: worker, leaseMs: LEASE });
+  assert.equal(got?.kind, 'claimed');
+  const claim = got.claimed.claim;
+  const locks = await t.runs.acquireLocks(claim, { now: at, ttlMs: LEASE });
+  assert.equal(locks.ok, true);
+  return claim;
+}
+
+/** An approved apply, claimed, reserved and sent (the send's own commit): the winner's token comes with it. */
+async function sent(t: Suite, n: number) {
+  const r = await approved(t, n);
+  const claim = await claimed(t, T0 + 3 * MIN);
+  t.clock.time = T0 + 3 * MIN;
+  const reservation = await t.store.reserveForExecution({ claim, actor: OWNER });
+  assert.equal(reservation.kind, 'reserved');
+  t.clock.time = T0 + 3 * MIN + 1;
+  const answer = await t.store.claimDispatch(
+    m4aClaimOf(n, T0 + 3 * MIN + 1, {
+      fence: claim.fence,
+      envelopeHash: r.plan.binding.envelopeHash,
+    }),
+  );
+  assert.equal(answer.kind, 'claimed');
+  return { ...r, claim, sendToken: answer.sendToken };
+}
+
+/** The winner records what its send did: the receiver's answer, or null when nothing readable came back. */
+async function recorded(
+  t: Suite,
+  n: number,
+  claim: Claim,
+  sendToken: string,
+  answer: JsonValue,
+): Promise<void> {
+  const write = await t.store.recordSendResult({
+    runId: m4aIds(n).run,
+    attemptId: m4aIds(n).attempt,
+    fence: claim.fence,
+    sendToken,
+    answer,
+  });
+  assert.deepEqual(write, { kind: 'recorded', replayed: false });
+}
+
+const lostOutcome = (n: number): NewM4aOutcome => ({
+  attemptId: m4aIds(n).attempt,
+  outcome: 'lost',
+  failure: null,
+  uncertainty: 'admission',
+  unverified: [],
+  verifiedByObservationId: null,
+  confirmation: null,
+  terminal: null,
+});
+
+/** The terminal answer of the receiver to the send of the n-th run, made right after the send. */
+const terminalOf = (n: number) =>
+  m4aTerminalOf(n, 'created', T0 + 3 * MIN + 2, 10 + n, {
+    envelopeHash: m4aBoundPlan(n).plan.binding.envelopeHash,
+  });
+
+/** The executor's steps after the send: the terminal answer checkpointed with the send, the verification observed. */
+async function checkpointed(t: Suite, n: number, claim: Claim, at = T0 + 4 * MIN) {
+  const terminal = terminalOf(n);
+  t.clock.time = at;
+  await t.runs.beginStep(claim, 0, { now: at });
+  await t.runs.checkpointStep(claim, 0, {
+    now: at,
+    output: { answer: terminal as unknown as JsonValue },
+    undo: [],
+  });
+  const ids = m4aIds(n);
+  const observation = await t.store.recordObservation({
+    observationId: m4aTestId(n * 0x100 + 0x41),
+    runId: ids.run,
+    attemptId: ids.attempt,
+    purpose: 'verify_apply',
+    observedAt: at,
+    targetAlias: 'lab-one',
+    targetEpoch: 3,
+    accessRevision: 4,
+    destinationRevision: 7,
+    slot: 'present_owned',
+    ownerAttemptId: ids.attempt,
+    unrelatedEntries: 'unchanged',
+    noLateWriter: 'proven',
+    ledger: 'consistent',
+  });
+  await t.runs.beginStep(claim, 1, { now: at });
+  await t.runs.checkpointStep(claim, 1, {
+    now: at,
+    output: { observationId: observation.record.observationId },
+    undo: [],
+  });
+  const succeeded: NewM4aOutcome = {
+    attemptId: ids.attempt,
+    outcome: 'succeeded',
+    failure: null,
+    uncertainty: null,
+    unverified: [],
+    verifiedByObservationId: observation.record.observationId,
+    confirmation: null,
+    terminal,
+  };
+  return { terminal, succeeded };
+}
+
+async function eventTypes(t: Suite, runId: string): Promise<readonly string[]> {
+  return (await t.runs.listEvents(runId, 0, 1000)).map((event) => event.type);
+}
+
+/** The event numbers of a run are 1..n, without a gap, whoever wrote them. */
+async function assertDense(t: Suite, runId: string): Promise<void> {
+  const seqs = (await t.runs.listEvents(runId, 0, 1000)).map((event) => event.seq);
+  assert.deepEqual(
+    seqs,
+    seqs.map((_, index) => index + 1),
+  );
+}
+
+export function runM4aOrchestrationContract(
+  label: string,
+  make: MakeM4aOrchestration,
+  options: { readonly skip?: string | false } = {},
+): void {
+  const skip = options.skip ?? false;
+
+  describe(`the M4a orchestration (${label})`, { skip }, () => {
+    it('creates the run, its steps, its request and its audit together, and replays a key', async () => {
+      await withSuite(make, {}, async (t) => {
+        const { ids, runPlan, write } = await requested(t, 1);
+        assert.equal(write.replayed, false);
+        assert.equal(write.run.state, 'awaiting_approval');
+        assert.equal(write.run.planHash, planHash(runPlan));
+        assert.equal(write.run.requestedBy, REQUESTER.id);
+        assert.deepEqual(write.request.requestedBy, REQUESTER);
+        assert.equal((await t.runs.getSteps(ids.run)).length, 2);
+        assert.deepEqual(await eventTypes(t, ids.run), ['run.created', 'run.request_approval']);
+        assert.deepEqual(await actions(t), ['m4a.run.requested']);
+        // The same key again, as a new request of the server with identifiers of its own: the first run, nothing new.
+        const replay = await t.store.requestRun({
+          request: { idempotencyKey: ids.key },
+          ids: m4aRunIdsOf(0x99),
+          authority: m4aAuthorityFor('request', ids.key, REQUESTER_SESSION, REQUESTER),
+        });
+        assert.equal(replay.replayed, true);
+        assert.equal(replay.run.id, ids.run);
+        assert.equal(await t.runs.getRun(m4aRunIdsOf(0x99).runId), null);
+        assert.deepEqual(await actions(t), ['m4a.run.requested']);
+        // The key with other content (a rollback) is refused.
+        await assert.rejects(
+          t.store.requestRun({
+            request: { idempotencyKey: ids.key, sourceAttemptId: m4aTestId(77) },
+            ids: m4aRunIdsOf(2),
+            authority: m4aAuthorityFor('request', ids.key, REQUESTER_SESSION, REQUESTER),
+          }),
+          refusedWith('m4a_idempotency_mismatch'),
+        );
+        // The same key and content from another person is another request: refused, and nothing is replayed to them.
+        await assert.rejects(
+          t.store.requestRun({
+            request: { idempotencyKey: ids.key },
+            ids: m4aRunIdsOf(2),
+            authority: m4aAuthorityFor('request', ids.key),
+          }),
+          refusedWith('m4a_idempotency_mismatch'),
+        );
+        assert.equal(await t.runs.getRun(m4aIds(2).run), null);
+      });
+    });
+
+    it('plans only through the server’s planner: a plan it does not keep its rules for writes nothing', async () => {
+      await withSuite(make, {}, async (t) => {
+        const ids = m4aIds(3);
+        const request = (): Promise<unknown> =>
+          t.store.requestRun({
+            request: { idempotencyKey: ids.key },
+            ids: m4aRunIdsOf(3),
+            authority: m4aAuthorityFor('request', ids.key, REQUESTER_SESSION, REQUESTER),
+          });
+        const tampered: readonly ((planned: M4aPlannedRun) => M4aPlannedRun)[] = [
+          // The approval binds the plan hash: a run that is not that plan.
+          (p) => ({ ...p, plan: { ...p.plan, planHash: 'a'.repeat(64) } }),
+          (p) => ({ ...p, risk: 'low' }),
+          (p) => ({ ...p, runPlan: { ...p.runPlan, workflowKey: 'test.workflow' } }),
+          // The run locks are not covered by the plan hash: they must be exactly the locks of the steps.
+          (p) => ({ ...p, runPlan: { ...p.runPlan, locks: [] } }),
+          // Bound to identifiers other than the server's.
+          (p) => ({
+            ...p,
+            plan: { ...p.plan, binding: { ...p.plan.binding, runId: m4aTestId(0x9902) } },
+          }),
+          (p) => ({
+            ...p,
+            plan: { ...p.plan, binding: { ...p.plan.binding, attemptId: m4aTestId(0x9903) } },
+          }),
+          // The evidence is the snapshot the planner read, with an ID of its own: never one of the run's.
+          (p) => ({
+            ...p,
+            plan: { ...p.plan, binding: { ...p.plan.binding, evidenceId: m4aIds(3).run } },
+          }),
+        ];
+        for (const tamper of tampered) {
+          t.planner.tamper = tamper;
+          await assert.rejects(request(), InvalidDataError);
+        }
+        // A plan for another installation than the slot that was locked says nothing about its guard.
+        t.planner.tamper = (p) => ({
+          ...p,
+          plan: { ...p.plan, binding: { ...p.plan.binding, targetEpoch: 4 } },
+        });
+        await assert.rejects(request(), StateConflictError);
+        t.planner.tamper = null;
+        // The disabled build plans nothing, and nothing is ever created.
+        t.planner.disabled = true;
+        await assert.rejects(request(), refusedWith('m4a_disabled'));
+        assert.equal(await t.runs.getRun(ids.run), null);
+        assert.equal(await t.store.findRequest(ids.key), null);
+        assert.deepEqual(await actions(t), []);
+        t.planner.disabled = false;
+        // Identifiers that are not three distinct canonical UUIDs are refused before anything is planned.
+        const planned = t.planner.planned();
+        await assert.rejects(
+          t.store.requestRun({
+            request: { idempotencyKey: ids.key },
+            ids: { ...m4aRunIdsOf(3), approvalId: m4aRunIdsOf(3).runId },
+            authority: m4aAuthorityFor('request', ids.key, REQUESTER_SESSION, REQUESTER),
+          }),
+          InvalidDataError,
+        );
+        assert.equal(t.planner.planned(), planned);
+        const { write } = await requested(t, 3);
+        assert.equal(write.replayed, false);
+      });
+    });
+
+    it('rolls the whole request back when its audit fails, or a fault comes before the commit', async () => {
+      let failing = true;
+      let fault: string | null = null;
+      await withSuite(
+        make,
+        {
+          failAudit: () => failing,
+          hooks: {
+            beforeCommit: (operation) => {
+              if (operation === fault) {
+                throw new Error('the connection broke before the commit');
+              }
+            },
+          },
+        },
+        async (t) => {
+          const ids = m4aIds(4);
+          await assert.rejects(requested(t, 4), M4aCommitUnknownError);
+          assert.equal(await t.runs.getRun(ids.run), null);
+          assert.equal(await t.store.findRequest(ids.key), null);
+          failing = false;
+          fault = 'requestRun';
+          await assert.rejects(requested(t, 4), M4aCommitUnknownError);
+          assert.equal(await t.runs.getRun(ids.run), null);
+          assert.deepEqual(await actions(t), []);
+          fault = null;
+          const { write } = await requested(t, 4);
+          assert.equal(write.replayed, false);
+          assert.deepEqual(await eventTypes(t, ids.run), ['run.created', 'run.request_approval']);
+        },
+      );
+    });
+
+    it('keeps a commit whose answer was lost, and the repeat finds it', async () => {
+      let fault: string | null = 'requestRun';
+      await withSuite(
+        make,
+        {
+          hooks: {
+            afterCommit: (operation) => {
+              if (operation === fault) {
+                fault = null;
+                throw new Error('the answer was lost after the commit');
+              }
+            },
+          },
+        },
+        async (t) => {
+          const ids = m4aIds(5);
+          await assert.rejects(requested(t, 5), M4aCommitUnknownError);
+          assert.equal((await t.runs.getRun(ids.run))?.state, 'awaiting_approval');
+          const { write } = await requested(t, 5);
+          assert.equal(write.replayed, true);
+          assert.deepEqual(await actions(t), ['m4a.run.requested']);
+        },
+      );
+    });
+
+    it('moves the run with its decision, once, and the actor is the session’s user', async () => {
+      let failing = false;
+      await withSuite(make, { failAudit: () => failing }, async (t) => {
+        const { ids, plan } = await requested(t, 6);
+        const input = {
+          runId: ids.run,
+          request: approval(6, plan.planHash, plan.binding.envelopeHash),
+          authority: m4aAuthorityFor('approve', ids.run),
+        };
+        t.clock.time = T0 + MIN;
+        failing = true;
+        await assert.rejects(t.store.decide(input), M4aCommitUnknownError);
+        failing = false;
+        assert.equal((await t.runs.getRun(ids.run))?.state, 'awaiting_approval');
+        assert.equal(await t.store.getDecision(ids.run), null);
+        const first = await t.store.decide(input);
+        assert.equal(first.replayed, false);
+        assert.equal(first.run.state, 'queued');
+        assert.deepEqual(first.decision.decidedBy, OWNER);
+        assert.equal(first.decision.stepUp, true);
+        const again = await t.store.decide(input);
+        assert.equal(again.replayed, true);
+        assert.equal(again.run.state, 'queued');
+        await assert.rejects(
+          t.store.decide({
+            ...input,
+            request: approval(6, plan.planHash, plan.binding.envelopeHash, m4aTestId(0x9903)),
+          }),
+          refusedWith('m4a_decision_conflict'),
+        );
+        assert.deepEqual(await eventTypes(t, ids.run), [
+          'run.created',
+          'run.request_approval',
+          'run.approve',
+        ]);
+        assert.deepEqual(await actions(t), ['m4a.run.requested', 'm4a.approval.granted']);
+        await assertDense(t, ids.run);
+      });
+    });
+
+    it('ends a rejected run as cancelled, with the audit of the rejection', async () => {
+      await withSuite(make, {}, async (t) => {
+        const { ids, plan } = await requested(t, 7);
+        t.clock.time = T0 + MIN;
+        const rejected = await t.store.decide({
+          runId: ids.run,
+          request: { decision: 'reject', idempotencyKey: ids.decisionKey, planHash: plan.planHash },
+          authority: m4aAuthorityFor('reject', ids.run),
+        });
+        assert.equal(rejected.run.state, 'cancelled');
+        assert.equal(rejected.run.finishedAt, T0 + MIN);
+        assert.deepEqual(await actions(t), ['m4a.run.requested', 'm4a.approval.rejected']);
+      });
+    });
+
+    it('holds a person’s transaction only on a sealed authority for it, of a live owner session, replays included', async () => {
+      await withSuite(make, {}, async (t) => {
+        const { ids, plan } = await requested(t, 21);
+        const request = approval(21, plan.planHash, plan.binding.envelopeHash);
+        const decide = (authority: M4aAuthority) =>
+          t.store.decide({ runId: ids.run, request, authority });
+        t.clock.time = T0 + MIN;
+        const good = m4aAuthorityFor('approve', ids.run);
+        // Built by the caller, or changed after it was sealed: not an authority.
+        await assert.rejects(
+          decide({ ...good, seal: '0'.repeat(64) }),
+          authorityRefused('authority_unverified'),
+        );
+        await assert.rejects(
+          decide({ ...good, seal: 'not a seal' }),
+          authorityRefused('authority_unverified'),
+        );
+        await assert.rejects(
+          decide({ ...good, userId: REQUESTER.id }),
+          authorityRefused('authority_unverified'),
+        );
+        await assert.rejects(
+          decide({ ...good, sessionEpoch: '2' }),
+          authorityRefused('authority_unverified'),
+        );
+        // Sealed, but for another operation or another run.
+        await assert.rejects(
+          decide(m4aAuthorityFor('reject', ids.run)),
+          authorityRefused('authority_mismatch'),
+        );
+        await assert.rejects(
+          decide(m4aAuthorityFor('approve', m4aIds(22).run)),
+          authorityRefused('authority_mismatch'),
+        );
+        // The session as it is now, inside the transaction: its stage, its expiry, its user and their epoch and role.
+        const live = m4aSessionRow(OWNER_SESSION, OWNER);
+        for (const [change, reason] of [
+          [{ stage: 'password_verified' }, 'session_invalid'],
+          [{ expiresAt: T0 + MIN }, 'session_invalid'],
+          [{ absoluteExpiresAt: T0 + MIN }, 'session_invalid'],
+          [{ userActive: false }, 'session_invalid'],
+          [{ sameEpoch: false }, 'session_invalid'],
+          [{ credentialEpoch: '2' }, 'session_invalid'],
+          [{ role: 'operator' }, 'not_owner'],
+          [{ elevatedUntil: null }, 'step_up_required'],
+          [{ elevatedUntil: T0 + MIN }, 'step_up_required'],
+        ] as const) {
+          await t.sessions.put({ ...live, ...change });
+          await assert.rejects(decide(good), authorityRefused(reason));
+        }
+        await t.sessions.remove(OWNER_SESSION);
+        await assert.rejects(decide(good), authorityRefused('session_invalid'));
+        assert.equal((await t.runs.getRun(ids.run))?.state, 'awaiting_approval');
+        assert.equal(await t.store.getDecision(ids.run), null);
+        assert.deepEqual(await actions(t), ['m4a.run.requested']);
+        // A rejection needs no step-up; it is recorded that there was none.
+        await t.sessions.put({ ...live, elevatedUntil: null });
+        const rejected = await t.store.decide({
+          runId: ids.run,
+          request: { decision: 'reject', idempotencyKey: ids.decisionKey, planHash: plan.planHash },
+          authority: m4aAuthorityFor('reject', ids.run),
+        });
+        assert.equal(rejected.decision.stepUp, false);
+        // A replay needs the authority of the first, still live: after the session ended it is refused, not replayed.
+        await t.sessions.remove(OWNER_SESSION);
+        await assert.rejects(
+          t.store.decide({
+            runId: ids.run,
+            request: {
+              decision: 'reject',
+              idempotencyKey: ids.decisionKey,
+              planHash: plan.planHash,
+            },
+            authority: m4aAuthorityFor('reject', ids.run),
+          }),
+          authorityRefused('session_invalid'),
+        );
+        // A request and a cancel hold on the same rules.
+        await t.sessions.put({ ...m4aSessionRow(REQUESTER_SESSION, REQUESTER), role: 'observer' });
+        await assert.rejects(requested(t, 23), authorityRefused('not_owner'));
+        assert.equal(await t.runs.getRun(m4aIds(23).run), null);
+        await assert.rejects(
+          t.store.cancel({ runId: ids.run, authority: m4aAuthorityFor('cancel', ids.run) }),
+          authorityRefused('session_invalid'),
+        );
+      });
+    });
+
+    it('never lets a generic entry point create, move, claim or finish an M4a run', async () => {
+      await withSuite(make, {}, async (t) => {
+        const { runPlan } = m4aBoundPlan(8);
+        await assert.rejects(
+          t.runs.createRun({
+            id: m4aIds(8).run,
+            plan: runPlan,
+            risk: 'high',
+            requestedBy: null,
+            now: T0,
+          }),
+          genericEntry,
+        );
+        const { ids, plan } = await requested(t, 9);
+        for (const event of ['approve', 'reject', 'cancel'] as const) {
+          await assert.rejects(t.runs.applyEvent(ids.run, event, { now: T0 }), genericEntry);
+        }
+        await assert.rejects(t.runs.requestCancel(ids.run, T0), genericEntry);
+        await assert.rejects(t.runs.requestPause(ids.run, T0), genericEntry);
+        t.clock.time = T0 + 2 * MIN;
+        await t.store.decide({
+          runId: ids.run,
+          request: approval(9, plan.planHash, plan.binding.envelopeHash),
+          authority: m4aAuthorityFor('approve', ids.run),
+        });
+        assert.equal(
+          await t.runs.claimNext({ workerId: 'generic', now: T0 + 3 * MIN, leaseMs: LEASE }),
+          null,
+        );
+        const claim = await claimed(t, T0 + 3 * MIN);
+        await assert.rejects(
+          t.runs.finishRun(claim, 'succeed', { now: T0 + 3 * MIN }),
+          genericEntry,
+        );
+        await assert.rejects(t.runs.finishRun(claim, 'fail', { now: T0 + 3 * MIN }), genericEntry);
+        // Nothing at all is appended to the timeline of an M4a run by a holder: not an M4a event, not a run event, not
+        // a step or a lock event.
+        for (const type of [
+          'm4a.attempt.resolved',
+          'run.succeed',
+          'step.succeed',
+          'locks.acquired',
+        ] as const) {
+          await assert.rejects(t.runs.appendEvent(claim, type, {}, T0 + 3 * MIN), genericEntry);
+        }
+        // A takeover by the generic loop never happens either, not even after the lease ran out.
+        assert.equal(
+          await t.runs.claimNext({
+            workerId: 'generic',
+            now: T0 + 3 * MIN + 2 * LEASE,
+            leaseMs: LEASE,
+          }),
+          null,
+        );
+        assert.equal((await t.runs.getRun(ids.run))?.state, 'running');
+      });
+    });
+
+    it('claims an approved run once, takes it over after its lease, and reserves under the live claim only', async () => {
+      await withSuite(make, {}, async (t) => {
+        const { ids } = await approved(t, 10);
+        const first = await claimed(t, T0 + 3 * MIN);
+        assert.equal(first.fence, 1);
+        t.clock.time = T0 + 3 * MIN + 1;
+        assert.equal(
+          await t.store.claimNextM4a({ workerId: 'm4a-worker-b', leaseMs: LEASE }),
+          null,
+        );
+        // A reservation by a worker that is not the holder writes nothing.
+        await assert.rejects(
+          t.store.reserveForExecution({
+            claim: { ...first, workerId: 'm4a-worker-b' },
+            actor: OWNER,
+          }),
+          FenceLostError,
+        );
+        // The lease ran out: the holder can no longer reserve, and another executor takes the run over.
+        t.clock.time = T0 + 3 * MIN + LEASE;
+        await assert.rejects(
+          t.store.reserveForExecution({ claim: first, actor: OWNER }),
+          FenceLostError,
+        );
+        const second = await claimed(t, T0 + 3 * MIN + LEASE, 'm4a-worker-b');
+        assert.equal(second.fence, 2);
+        await assert.rejects(
+          t.store.reserveForExecution({ claim: first, actor: OWNER }),
+          FenceLostError,
+        );
+        assert.equal(await t.store.getAttempt(ids.attempt), null);
+        const reserved = await t.store.reserveForExecution({ claim: second, actor: OWNER });
+        assert.equal(reserved.kind, 'reserved');
+        const replay = await t.store.reserveForExecution({ claim: second, actor: OWNER });
+        assert.equal(replay.kind, 'reserved');
+        assert.equal(replay.replayed, true);
+        assert.deepEqual(await actions(t), [
+          'm4a.run.requested',
+          'm4a.approval.granted',
+          'm4a.attempt.reserved',
+        ]);
+        await assertDense(t, ids.run);
+      });
+    });
+
+    it('lets a holder of an M4a run write only while its lease runs by the database’s clock, whatever time it says', async () => {
+      await withSuite(make, {}, async (t) => {
+        await approved(t, 24);
+        const claim = await claimed(t, T0 + 3 * MIN);
+        // A renewal counts from the database's clock, not from the earlier time the holder gives.
+        t.clock.time = T0 + 5 * MIN;
+        const renewed = await t.runs.renewLease(claim, { now: T0, leaseMs: LEASE });
+        assert.equal(renewed.leaseExpiresAt, T0 + 5 * MIN + LEASE);
+        // Every time a holder write keeps is the database's, read once in it: neither an earlier nor a later one it says.
+        const begun = await t.runs.beginStep(claim, 0, { now: T0 });
+        assert.equal(begun.startedAt, T0 + 5 * MIN);
+        t.clock.time = T0 + 6 * MIN;
+        // A step of an M4a run goes back, or fails, only with what the contract lists, and the store writes the text:
+        // a free reason, a code of another list or a receiver's words are refused before anything is written.
+        for (const reason of ['later', 'receiver printed: /etc/secret', '']) {
+          await assert.rejects(
+            t.runs.deferStep(claim, 0, { now: T0, reason }),
+            (error: unknown) => {
+              assert.ok(error instanceof InvalidDataError, String(error));
+              assert.equal(error.message.includes('secret'), false, error.message);
+              return true;
+            },
+          );
+        }
+        const deferred = await t.runs.deferStep(claim, 0, {
+          now: T0 + 9 * HOUR,
+          reason: 'window_closed',
+        });
+        assert.equal(deferred.state, 'pending');
+        await t.runs.beginStep(claim, 0, { now: T0 + 9 * HOUR });
+        for (const code of ['test_failure', 'M4A_DISABLED', 'receiver printed: /etc/secret']) {
+          await assert.rejects(
+            t.runs.failStep(claim, 0, { now: T0, code, message: 'a test failure' }),
+            InvalidDataError,
+          );
+        }
+        assert.equal((await t.runs.getSteps(claim.runId))[0]?.state, 'running');
+        const failedAt = await t.runs.failStep(claim, 0, {
+          now: T0 + 9 * HOUR,
+          code: 'm4a_admission_refused',
+          message: 'receiver printed: /etc/secret',
+        });
+        assert.equal(failedAt.finishedAt, T0 + 6 * MIN);
+        assert.equal(failedAt.errorCode, 'm4a_admission_refused');
+        assert.equal(failedAt.errorMessage, M4A_ERROR_MESSAGES.m4a_admission_refused);
+        const timeline = await t.runs.listEvents(claim.runId, 0, 100);
+        for (const type of ['step.start', 'step.defer', 'step.fail']) {
+          const times = timeline.filter((event) => event.type === type).map((event) => event.at);
+          assert.ok(times.length > 0, type);
+          assert.ok(
+            times.every((time) => time === T0 + 5 * MIN || time === T0 + 6 * MIN),
+            `${type}: ${times.join(', ')}`,
+          );
+        }
+        // A refusal of a holder write of an M4a run has a fixed text: no name of a worker the caller gave.
+        await assert.rejects(
+          t.runs.renewLease(
+            { ...claim, workerId: 'worker <b>not-the-holder</b>' },
+            { now: T0, leaseMs: LEASE },
+          ),
+          (error: unknown) => {
+            assert.ok(error instanceof FenceLostError, String(error));
+            assert.equal(error.message.includes('not-the-holder'), false, error.message);
+            return true;
+          },
+        );
+        // At the exact deadline the lease has run out: no renewal, no lock, no step, whatever time the holder says.
+        t.clock.time = T0 + 5 * MIN + LEASE;
+        const before = T0 + 5 * MIN + LEASE - 1;
+        await assert.rejects(
+          t.runs.renewLease(claim, { now: before, leaseMs: LEASE }),
+          FenceLostError,
+        );
+        await assert.rejects(
+          t.runs.acquireLocks(claim, { now: before, ttlMs: LEASE }),
+          FenceLostError,
+        );
+        await assert.rejects(
+          t.runs.checkpointStep(claim, 0, { now: before, output: null, undo: [] }),
+          FenceLostError,
+        );
+        await assert.rejects(
+          t.runs.deferStep(claim, 0, { now: before, reason: 'later' }),
+          FenceLostError,
+        );
+        await assert.rejects(t.store.reserveForExecution({ claim, actor: OWNER }), FenceLostError);
+      });
+    });
+
+    it('fails the run without an attempt when the approval lapsed before the reservation', async () => {
+      await withSuite(make, {}, async (t) => {
+        const { ids } = await approved(t, 11);
+        const claim = await claimed(t, T0 + 30 * MIN);
+        const got = await t.store.reserveForExecution({ claim, actor: OWNER });
+        assert.equal(got.kind, 'approval_unusable');
+        assert.equal(got.run.state, 'failed');
+        assert.equal(await t.store.getAttempt(ids.attempt), null);
+        assert.deepEqual(await t.runs.listLocks(), []);
+      });
+    });
+
+    it('settles a verified success with the run, its locks and the guard, and replays an unknown commit', async () => {
+      let fault: string | null = null;
+      await withSuite(
+        make,
+        {
+          hooks: {
+            afterCommit: (operation) => {
+              if (operation === fault) {
+                fault = null;
+                throw new Error('the answer was lost after the commit');
+              }
+            },
+          },
+        },
+        async (t) => {
+          const { ids, claim, sendToken } = await sent(t, 12);
+          const { terminal, succeeded } = await checkpointed(t, 12, claim);
+          await recorded(t, 12, claim, sendToken, terminal as unknown as JsonValue);
+          t.clock.time = T0 + 5 * MIN;
+          fault = 'settle';
+          await assert.rejects(
+            t.store.settle({ claim, outcome: succeeded, sendToken }),
+            M4aCommitUnknownError,
+          );
+          const again = await t.store.settle({ claim, outcome: succeeded, sendToken });
+          assert.equal(again.replayed, true);
+          assert.equal(again.run.state, 'succeeded');
+          assert.equal(again.attempt.release !== null, true);
+          // The outcome stands: a later `lost` is refused, by this holder or anyone.
+          await assert.rejects(
+            t.store.settle({ claim, outcome: lostOutcome(12), sendToken }),
+            StateConflictError,
+          );
+          assert.deepEqual(await t.runs.listLocks(), []);
+          const run = await t.runs.getRun(ids.run);
+          assert.equal(run?.workerId, null);
+          assert.equal(run.leaseExpiresAt, null);
+          assert.equal((await eventTypes(t, ids.run)).at(-1), 'm4a.attempt.resolved');
+          await assertDense(t, ids.run);
+        },
+      );
+    });
+
+    it('settles nothing on the hold of the send before its winner recorded what the send did, not even lost', async () => {
+      await withSuite(make, {}, async (t) => {
+        const { ids, claim, sendToken } = await sent(t, 25);
+        const { terminal, succeeded } = await checkpointed(t, 25, claim);
+        // A second call of the same hold loses the claim; it does not know what the winner's send did, and the
+        // winner may still wait for its answer: whatever it settles is refused, `lost` too, and nothing is written.
+        assert.deepEqual(
+          (await t.store.claimDispatch(m4aClaimOf(25, T0 + 4 * MIN, { fence: claim.fence }))).kind,
+          'not_owner',
+        );
+        t.clock.time = T0 + 5 * MIN;
+        for (const outcome of [lostOutcome(25), succeeded]) {
+          await assert.rejects(t.store.settle({ claim, outcome }), StateConflictError);
+          await assert.rejects(t.store.settle({ claim, outcome, sendToken }), StateConflictError);
+        }
+        assert.equal((await t.store.getAttempt(ids.attempt))?.outcome, null);
+        assert.equal((await t.runs.getRun(ids.run))?.state, 'running');
+        // The winner records the answer that came back, and settles on exactly that answer.
+        await recorded(t, 25, claim, sendToken, terminal as unknown as JsonValue);
+        await assert.rejects(
+          t.store.settle({
+            claim,
+            outcome: {
+              ...succeeded,
+              terminal: m4aTerminalOf(25, 'created', T0 + 3 * MIN + 2, 99, {
+                envelopeHash: m4aBoundPlan(25).plan.binding.envelopeHash,
+              }),
+            },
+            sendToken,
+          }),
+          StateConflictError,
+        );
+        const done = await t.store.settle({ claim, outcome: succeeded, sendToken });
+        assert.equal(done.run.state, 'succeeded');
+      });
+    });
+
+    it('settles on the winning hold only with the winner’s send token, even after the winner recorded its result', async () => {
+      await withSuite(make, {}, async (t) => {
+        const { ids, claim, sendToken } = await sent(t, 30);
+        const { terminal, succeeded } = await checkpointed(t, 30, claim);
+        // A second call of the same hold loses the claim: it has the same claim, and no token.
+        assert.equal(
+          (await t.store.claimDispatch(m4aClaimOf(30, T0 + 4 * MIN, { fence: claim.fence }))).kind,
+          'not_owner',
+        );
+        // The winner records what came back; the loser runs between that record and the winner's settlement.
+        await recorded(t, 30, claim, sendToken, terminal as unknown as JsonValue);
+        t.clock.time = T0 + 5 * MIN;
+        for (const token of [undefined, null, m4aTestId(0x7778)]) {
+          for (const outcome of [lostOutcome(30), succeeded]) {
+            await assert.rejects(
+              t.store.settle({
+                claim,
+                outcome,
+                ...(token === undefined ? {} : { sendToken: token }),
+              }),
+              StateConflictError,
+            );
+          }
+        }
+        assert.equal((await t.store.getAttempt(ids.attempt))?.outcome, null);
+        assert.equal((await t.runs.getRun(ids.run))?.state, 'running');
+        // The winner settles on what it recorded.
+        const done = await t.store.settle({ claim, outcome: succeeded, sendToken });
+        assert.equal(done.run.state, 'succeeded');
+        // The loser is not told that it settled, not even as a replay of the winner's outcome; the winner is.
+        await assert.rejects(t.store.settle({ claim, outcome: succeeded }), StateConflictError);
+        assert.equal(
+          (await t.store.settle({ claim, outcome: succeeded, sendToken })).replayed,
+          true,
+        );
+      });
+    });
+
+    it('settles after a takeover only as lost unless the winner recorded the answer, and never for the old holder', async () => {
+      await withSuite(make, {}, async (t) => {
+        const { ids, claim } = await sent(t, 13);
+        const later = T0 + 3 * MIN + LEASE;
+        const second = await claimed(t, later, 'm4a-worker-b');
+        // The new holder checkpoints the receiver's terminal answer with the send step, observes the slot owned by the
+        // attempt and checks the verification in: everything a success needs but the winner's record of the send. No
+        // checkpoint of a holder is an answer of the receiver, so the success is refused (run 29 below is the same run
+        // with that record, and succeeds).
+        const { terminal, succeeded } = await checkpointed(t, 13, second, later + 1);
+        await assert.rejects(t.store.settle({ claim, outcome: lostOutcome(13) }), FenceLostError);
+        await assert.rejects(
+          t.store.settle({ claim: second, outcome: succeeded }),
+          StateConflictError,
+        );
+        assert.equal((await t.store.getAttempt(ids.attempt))?.outcome, null);
+        // Nor can it write the winner's result: it has no token of a claim it won.
+        assert.deepEqual(
+          await t.store.recordSendResult({
+            runId: ids.run,
+            attemptId: ids.attempt,
+            fence: second.fence,
+            sendToken: m4aTestId(0x7779),
+            answer: terminal as unknown as JsonValue,
+          }),
+          { kind: 'not_owner' },
+        );
+        const lost = await t.store.settle({ claim: second, outcome: lostOutcome(13) });
+        assert.equal(lost.run.state, 'awaiting_input');
+        assert.equal(lost.run.waiting, M4A_LOST_WAITING);
+        assert.equal(lost.attempt.release, null);
+        await assert.rejects(
+          t.store.cancel({ runId: ids.run, authority: m4aAuthorityFor('cancel', ids.run) }),
+          refusedWith('m4a_guard_held'),
+        );
+      });
+    });
+
+    it('settles a success after a takeover on the answer the winner recorded, and the rest the new holder did', async () => {
+      await withSuite(make, {}, async (t) => {
+        const { ids, claim, sendToken } = await sent(t, 29);
+        // The same run as run 13 above, but the winner recorded the receiver's answer while its lease ran.
+        t.clock.time = T0 + 3 * MIN + 2;
+        await recorded(t, 29, claim, sendToken, terminalOf(29) as unknown as JsonValue);
+        const later = T0 + 3 * MIN + LEASE;
+        const second = await claimed(t, later, 'm4a-worker-b');
+        const { succeeded } = await checkpointed(t, 29, second, later + 1);
+        const done = await t.store.settle({ claim: second, outcome: succeeded });
+        assert.equal(done.run.state, 'succeeded');
+        assert.equal((await t.store.getAttempt(ids.attempt))?.outcome?.outcome, 'succeeded');
+      });
+    });
+
+    it('fails a step only with a code of the contract and its fixed text', async () => {
+      await withSuite(make, {}, async (t) => {
+        const { ids, claim, sendToken } = await sent(t, 26);
+        await recorded(t, 26, claim, sendToken, null);
+        t.clock.time = T0 + 4 * MIN;
+        await t.runs.beginStep(claim, 0, { now: T0 + 4 * MIN });
+        await assert.rejects(
+          t.store.settle({
+            claim,
+            outcome: lostOutcome(26),
+            failedStep: { index: 0, code: 'receiver printed: /etc/secret' as never },
+            sendToken,
+          }),
+          InvalidDataError,
+        );
+        const lost = await t.store.settle({
+          claim,
+          outcome: lostOutcome(26),
+          failedStep: { index: 0, code: 'm4a_commit_unknown' },
+          sendToken,
+        });
+        assert.equal(lost.run.state, 'awaiting_input');
+        const [step] = await t.runs.getSteps(ids.run);
+        assert.equal(step?.state, 'failed');
+        assert.equal(step.errorCode, 'm4a_commit_unknown');
+        assert.equal(step.errorMessage, M4A_ERROR_MESSAGES.m4a_commit_unknown);
+      });
+    });
+
+    it('cancels at once while nothing was or can be sent, and only asks once a send was possible', async () => {
+      let failing = false;
+      await withSuite(make, { failAudit: () => failing }, async (t) => {
+        // Awaiting approval: cancelled, with the audit of the request.
+        const a = await requested(t, 14);
+        const cancelA = { runId: a.ids.run, authority: m4aAuthorityFor('cancel', a.ids.run) };
+        failing = true;
+        await assert.rejects(t.store.cancel(cancelA), M4aCommitUnknownError);
+        failing = false;
+        assert.equal((await t.runs.getRun(a.ids.run))?.cancelRequestedAt, null);
+        const cancelled = await t.store.cancel(cancelA);
+        assert.equal(cancelled.kind, 'cancelled');
+        assert.equal(cancelled.run.state, 'cancelled');
+
+        // Held, reserved and not sent: the send is closed in the same transaction, the guard released.
+        const b = await approved(t, 15);
+        const claim = await claimed(t, T0 + 3 * MIN);
+        await t.store.reserveForExecution({ claim, actor: OWNER });
+        const closed = await t.store.cancel({
+          runId: b.ids.run,
+          authority: m4aAuthorityFor('cancel', b.ids.run),
+        });
+        assert.equal(closed.kind, 'cancelled');
+        assert.equal(closed.attempt?.outcome?.failure, 'cancelled_before_send');
+        assert.notEqual(closed.attempt.release, null);
+        assert.deepEqual(
+          (
+            await t.store.claimDispatch(
+              m4aClaimOf(15, T0 + 3 * MIN + 1, {
+                fence: claim.fence,
+                envelopeHash: b.plan.binding.envelopeHash,
+              }),
+            )
+          ).kind,
+          'not_owner',
+        );
+        await assert.rejects(t.store.reserveForExecution({ claim, actor: OWNER }), FenceLostError);
+        assert.deepEqual(await t.runs.listLocks(), []);
+
+        // Sent: only a request; a later lost outcome keeps it and parks the run for a person.
+        const c = await sent(t, 16);
+        const cancelC = { runId: c.ids.run, authority: m4aAuthorityFor('cancel', c.ids.run) };
+        const asked = await t.store.cancel(cancelC);
+        assert.equal(asked.kind, 'requested');
+        assert.notEqual(asked.run.cancelRequestedAt, null);
+        assert.equal(asked.run.state, 'running');
+        const repeat = await t.store.cancel(cancelC);
+        assert.equal(repeat.kind, 'requested');
+        // A pending cancel never makes the caller's `cancelled_before_send` true after a send.
+        await recorded(t, 16, c.claim, c.sendToken, null);
+        await assert.rejects(
+          t.store.settle({
+            claim: c.claim,
+            outcome: {
+              ...lostOutcome(16),
+              outcome: 'failed',
+              failure: 'cancelled_before_send',
+              uncertainty: null,
+            },
+            sendToken: c.sendToken,
+          }),
+          (error: unknown) =>
+            error instanceof InvalidDataError || error instanceof StateConflictError,
+        );
+        const lost = await t.store.settle({
+          claim: c.claim,
+          outcome: lostOutcome(16),
+          sendToken: c.sendToken,
+        });
+        assert.equal(lost.run.state, 'awaiting_input');
+        assert.notEqual(lost.run.cancelRequestedAt, null);
+        const cancels = (await actions(t)).filter(
+          (action) => action === 'm4a.run.cancel_requested',
+        );
+        assert.equal(cancels.length, 3);
+      });
+    });
+
+    it('names the audit entry of a cancel in the event of its request', async () => {
+      await withSuite(make, {}, async (t) => {
+        const { ids } = await requested(t, 27);
+        t.clock.time = T0 + MIN;
+        await t.store.cancel({ runId: ids.run, authority: m4aAuthorityFor('cancel', ids.run) });
+        const audit = await t.audit();
+        const entry = audit.find((seen) => seen.action === 'm4a.run.cancel_requested');
+        assert.ok(entry !== undefined);
+        const event = (await t.runs.listEvents(ids.run, 0, 100)).find(
+          (seen) => seen.type === 'run.cancel_requested',
+        );
+        assert.deepEqual(event?.data, { auditSeq: entry.seq });
+      });
+    });
+
+    it('ends a run cancelled only for a cancel it keeps, never on the caller’s word', async () => {
+      await withSuite(make, {}, async (t) => {
+        const { ids, plan } = await approved(t, 28);
+        const claim = await claimed(t, T0 + 3 * MIN);
+        await t.store.reserveForExecution({ claim, actor: OWNER });
+        const transition = m4aClaimOf(28, T0 + 3 * MIN, {
+          fence: claim.fence,
+          envelopeHash: plan.binding.envelopeHash,
+        });
+        assert.equal((await t.store.abandonDispatch(transition)).kind, 'abandoned');
+        await assert.rejects(
+          t.store.settle({
+            claim,
+            outcome: {
+              ...lostOutcome(28),
+              outcome: 'failed',
+              failure: 'cancelled_before_send',
+              uncertainty: null,
+            },
+          }),
+          StateConflictError,
+        );
+        assert.equal((await t.store.getAttempt(ids.attempt))?.outcome, null);
+      });
+    });
+
+    it('carries a cancel out at the next M4a claim when nobody held the run live', async () => {
+      await withSuite(make, {}, async (t) => {
+        const { ids } = await approved(t, 17);
+        const claim = await claimed(t, T0 + 3 * MIN);
+        await t.store.reserveForExecution({ claim, actor: OWNER });
+        // The lease ran out with the attempt reserved: no abandonment can be made for its holder now.
+        t.clock.time = T0 + 3 * MIN + LEASE;
+        const asked = await t.store.cancel({
+          runId: ids.run,
+          authority: m4aAuthorityFor('cancel', ids.run),
+        });
+        assert.equal(asked.kind, 'requested');
+        t.clock.time = T0 + 3 * MIN + LEASE + 1;
+        const got = await t.store.claimNextM4a({ workerId: 'm4a-worker-b', leaseMs: LEASE });
+        assert.equal(got?.kind, 'cancelled');
+        assert.equal(got.run.state, 'cancelled');
+        assert.equal(got.attempt?.outcome?.failure, 'cancelled_before_send');
+        await assertDense(t, ids.run);
+      });
+    });
+
+    it('cancels an approved rollback that was never reserved, through the edge only M4a takes', async () => {
+      await withSuite(make, {}, async (t) => {
+        // A rollback of an attempt that does not exist is refused, writing nothing.
+        await assert.rejects(
+          requested(t, 18, 'rollback', m4aTestId(0x7777)),
+          refusedWith('m4a_rollback_unavailable'),
+        );
+        assert.equal(await t.runs.getRun(m4aIds(18).run), null);
+        // The source: a verified apply.
+        const { ids: source, claim, sendToken } = await sent(t, 19);
+        const { terminal, succeeded } = await checkpointed(t, 19, claim);
+        await recorded(t, 19, claim, sendToken, terminal as unknown as JsonValue);
+        t.clock.time = T0 + 5 * MIN;
+        await t.store.settle({ claim, outcome: succeeded, sendToken });
+        const r = await requested(t, 20, 'rollback', source.attempt, T0 + 5 * MIN + 1);
+        t.clock.time = T0 + 6 * MIN;
+        const decided = await t.store.decide({
+          runId: r.ids.run,
+          request: approval(20, r.plan.planHash, r.plan.binding.envelopeHash),
+          authority: m4aAuthorityFor('approve', r.ids.run),
+        });
+        assert.equal(decided.run.state, 'rollback_requested');
+        await assert.rejects(
+          t.runs.applyEvent(r.ids.run, 'cancel', { now: T0 + 6 * MIN }),
+          genericEntry,
+        );
+        assert.equal(
+          await t.runs.claimNext({ workerId: 'generic', now: T0 + 7 * MIN, leaseMs: LEASE }),
+          null,
+        );
+        const rollbackClaim = await claimed(t, T0 + 7 * MIN);
+        assert.equal((await t.runs.getRun(rollbackClaim.runId))?.state, 'rolling_back');
+        const cancelled = await t.store.cancel({
+          runId: r.ids.run,
+          authority: m4aAuthorityFor('cancel', r.ids.run),
+        });
+        assert.equal(cancelled.kind, 'cancelled');
+        assert.equal(cancelled.run.state, 'cancelled');
+        assert.equal(await t.store.getAttempt(r.ids.attempt), null);
+      });
+    });
+  });
+}

@@ -1,4 +1,5 @@
-// The exact catalog of the M4a records (ADR 0057, migration `20261227000000_m4a_records`): every column, every CHECK as
+// The exact catalog of the M4a records (ADR 0057, migrations `20261227000000_m4a_records` and
+// `20261228000000_m4a_send_results`, see `M4aCatalogVersion`): every column, every CHECK as
 // PostgreSQL 17 deparses it, every primary key, unique index and foreign key (with its referenced columns, actions and
 // deferrability), the append-only triggers, the triggers that bind a record to its own audit event, the bodies of their
 // two routines, and the internal triggers through which PostgreSQL enforces the foreign keys (all enabled: a key whose
@@ -21,7 +22,34 @@ export const M4A_TABLES = [
   'm4a_outcomes',
   'm4a_resolutions',
   'm4a_guard_releases',
+  'm4a_send_results',
 ] as const;
+
+/**
+ * The versions of the catalog that a database may hold: `records` as `20261227000000_m4a_records` left it (the twelve
+ * tables, which the migration coordinator admits as the layout `pre_m4a_send_results`), `current` with
+ * `20261228000000_m4a_send_results` on top. The runtime attests `current` only.
+ */
+export type M4aCatalogVersion = 'records' | 'current';
+
+/** The objects that `20261228000000_m4a_send_results` added (a table, a column as `table.column`, constraints, an index). */
+const SEND_RESULT_OBJECTS: ReadonlySet<string> = new Set([
+  'm4a_send_results',
+  'm4a_dispatches.claim_digest',
+  'm4a_dispatches_claim_key',
+  'm4a_dispatches_claim_digest_check',
+  'm4a_send_results_pkey',
+  'm4a_send_results_claim_fkey',
+  'm4a_send_results_check',
+]);
+
+/** Whether an object (named as in `SEND_RESULT_OBJECTS`, of the table `table`) is in the catalog of `version`. */
+const held = (version: M4aCatalogVersion, table: string, name: string): boolean =>
+  version === 'current' || (!SEND_RESULT_OBJECTS.has(table) && !SEND_RESULT_OBJECTS.has(name));
+
+/** The tables of each version. */
+export const m4aTablesOf = (version: M4aCatalogVersion): readonly string[] =>
+  M4A_TABLES.filter((table) => held(version, table, table));
 
 export const M4A_ROUTINE = 'm4a_records_refuse_change';
 /** The body of the routine exactly as the migration writes it (PostgreSQL keeps the text between the dollar quotes). */
@@ -164,6 +192,7 @@ const COLUMNS: Readonly<Record<(typeof M4A_TABLES)[number], readonly Column[]>> 
     C('envelope_hash', 'v64'),
     C('fence', 'int4'),
     C('event_seq', 'int4', false),
+    C('claim_digest', 'v67', false),
   ],
   m4a_observations: [
     C('observation_id', 'uuid'),
@@ -256,6 +285,15 @@ const COLUMNS: Readonly<Record<(typeof M4A_TABLES)[number], readonly Column[]>> 
     C('outcome_guard', 'v8', false),
     C('resolution_kind', 'v16', false),
     C('released_at', 'ts'),
+  ],
+  m4a_send_results: [
+    C('attempt_id', 'uuid'),
+    C('run_id', 'uuid'),
+    C('fence', 'int4'),
+    C('claim_digest', 'v67'),
+    C('dispatched_at', 'ts'),
+    C('answer', 'jsonb'),
+    C('recorded_at', 'ts'),
   ],
 };
 
@@ -352,6 +390,15 @@ const INDEXES: readonly Index[] = [
   uq('m4a_attempts', 'm4a_attempts_run_key', 'attempt_id', 'run_id'),
   pk('m4a_dispatches', 'attempt_id'),
   uq('m4a_dispatches', 'm4a_dispatches_outcome_key', 'attempt_id', 'kind', 'at'),
+  uq(
+    'm4a_dispatches',
+    'm4a_dispatches_claim_key',
+    'attempt_id',
+    'run_id',
+    'fence',
+    'claim_digest',
+    'at',
+  ),
   pk('m4a_observations', 'observation_id'),
   uq('m4a_observations', 'm4a_observations_attempt_key', 'observation_id', 'attempt_id'),
   uq('m4a_observations', 'm4a_observations_slot_seq_key', 'target_epoch', 'slot', 'slot_seq'),
@@ -377,6 +424,7 @@ const INDEXES: readonly Index[] = [
     'generation',
   ),
   uq('m4a_guard_releases', 'm4a_guard_releases_kind_key', 'attempt_id', 'kind'),
+  pk('m4a_send_results', 'attempt_id'),
 ];
 
 /** `[table, name, columns, referenced table, referenced columns, referenced index, deferred]`; all RESTRICT, MATCH SIMPLE. */
@@ -699,6 +747,14 @@ const FOREIGN_KEYS: readonly ForeignKey[] = [
     ['attempt_id', 'kind'],
     'm4a_resolutions_release_key',
   ),
+  fk(
+    'm4a_send_results',
+    'm4a_send_results_claim_fkey',
+    ['attempt_id', 'run_id', 'fence', 'claim_digest', 'dispatched_at'],
+    'm4a_dispatches',
+    ['attempt_id', 'run_id', 'fence', 'claim_digest', 'at'],
+    'm4a_dispatches_claim_key',
+  ),
 ];
 
 /** `[table, name, columns (sorted), expression as PostgreSQL 17 deparses it]`. */
@@ -978,6 +1034,12 @@ const CHECKS: readonly Check[] = [
     `(${list('kind', ['claimed', 'abandoned'])} AND (at >= reserved_at) AND (fence >= 0) AND ((envelope_hash)::text ~ '^[0-9a-f]{64}$'::text) AND (((kind)::text = 'claimed'::text) = (event_seq IS NOT NULL)))`,
   ],
   [
+    'm4a_dispatches',
+    'm4a_dispatches_claim_digest_check',
+    ['claim_digest', 'kind'],
+    "((claim_digest IS NULL) OR (((kind)::text = 'claimed'::text) AND ((claim_digest)::text ~ '^v1:[0-9a-f]{64}$'::text)))",
+  ],
+  [
     'm4a_observations',
     'm4a_observations_check',
     [
@@ -1084,6 +1146,12 @@ const CHECKS: readonly Check[] = [
     ['kind', 'outcome_guard', 'resolution_kind'],
     `(${list('kind', ['outcome', 'resolution'])} AND (((kind)::text = 'outcome'::text) = (outcome_guard IS NOT NULL)) AND ((outcome_guard IS NULL) OR ((outcome_guard)::text = 'released'::text)) AND (((kind)::text = 'resolution'::text) = (resolution_kind IS NOT NULL)) AND ((resolution_kind IS NULL) OR ((resolution_kind)::text = 'proven_no_effect'::text)))`,
   ],
+  [
+    'm4a_send_results',
+    'm4a_send_results_check',
+    ['claim_digest', 'dispatched_at', 'fence', 'recorded_at'],
+    "((recorded_at >= dispatched_at) AND (fence >= 0) AND ((claim_digest)::text ~ '^v1:[0-9a-f]{64}$'::text))",
+  ],
 ];
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1102,23 +1170,59 @@ const TYPE_SQL: Record<string, string> = {
   varchar: "'pg_catalog.varchar'::pg_catalog.regtype::oid",
 };
 
+/**
+ * The version an object first appears in, as the expected rows carry it: 1 for `records`, 2 for what the send results
+ * added. A shape of a version compares the rows of that version and before.
+ */
+const VERSION_NUMBER: Readonly<Record<M4aCatalogVersion, number>> = { records: 1, current: 2 };
+const since = (table: string, name: string): string => (held('records', table, name) ? '1' : '2');
+
 function columnRow(table: string, [name, type, required]: Column): string {
   const varchar = type.startsWith('v');
   const sqlType = TYPE_SQL[varchar ? 'varchar' : type] ?? 'NULL::oid';
   const modifier = varchar ? Number(type.slice(1)) + 4 : type === 'ts' ? 3 : -1;
-  return `(${lit(table)}, ${lit(name)}, ${sqlType}, ${String(modifier)}, ${String(required)})`;
+  return `(${lit(table)}, ${lit(name)}, ${sqlType}, ${String(modifier)}, ${String(required)}, ${since(table, `${table}.${name}`)})`;
 }
 
-export const M4A_COLUMN_COUNT = Object.values(COLUMNS).reduce(
-  (sum, columns) => sum + columns.length,
-  0,
-);
-export const M4A_INDEX_COUNT = INDEXES.length;
-/** Primary keys, foreign keys and CHECKs: the unique indexes that are not keys have no constraint row. */
-export const M4A_CONSTRAINT_COUNT = M4A_TABLES.length + FOREIGN_KEYS.length + CHECKS.length;
-export const M4A_TRIGGER_COUNT = M4A_TABLES.length * 2 + M4A_AUDITED_TABLES.length;
-/** PostgreSQL enforces each foreign key through four internal triggers: two on the table, two on the referenced one. */
-export const M4A_FK_TRIGGER_COUNT = FOREIGN_KEYS.length * 4;
+/** The counts of the objects of a version of the catalog. */
+export function m4aCountsOf(version: M4aCatalogVersion): {
+  readonly tables: number;
+  readonly columns: number;
+  readonly indexes: number;
+  readonly constraints: number;
+  readonly triggers: number;
+  readonly fkTriggers: number;
+} {
+  const tables = m4aTablesOf(version);
+  const columns = Object.entries(COLUMNS)
+    .filter(([table]) => tables.includes(table))
+    .reduce(
+      (sum, [table, list]) =>
+        sum + list.filter(([name]) => held(version, table, `${table}.${name}`)).length,
+      0,
+    );
+  const indexes = INDEXES.filter(([table, name]) => held(version, table, name)).length;
+  const foreignKeys = FOREIGN_KEYS.filter(([table, name]) => held(version, table, name)).length;
+  const checks = CHECKS.filter(([table, name]) => held(version, table, name)).length;
+  return {
+    tables: tables.length,
+    columns,
+    indexes,
+    // Primary keys, foreign keys and CHECKs: the unique indexes that are not keys have no constraint row.
+    constraints: tables.length + foreignKeys + checks,
+    triggers:
+      tables.length * 2 + M4A_AUDITED_TABLES.filter((table) => tables.includes(table)).length,
+    // PostgreSQL enforces each foreign key through four internal triggers: two on the table, two on the referenced one.
+    fkTriggers: foreignKeys * 4,
+  };
+}
+
+const CURRENT_COUNTS = m4aCountsOf('current');
+export const M4A_COLUMN_COUNT = CURRENT_COUNTS.columns;
+export const M4A_INDEX_COUNT = CURRENT_COUNTS.indexes;
+export const M4A_CONSTRAINT_COUNT = CURRENT_COUNTS.constraints;
+export const M4A_TRIGGER_COUNT = CURRENT_COUNTS.triggers;
+export const M4A_FK_TRIGGER_COUNT = CURRENT_COUNTS.fkTriggers;
 
 const relations = M4A_TABLES.map(lit).join(', ');
 
@@ -1149,7 +1253,7 @@ export const M4A_CTES = `
       LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
      WHERE a.attnum > 0 AND NOT a.attisdropped
   ),
-  m4a_expected_columns(rel, name, type, modifier, required) AS (
+  m4a_expected_columns(rel, name, type, modifier, required, since) AS (
     VALUES ${Object.entries(COLUMNS)
       .flatMap(([table, columns]) => columns.map((column) => columnRow(table, column)))
       .join(',\n           ')}
@@ -1176,10 +1280,10 @@ export const M4A_CTES = `
       JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
       JOIN pg_catalog.pg_opclass o ON o.oid = k.opcls
   ),
-  m4a_expected_indexes(rel, name, primary_key, cols) AS (
+  m4a_expected_indexes(rel, name, primary_key, cols, since) AS (
     VALUES ${INDEXES.map(
       ([table, name, primary, columns]) =>
-        `(${lit(table)}, ${lit(name)}, ${String(primary)}, ${arr(columns)})`,
+        `(${lit(table)}, ${lit(name)}, ${String(primary)}, ${arr(columns)}, ${since(table, name)})`,
     ).join(',\n           ')}
   ),
   m4a_constraints AS (
@@ -1204,19 +1308,19 @@ export const M4A_CTES = `
            pg_catalog.pg_get_expr(c.conbin, c.conrelid, false) AS expr
       FROM m4a_relations r JOIN pg_catalog.pg_constraint c ON c.conrelid = r.oid
   ),
-  m4a_expected_constraints(rel, name, kind, cols, expr, ref_rel, ref_cols, index_name, is_deferrable, is_deferred) AS (
+  m4a_expected_constraints(rel, name, kind, cols, expr, ref_rel, ref_cols, index_name, is_deferrable, is_deferred, since) AS (
     VALUES ${[
       ...M4A_TABLES.map((table) => {
         const key = INDEXES.find(([t, , primary]) => t === table && primary);
-        return `(${lit(table)}, ${lit(`${table}_pkey`)}, 'p', ${arr(key?.[3] ?? [])}, NULL::text, NULL::text, NULL::text[], ${lit(`${table}_pkey`)}, false, false)`;
+        return `(${lit(table)}, ${lit(`${table}_pkey`)}, 'p', ${arr(key?.[3] ?? [])}, NULL::text, NULL::text, NULL::text[], ${lit(`${table}_pkey`)}, false, false, ${since(table, `${table}_pkey`)})`;
       }),
       ...FOREIGN_KEYS.map(
         ([table, name, columns, refTable, refColumns, refIndex, deferred]) =>
-          `(${lit(table)}, ${lit(name)}, 'f', ${arr(columns)}, NULL, ${lit(refTable)}, ${arr(refColumns)}, ${lit(refIndex)}, ${String(deferred)}, ${String(deferred)})`,
+          `(${lit(table)}, ${lit(name)}, 'f', ${arr(columns)}, NULL, ${lit(refTable)}, ${arr(refColumns)}, ${lit(refIndex)}, ${String(deferred)}, ${String(deferred)}, ${since(table, name)})`,
       ),
       ...CHECKS.map(
         ([table, name, columns, expression]) =>
-          `(${lit(table)}, ${lit(name)}, 'c', ${arr(columns)}, ${lit(expression)}, NULL, NULL, NULL, false, false)`,
+          `(${lit(table)}, ${lit(name)}, 'c', ${arr(columns)}, ${lit(expression)}, NULL, NULL, NULL, false, false, ${since(table, name)})`,
       ),
     ].join(',\n           ')}
   ),
@@ -1240,23 +1344,28 @@ export const M4A_CTES = `
   )`;
 
 /**
- * True exactly when the twelve tables, their keys, their CHECKs, their triggers (and the internal ones of the foreign
- * keys, all enabled) and the two routines are as migrated.
+ * True exactly when the tables of `version`, their columns, keys, CHECKs, triggers (and the internal ones of the foreign
+ * keys, all enabled) and the two routines are as migrated, and nothing of a later version is there.
  */
-export const M4A_SHAPE = `((SELECT count(*) FROM m4a_relations) = ${String(M4A_TABLES.length)}
-      AND NOT EXISTS (SELECT 1 FROM m4a_relations WHERE NOT valid)
-      AND (SELECT count(*) FROM m4a_columns) = ${String(M4A_COLUMN_COUNT)}
+export function m4aShapeOf(version: M4aCatalogVersion): string {
+  const v = String(VERSION_NUMBER[version]);
+  const counts = m4aCountsOf(version);
+  const tables = m4aTablesOf(version);
+  const audited = M4A_AUDITED_TABLES.filter((table) => tables.includes(table));
+  return `((SELECT count(*) FROM m4a_relations) = ${String(counts.tables)}
+      AND NOT EXISTS (SELECT 1 FROM m4a_relations WHERE NOT valid OR name NOT IN (${tables.map(lit).join(', ')}))
+      AND (SELECT count(*) FROM m4a_columns) = ${String(counts.columns)}
       AND NOT EXISTS (
         SELECT 1 FROM m4a_expected_columns e
           LEFT JOIN m4a_columns c ON c.rel = e.rel AND c.name = e.name
-         WHERE c.name IS NULL OR c.atttypid IS DISTINCT FROM e.type OR c.atttypmod <> e.modifier
+         WHERE e.since <= ${v} AND (c.name IS NULL OR c.atttypid IS DISTINCT FROM e.type OR c.atttypmod <> e.modifier
             OR c.attnotnull <> e.required OR c.attidentity <> '' OR c.attgenerated <> ''
-            OR c.atthasmissing OR NOT c.default_collation OR c.def IS NOT NULL
+            OR c.atthasmissing OR NOT c.default_collation OR c.def IS NOT NULL)
       )
-      AND (SELECT count(*) FROM m4a_constraints) = ${String(M4A_CONSTRAINT_COUNT)}
+      AND (SELECT count(*) FROM m4a_constraints) = ${String(counts.constraints)}
       AND NOT EXISTS (
         SELECT 1 FROM m4a_constraints c
-          LEFT JOIN m4a_expected_constraints e ON e.rel = c.rel AND e.name = c.conname
+          LEFT JOIN m4a_expected_constraints e ON e.rel = c.rel AND e.name = c.conname AND e.since <= ${v}
          WHERE e.name IS NULL OR c.kind <> e.kind
             OR (CASE WHEN c.kind IN ('p', 'f') THEN c.cols_ordered ELSE c.cols_sorted END) IS DISTINCT FROM e.cols
             OR c.expr IS DISTINCT FROM e.expr OR c.connamespace <> (SELECT oid FROM scope)
@@ -1267,10 +1376,10 @@ export const M4A_SHAPE = `((SELECT count(*) FROM m4a_relations) = ${String(M4A_T
             OR (c.kind = 'f' AND (c.on_update <> 'r' OR c.on_delete <> 'r' OR c.matching <> 's'
                 OR c.ref_rel IS DISTINCT FROM e.ref_rel OR c.ref_cols IS DISTINCT FROM e.ref_cols))
       )
-      AND (SELECT count(*) FROM m4a_indexes) = ${String(M4A_INDEX_COUNT)}
+      AND (SELECT count(*) FROM m4a_indexes) = ${String(counts.indexes)}
       AND NOT EXISTS (
         SELECT 1 FROM m4a_indexes i
-          LEFT JOIN m4a_expected_indexes e ON e.rel = i.rel AND e.name = i.name
+          LEFT JOIN m4a_expected_indexes e ON e.rel = i.rel AND e.name = i.name AND e.since <= ${v}
          WHERE e.name IS NULL OR NOT i.plain OR NOT i.indisunique
             OR i.indisprimary IS DISTINCT FROM e.primary_key
             OR i.indnkeyatts <> cardinality(e.cols) OR i.indnatts <> i.indnkeyatts
@@ -1278,7 +1387,7 @@ export const M4A_SHAPE = `((SELECT count(*) FROM m4a_relations) = ${String(M4A_T
                IS DISTINCT FROM e.cols
             OR EXISTS (SELECT 1 FROM m4a_index_keys k WHERE k.indexrelid = i.indexrelid AND NOT k.ok)
       )
-      AND (SELECT count(*) FROM m4a_triggers) = ${String(M4A_TRIGGER_COUNT)}
+      AND (SELECT count(*) FROM m4a_triggers) = ${String(counts.triggers)}
       AND NOT EXISTS (
         SELECT 1 FROM m4a_triggers t
          WHERE NOT ((t.name = t.rel || '_append_only' AND t.tgtype = ${String(M4A_TRIGGER_TYPES.append_only)}
@@ -1286,11 +1395,11 @@ export const M4A_SHAPE = `((SELECT count(*) FROM m4a_relations) = ${String(M4A_T
                  OR (t.name = t.rel || '_no_truncate' AND t.tgtype = ${String(M4A_TRIGGER_TYPES.no_truncate)}
                      AND t.func = ${lit(M4A_ROUTINE)})
                  OR (t.name = t.rel || '_audit_bound' AND t.tgtype = ${String(M4A_TRIGGER_TYPES.audit_bound)}
-                     AND t.func = ${lit(M4A_AUDIT_ROUTINE)} AND t.rel IN (${M4A_AUDITED_TABLES.map(lit).join(', ')})))
+                     AND t.func = ${lit(M4A_AUDIT_ROUTINE)} AND t.rel IN (${audited.map(lit).join(', ')})))
             OR NOT t.local OR t.tgenabled NOT IN ('O', 'A')
             OR NOT t.unqualified OR t.tgnargs <> 0 OR t.attr <> ''
       )
-      AND (SELECT count(*) FROM m4a_fk_triggers) = ${String(M4A_FK_TRIGGER_COUNT)}
+      AND (SELECT count(*) FROM m4a_fk_triggers) = ${String(counts.fkTriggers)}
       AND NOT EXISTS (SELECT 1 FROM m4a_fk_triggers WHERE tgenabled NOT IN ('O', 'A'))
       AND (SELECT count(*) FROM m4a_routine) = 2
       AND NOT EXISTS (
@@ -1302,6 +1411,12 @@ export const M4A_SHAPE = `((SELECT count(*) FROM m4a_relations) = ${String(M4A_T
             OR p.prosrc <> CASE p.proname WHEN ${lit(M4A_ROUTINE)} THEN ${lit(M4A_ROUTINE_BODY)}
                                           ELSE ${lit(M4A_AUDIT_ROUTINE_BODY)} END
       ))`;
+}
+
+/** The shape of the current catalog: what the runtime attests and the coordinator demands of the layout `managed`. */
+export const M4A_SHAPE = m4aShapeOf('current');
+/** The shape that `20261227000000_m4a_records` left: the layout `pre_m4a_send_results`. */
+export const M4A_RECORDS_SHAPE = m4aShapeOf('records');
 
 /** The runtime login's own read-only look (`$1` the schema, `$2` the owner's oid). */
 export const M4A_ATTESTATION = `/* acl: m4a shape */

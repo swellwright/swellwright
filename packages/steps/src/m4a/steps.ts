@@ -104,7 +104,9 @@ export type M4aDispatchAbandonRequest = M4aDispatchClaimRequest;
 
 /**
  * The answer of the one durable transition of an attempt from `reserved` to `dispatched`.
- *   - `claimed`: this call made the transition, now, and recorded that a send became possible. The caller sends exactly once.
+ *   - `claimed`: this call made the transition, now, and recorded that a send became possible. The caller sends exactly once,
+ *     and records what came back with the send token of this answer (`recordSendResult`): the store makes the token in
+ *     the committed transaction and gives it to nobody else, so only this caller can say what the send did.
  *   - `not_owner`: the transition was refused to this call and nothing changed: the attempt left `reserved` before (it was
  *     claimed or abandoned, by another executor or an earlier try), the caller's fence or envelope is not the reservation's,
  *     or the guard of the slot is not held by this attempt now. The caller sends nothing and records nothing about the
@@ -113,16 +115,34 @@ export type M4aDispatchAbandonRequest = M4aDispatchClaimRequest;
  *     approval can no longer be used on the store's clock (the deadline passed, or a revocation took effect). Nothing
  *     changed and nothing is sent. The caller closes the attempt through `abandonDispatch`, and the attempt is closed
  *     only when that answers `abandoned`; this answer by itself is not an outcome.
+ *   - `cancel_pending`: as `approval_unusable`, but a person asked to cancel the run first: nothing is sent, and the caller
+ *     closes the attempt through `abandonDispatch`.
  *   - `not_reserved`: the store holds no reservation of this attempt for this run. The caller sends nothing; it is not an
  *     outcome of the attempt either (it contradicts the facts the store gave), so the answer is unknown.
  * A call that throws has an unknown outcome (the transition may have committed): the caller sends nothing, the answer is
- * unknown, the guard stays held, and the attempt is read back by its original ID, never sent again.
+ * unknown, the guard stays held, and the attempt is read back by its original ID, never sent again. It has no send token,
+ * so it can never record a result either.
  */
 export type M4aDispatchClaim =
-  | { readonly kind: 'claimed' }
+  | { readonly kind: 'claimed'; readonly sendToken: string }
   | { readonly kind: 'not_owner' }
   | { readonly kind: 'approval_unusable' }
+  | { readonly kind: 'cancel_pending' }
   | { readonly kind: 'not_reserved' };
+
+/** What the winner of a claim records about its send: the receiver's answer as it was read, or null for none. */
+export interface M4aSendResultRequest {
+  readonly runId: string;
+  readonly attemptId: string;
+  readonly fence: number;
+  /** The token of this caller's `claimed` answer. */
+  readonly sendToken: string;
+  readonly answer: M4aDispatchResult | null;
+}
+
+/** `recorded` (or exactly this was recorded before: `replayed`), or `not_owner`: nothing was written. */
+export type M4aSendResultWrite =
+  { readonly kind: 'recorded'; readonly replayed: boolean } | { readonly kind: 'not_owner' };
 
 /**
  * The answer of the one durable transition of an attempt from `reserved` to `abandoned`: closed for good without a send.
@@ -152,6 +172,11 @@ export interface M4aSenderPort {
    * `claimDispatch`: only an attempt that was never claimed can be abandoned, and once it is no claim ever succeeds.
    */
   abandonDispatch(request: M4aDispatchAbandonRequest): Promise<M4aDispatchAbandon>;
+  /**
+   * The winner's record of what its send did, once, under its live hold. An outcome after a send stands only on it: the
+   * hold that claimed settles nothing before it, and a later holder may record `lost` but never another answer.
+   */
+  recordSendResult(request: M4aSendResultRequest): Promise<M4aSendResultWrite>;
 }
 
 export interface M4aStepPorts {
@@ -190,7 +215,9 @@ export type M4aObserveStepInput = z.infer<typeof M4aObserveStepInputSchema>;
  *   - `abandoned`: this call closed the attempt in the store without a send (`abandonDispatch` answered `abandoned`).
  *   - `not_reserved`, `not_owner`: the store refused this call its transition; nothing was sent.
  *   - `claim_unknown`, `abandon_unknown`: the store's answer is unknown; nothing was sent by this call.
- *   - `sent`: this call claimed the attempt and handed the request to the receiver once.
+ *   - `sent`: this call claimed the attempt and handed the request to the receiver once. What came back is final only
+ *     once the store recorded it as this winner's result: when that write is refused or its answer is unknown, the result
+ *     is `unknown` (the receiver's answer is still kept in `answer`).
  */
 export const M4A_DISPATCH_STATES = [
   'no_attempt',
@@ -470,9 +497,10 @@ async function dispatch(
   } catch {
     return nothingSent(attemptId, 'claim_unknown');
   }
-  if (claim.kind === 'approval_unusable') {
-    // The approval ended between this call's own look and the claim, on the store's clock. The attempt is still this
-    // call's and was never sent: it closes it, and only an `abandoned` answer of the store makes that so.
+  if (claim.kind === 'approval_unusable' || claim.kind === 'cancel_pending') {
+    // The approval ended between this call's own look and the claim, on the store's clock, or a person asked to cancel
+    // the run first: either way the approval no longer authorizes a send. The attempt is still this call's and was never
+    // sent: it closes it, and only an `abandoned` answer of the store makes that so.
     return close(
       m4aRefusal('sender_policy', 'm4a_admission_refused', { reason: 'authority_unavailable' }),
     );
@@ -498,6 +526,23 @@ async function dispatch(
   } catch {
     answer = null;
     result = { kind: 'unknown', uncertainty: 'send' };
+  }
+  // What came back is this winner's to record, with the token only its committed claim gave it. Without that record no
+  // outcome may stand on the answer, so a refused or unknown write leaves the result unknown.
+  let recorded: M4aSendResultWrite | null;
+  try {
+    recorded = await sender.recordSendResult({
+      runId: ctx.runId,
+      attemptId,
+      fence: ctx.fence,
+      sendToken: claim.sendToken,
+      answer,
+    });
+  } catch {
+    recorded = null;
+  }
+  if (recorded?.kind !== 'recorded' && result.kind !== 'unknown') {
+    result = { kind: 'unknown', uncertainty: 'admission' };
   }
   return { attemptId, dispatch: 'sent', senderRefusal: null, answer, result };
 }

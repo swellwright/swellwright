@@ -76,6 +76,9 @@ importers:
       '@swellwright/ssh':
         specifier: workspace:*
         version: link:../../packages/ssh
+      '@swellwright/steps':
+        specifier: workspace:*
+        version: link:../../packages/steps
       iovalkey:
         specifier: 0.4.0
         version: 0.4.0

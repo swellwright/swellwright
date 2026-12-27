@@ -4,7 +4,7 @@
 // run (approve, cancel, pause, resume, retry, ask for a rollback) and the worker that executes it (claim, wait, succeed,
 // fail, ...) are the sources of the events; the audit chain records the people, the run's own timeline records the rest.
 
-import { createMachine, type Edge } from './machine.js';
+import { InvalidTransitionError, createMachine, type Edge } from './machine.js';
 
 export const RUN_STATES = [
   'planned',
@@ -27,6 +27,12 @@ export const RUN_EVENTS = [
   /** The plan is shown to the people who approve it. */
   'request_approval',
   'approve',
+  /**
+   * The approval of a linked rollback (ADR 0057): it admits the run as `rollback_requested`, which only the executor of
+   * its rollback claims. It is not an event of a person on the generic port (`PERSON_EVENTS`): the M4a decision moves the
+   * run with it, in the transaction that records the approval and its audit.
+   */
+  'approve_rollback',
   'reject',
   /** A plan that needs no approval goes straight to the queue. */
   'queue',
@@ -59,7 +65,12 @@ export type RunEvent = (typeof RUN_EVENTS)[number];
  */
 export const RUN_TRANSITIONS = {
   planned: { request_approval: 'awaiting_approval', queue: 'queued', cancel: 'cancelled' },
-  awaiting_approval: { approve: 'queued', reject: 'cancelled', cancel: 'cancelled' },
+  awaiting_approval: {
+    approve: 'queued',
+    approve_rollback: 'rollback_requested',
+    reject: 'cancelled',
+    cancel: 'cancelled',
+  },
   queued: { claim: 'running', pause: 'paused', cancel: 'cancelled' },
   running: {
     claim: 'running',
@@ -80,15 +91,38 @@ export const RUN_TRANSITIONS = {
   succeeded: {},
   failed: { retry: 'queued', request_rollback: 'rollback_requested' },
   cancelled: { request_rollback: 'rollback_requested' },
-  rollback_requested: { claim: 'rolling_back' },
+  rollback_requested: { claim: 'rolling_back', cancel: 'cancelled' },
   rolling_back: {
     claim: 'rolling_back',
+    await_input: 'awaiting_input',
+    fail: 'failed',
+    cancel: 'cancelled',
     rollback_done: 'rolled_back',
     rollback_partial: 'rollback_partial',
   },
   rolled_back: {},
   rollback_partial: { request_rollback: 'rollback_requested' },
 } as const satisfies Record<RunState, Partial<Record<RunEvent, RunState>>>;
+
+/**
+ * The edges that exist for the M4a lab action only (ADR 0057, Delivery slice 4): the approval of a linked rollback, a
+ * rollback that is cancelled before its attempt was reserved or after a send was proven impossible, and a rollback that
+ * fails definitely or parks for a person when its attempt is lost. Only the M4a transactions take them, each together with
+ * the record that justifies it; the generic entry points of a store (`applyEvent`, `finishRun`) refuse them, so a generic
+ * workflow keeps exactly the lifecycle it had (nothing executes its undo, ADR 0048).
+ */
+export const M4A_ONLY_EDGES = [
+  ['awaiting_approval', 'approve_rollback'],
+  ['rollback_requested', 'cancel'],
+  ['rolling_back', 'await_input'],
+  ['rolling_back', 'fail'],
+  ['rolling_back', 'cancel'],
+] as const satisfies readonly (readonly [RunState, RunEvent])[];
+
+/** Whether the edge is one that only an M4a transaction may take (`M4A_ONLY_EDGES`). */
+export function isM4aOnlyEdge(state: RunState, event: RunEvent): boolean {
+  return M4A_ONLY_EDGES.some(([from, on]) => from === state && on === event);
+}
 
 export const runMachine = createMachine<RunState, RunEvent>({
   name: 'run',
@@ -99,6 +133,23 @@ export const runMachine = createMachine<RunState, RunEvent>({
 
 /** The state the event leads to. Throws `InvalidTransitionError` when the run's state does not take the event. */
 export function transition(state: RunState, event: RunEvent): RunState {
+  return runMachine.transition(state, event);
+}
+
+/**
+ * `transition` for the generic entry points of a store: an edge that only M4a may take (`M4A_ONLY_EDGES`) is refused as
+ * the state not taking the event, with the events the state takes there.
+ */
+export function genericTransition(state: RunState, event: RunEvent): RunState {
+  if (isM4aOnlyEdge(state, event)) {
+    throw new InvalidTransitionError(
+      runMachine.name,
+      state,
+      event,
+      'not_allowed',
+      runMachine.legalEvents(state).filter((other) => !isM4aOnlyEdge(state, other)),
+    );
+  }
   return runMachine.transition(state, event);
 }
 

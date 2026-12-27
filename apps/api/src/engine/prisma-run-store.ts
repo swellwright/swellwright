@@ -11,7 +11,9 @@
 // resources. The rest of the API (audit, setup, plugins, baselines) takes the one-bigint form, a key space that the two-integer
 // form never meets, so a number that happens to be the same cannot make an engine transaction wait for a request of the API.
 //
-// The time is always given by the caller (a clock is a port of the engine), so no column has a default of `now()`.
+// The time of a generic run is given by the caller (a clock is a port of the engine), so no column has a default of
+// `now()`. A write of the holder of an M4a run keeps the store's trusted clock instead, read once after the write has waited
+// for its locks (ADR 0057).
 
 import {
   FINISH_EVENTS,
@@ -53,6 +55,16 @@ import {
   type UndoRecordDraft,
   type UndoRecordRow,
   holdsLease,
+  M4A_WORKFLOW_KEY_LIST,
+  M4aGenericEntryError,
+  genericTransition,
+  isGenericEventAllowed,
+  isM4aOnlyEdge,
+  isM4aWorkflow,
+  m4aDeferReason,
+  m4aStepFailure,
+  m4aHoldLost,
+  type M4aGenericEntry,
 } from '@swellwright/engine';
 import { Prisma, type PrismaClient } from '@swellwright/db';
 
@@ -83,7 +95,7 @@ const toInput = (value: JsonValue): Prisma.InputJsonValue | typeof Prisma.JsonNu
 
 const fromJson = (value: Prisma.JsonValue | null): JsonValue => value as JsonValue;
 
-function toRun(row: RunRow): RunRecord {
+export function toRun(row: RunRow): RunRecord {
   return {
     id: row.id,
     workflowKey: row.workflowKey,
@@ -106,7 +118,7 @@ function toRun(row: RunRow): RunRecord {
   };
 }
 
-function toStep(row: StepRow): StepRecord {
+export function toStep(row: StepRow): StepRecord {
   return {
     runId: row.runId,
     index: row.index,
@@ -124,8 +136,57 @@ function toStep(row: StepRow): StepRecord {
   };
 }
 
+/**
+ * Takes the advisory locks of these resource keys in the transaction, in the fixed order of the numbers that are locked,
+ * each once. The order of the names is not the order of their hashes, and two names can have the same hash: transactions
+ * that take [A, B] and [B, C] by name could then take the same two numbers in opposite orders and wait for each other.
+ * The M4a orchestration takes the same locks the same way (`prisma-m4a-orchestration.ts`).
+ */
+export async function lockResourceKeys(tx: Tx, keys: readonly string[]): Promise<void> {
+  if (keys.length === 0) {
+    return;
+  }
+  const names = Prisma.join(keys.map((key) => Prisma.sql`(${resourceLockName(key)}::text)`));
+  const ids = await tx.$queryRaw<{ id: number }[]>`
+    SELECT DISTINCT hashtext(name) AS id FROM (VALUES ${names}) AS names(name) ORDER BY id`;
+  for (const { id } of ids) {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${RESOURCE_LOCK_NAMESPACE}::int, ${id}::int)`;
+  }
+}
+
+/** An M4a run moves only in the M4a transactions (ADR 0057): a generic entry point refuses it and writes nothing. */
+function refuseM4a(
+  entry: M4aGenericEntry,
+  run: { readonly id: string; readonly workflowKey: string },
+): void {
+  if (isM4aWorkflow(run.workflowKey)) {
+    throw new M4aGenericEntryError(entry, run.id);
+  }
+}
+
+/** What a caller gave, copied when the operation is called: a caller that changes its object later changes nothing here. */
+const copy = <T>(value: T): T => structuredClone(value);
+
+/** Which locks of the run's resources a holder write takes before it reads the clock. */
+type HoldLocks = 'verify' | 'take' | 'none';
+
+export interface PrismaRunStoreOptions {
+  /**
+   * The trusted clock of the API: what every write of a claim holder of an M4a run decides on, read once after the
+   * operation has waited for its locks (ADR 0057). The generic runs keep the time their callers give.
+   */
+  readonly clock?: () => number;
+}
+
 export class PrismaRunStore implements RunStore {
-  constructor(private readonly client: PrismaClient) {}
+  private readonly clock: () => number;
+
+  constructor(
+    private readonly client: PrismaClient,
+    options: PrismaRunStoreOptions = {},
+  ) {
+    this.clock = options.clock ?? Date.now;
+  }
 
   private transaction<T>(work: (tx: Tx) => Promise<T>): Promise<T> {
     return this.client.$transaction(work, { maxWait: 10_000, timeout: 30_000 });
@@ -170,6 +231,9 @@ export class PrismaRunStore implements RunStore {
   private async verifyClaim(tx: Tx, claim: Claim): Promise<RunRow> {
     const run = await this.lockRun(tx, claim.runId);
     if (run.fence !== claim.fence || run.workerId !== claim.workerId || !holdsLease(run.state)) {
+      if (isM4aWorkflow(run.workflowKey)) {
+        throw m4aHoldLost(run.id);
+      }
       throw new FenceLostError(
         claim.runId,
         `The run ${claim.runId} is not held by ${claim.workerId} with the fence ${String(claim.fence)} (the row has ${String(run.fence)}, ${run.state}).`,
@@ -179,25 +243,42 @@ export class PrismaRunStore implements RunStore {
   }
 
   /**
+   * A write of the worker that holds the run: the claim is checked under the run's lock, then the locks of the run's
+   * resources are taken (`verify`: and still the run's; `take`: only taken, for an acquisition), and only then is the time
+   * of the write fixed. For an M4a run it is one reading of the trusted clock after every wait, and the lease must be live
+   * by it (at the exact deadline it has run out), so an executor whose lease ran out while it waited cannot renew it, take
+   * a lock or write a step, whatever time it says (ADR 0057). A generic run keeps the time its caller gives.
+   */
+  private async hold(
+    tx: Tx,
+    claim: Claim,
+    given: number,
+    locks: HoldLocks,
+  ): Promise<{ readonly run: RunRow; readonly now: number }> {
+    const run = await this.verifyClaim(tx, claim);
+    if (locks === 'verify') {
+      await this.verifyLocks(tx, run, claim);
+    } else if (locks === 'take') {
+      await this.lockResources(tx, run);
+    }
+    if (!isM4aWorkflow(run.workflowKey)) {
+      return { run, now: given };
+    }
+    const now = this.clock();
+    if (run.leaseExpiresAt === null || run.leaseExpiresAt.getTime() <= now) {
+      throw m4aHoldLost(run.id);
+    }
+    return { run, now };
+  }
+
+  /**
    * Takes the advisory locks of the resources of the run's plan, in the fixed order of the keys, after the lock of the run: an
    * operation holds the lock of one run and then those of its resources in order, so two operations cannot wait for each
    * other. Every operation that touches the lock rows of the run (the acquisition of a competing run included) goes
    * through here, so nobody decides on a row that another transaction is changing.
    */
   private async lockResources(tx: Tx, run: RunRow): Promise<void> {
-    const keys = (run.plan as unknown as RunPlan).locks;
-    if (keys.length === 0) {
-      return;
-    }
-    // In the order of the numbers that are locked, each once. The order of the names is not the order of their hashes, and two
-    // names can have the same hash: transactions that take [A, B] and [B, C] by name could then take the same two numbers in
-    // opposite orders and wait for each other.
-    const names = Prisma.join(keys.map((key) => Prisma.sql`(${resourceLockName(key)}::text)`));
-    const ids = await tx.$queryRaw<{ id: number }[]>`
-      SELECT DISTINCT hashtext(name) AS id FROM (VALUES ${names}) AS names(name) ORDER BY id`;
-    for (const { id } of ids) {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${RESOURCE_LOCK_NAMESPACE}::int, ${id}::int)`;
-    }
+    await lockResourceKeys(tx, (run.plan as unknown as RunPlan).locks);
   }
 
   /** Every lock of the plan is still a row of this run with this worker's fence. */
@@ -217,8 +298,13 @@ export class PrismaRunStore implements RunStore {
     }
   }
 
-  async createRun(input: NewRun): Promise<RunRecord> {
+  async createRun(given: NewRun): Promise<RunRecord> {
+    // The run that is checked is the run that is written: a copy taken before the first wait.
+    const input = copy(given);
     return this.transaction(async (tx) => {
+      if (isM4aWorkflow(input.plan.workflowKey)) {
+        throw new M4aGenericEntryError('createRun', input.id);
+      }
       const existing = await tx.run.findUnique({ where: { id: input.id }, select: { id: true } });
       if (existing !== null) {
         throw new StateConflictError(`The run ${input.id} exists already.`);
@@ -320,12 +406,13 @@ export class PrismaRunStore implements RunStore {
   applyEvent(
     runId: string,
     event: PersonEvent,
-    input: {
+    given: {
       readonly now: number;
       readonly expectedState?: string;
       readonly actor?: string | null;
     },
   ): Promise<RunRecord> {
+    const input = copy(given);
     return this.transaction(async (tx) => {
       const run = await this.lockRun(tx, runId);
       return this.applyEventLocked(tx, run, event, input);
@@ -345,6 +432,7 @@ export class PrismaRunStore implements RunStore {
     if (!(PERSON_EVENTS as readonly string[]).includes(event)) {
       throw new StateConflictError(`"${event}" is not an event that a person applies.`);
     }
+    refuseM4a('applyEvent', run);
     if (input.expectedState !== undefined && run.state !== input.expectedState) {
       throw new StateConflictError(
         `The run is ${run.state}, not ${input.expectedState}: it changed since it was read.`,
@@ -358,7 +446,7 @@ export class PrismaRunStore implements RunStore {
     // A cancel that was accepted comes before a pause: a run that is paused is claimed by nobody, so it would never be read.
     const effective: PersonEvent =
       event === 'pause' && run.cancelRequestedAt !== null ? 'cancel' : event;
-    const next = transition(run.state, effective);
+    const next = genericTransition(run.state, effective);
     const steps = await this.stepsOf(tx, run.id);
     if (event === 'retry') {
       for (const step of steps) {
@@ -421,12 +509,13 @@ export class PrismaRunStore implements RunStore {
   private requestFlag(runId: string, now: number, event: 'cancel' | 'pause'): Promise<RunRecord> {
     return this.transaction(async (tx) => {
       const run = await this.lockRun(tx, runId);
+      refuseM4a(event === 'cancel' ? 'requestCancel' : 'requestPause', run);
       if (!holdsLease(run.state)) {
         return this.applyEventLocked(tx, run, event, { now });
       }
-      if (!runMachine.canApply(run.state, event)) {
-        // Says the same as every other refusal: the state does not take the event.
-        transition(run.state, event);
+      if (!runMachine.canApply(run.state, event) || isM4aOnlyEdge(run.state, event)) {
+        // Says the same as every other refusal: the state does not take the event (an edge only M4a takes included).
+        genericTransition(run.state, event);
       }
       if (event === 'cancel' && run.cancelRequestedAt === null) {
         await tx.run.update({ where: { id: runId }, data: { cancelRequestedAt: at(now) } });
@@ -439,12 +528,13 @@ export class PrismaRunStore implements RunStore {
     });
   }
 
-  claimNext(input: {
+  claimNext(given: {
     readonly workerId: string;
     readonly now: number;
     readonly leaseMs: number;
     readonly skipWaiting?: readonly string[];
   }): Promise<Claimed | null> {
+    const input = copy(given);
     return this.transaction(async (tx) => {
       const now = at(input.now);
       const skip = input.skipWaiting ?? [];
@@ -455,6 +545,8 @@ export class PrismaRunStore implements RunStore {
       const window = await tx.run.findMany({
         where: {
           AND: [
+            // An M4a run is the M4a executor's alone, in every state (ADR 0057): never the generic loop's.
+            { workflowKey: { notIn: [...M4A_WORKFLOW_KEY_LIST] } },
             {
               OR: [
                 { state: 'queued' },
@@ -495,6 +587,7 @@ export class PrismaRunStore implements RunStore {
         const row = await tx.run.findUnique({ where: { id: candidateId } });
         if (
           row !== null &&
+          !isM4aWorkflow(row.workflowKey) &&
           isClaimable(row.state, ms(row.leaseExpiresAt), input.now) &&
           (row.retryAfter === null || row.retryAfter.getTime() <= input.now) &&
           (row.waiting === null ||
@@ -540,15 +633,16 @@ export class PrismaRunStore implements RunStore {
   }
 
   renewLease(
-    claim: Claim,
-    input: { readonly now: number; readonly leaseMs: number },
+    givenClaim: Claim,
+    given: { readonly now: number; readonly leaseMs: number },
   ): Promise<RunRecord> {
+    const claim = copy(givenClaim);
+    const input = copy(given);
     return this.transaction(async (tx) => {
-      const run = await this.verifyClaim(tx, claim);
       // The renewal of the locks must not overlap the decision of another run to take over a lock that looks expired, and a run
       // whose lock was taken over learns it here: it is not renewed.
-      await this.verifyLocks(tx, run, claim);
-      const expiresAt = at(input.now + input.leaseMs);
+      const { now } = await this.hold(tx, claim, input.now, 'verify');
+      const expiresAt = at(now + input.leaseMs);
       await tx.run.update({ where: { id: claim.runId }, data: { leaseExpiresAt: expiresAt } });
       await tx.resourceLock.updateMany({
         where: { runId: claim.runId, fence: claim.fence },
@@ -559,15 +653,16 @@ export class PrismaRunStore implements RunStore {
   }
 
   acquireLocks(
-    claim: Claim,
-    input: { readonly now: number; readonly ttlMs: number },
+    givenClaim: Claim,
+    given: { readonly now: number; readonly ttlMs: number },
   ): Promise<LockResult> {
+    const claim = copy(givenClaim);
+    const input = copy(given);
     return this.transaction(async (tx): Promise<LockResult> => {
-      const run = await this.verifyClaim(tx, claim);
-      const keys = (run.plan as unknown as RunPlan).locks;
       // A run that wants a lock that another transaction is taking, renewing or releasing waits for it to end and then
       // sees its rows.
-      await this.lockResources(tx, run);
+      const { run, now } = await this.hold(tx, claim, input.now, 'take');
+      const keys = (run.plan as unknown as RunPlan).locks;
       const rows =
         keys.length === 0
           ? []
@@ -581,7 +676,7 @@ export class PrismaRunStore implements RunStore {
           fence: row.fence,
           expiresAt: row.expiresAt.getTime(),
         })),
-        now: input.now,
+        now,
       });
       if (!result.ok) {
         return {
@@ -591,7 +686,7 @@ export class PrismaRunStore implements RunStore {
           reason: waitingReason(result),
         };
       }
-      const expiresAt = at(input.now + input.ttlMs);
+      const expiresAt = at(now + input.ttlMs);
       for (const key of result.take) {
         await tx.resourceLock.create({
           data: { key, runId: claim.runId, fence: claim.fence, expiresAt },
@@ -604,7 +699,7 @@ export class PrismaRunStore implements RunStore {
         });
       }
       if (result.take.length + result.supersede.length > 0) {
-        await this.emit(tx, claim.runId, input.now, 'locks.acquired', {
+        await this.emit(tx, claim.runId, now, 'locks.acquired', {
           keys: [...result.take, ...result.supersede],
         });
       }
@@ -612,10 +707,15 @@ export class PrismaRunStore implements RunStore {
     });
   }
 
-  beginStep(claim: Claim, index: number, input: { readonly now: number }): Promise<StepRecord> {
+  beginStep(
+    givenClaim: Claim,
+    index: number,
+    given: { readonly now: number },
+  ): Promise<StepRecord> {
+    const claim = copy(givenClaim);
+    const input = copy(given);
     return this.transaction(async (tx) => {
-      const run = await this.verifyClaim(tx, claim);
-      await this.verifyLocks(tx, run, claim);
+      const { now } = await this.hold(tx, claim, input.now, 'verify');
       const step = await this.stepOf(tx, claim.runId, index);
       const event = step.state === 'running' ? 'restart' : 'start';
       const state = transitionStep(step.state, event);
@@ -624,11 +724,11 @@ export class PrismaRunStore implements RunStore {
         data: {
           state,
           attempt: step.attempt + 1,
-          startedAt: step.startedAt ?? at(input.now),
+          startedAt: step.startedAt ?? at(now),
           retryApproved: false,
         },
       });
-      await this.emit(tx, claim.runId, input.now, `step.${event}`, {
+      await this.emit(tx, claim.runId, now, `step.${event}`, {
         index,
         attempt: step.attempt + 1,
       });
@@ -637,17 +737,18 @@ export class PrismaRunStore implements RunStore {
   }
 
   checkpointStep(
-    claim: Claim,
+    givenClaim: Claim,
     index: number,
-    input: {
+    given: {
       readonly now: number;
       readonly output: JsonValue;
       readonly undo: readonly UndoRecordDraft[];
     },
   ): Promise<StepRecord> {
+    const claim = copy(givenClaim);
+    const input = copy(given);
     return this.transaction(async (tx) => {
-      const run = await this.verifyClaim(tx, claim);
-      await this.verifyLocks(tx, run, claim);
+      const { now } = await this.hold(tx, claim, input.now, 'verify');
       // What the database would refuse is refused here, as the store in memory does, before anything is written.
       assertStorableCheckpoint(input.output, input.undo);
       const step = await this.stepOf(tx, claim.runId, index);
@@ -659,7 +760,7 @@ export class PrismaRunStore implements RunStore {
           output: toInput(storableJson('The output of a step', input.output)),
           errorCode: null,
           errorMessage: null,
-          finishedAt: at(input.now),
+          finishedAt: at(now),
         },
       });
       if (input.undo.length > 0) {
@@ -673,7 +774,7 @@ export class PrismaRunStore implements RunStore {
           })),
         });
       }
-      await this.emit(tx, claim.runId, input.now, 'step.succeed', {
+      await this.emit(tx, claim.runId, now, 'step.succeed', {
         index,
         undo: input.undo.length,
       });
@@ -682,14 +783,23 @@ export class PrismaRunStore implements RunStore {
   }
 
   failStep(
-    claim: Claim,
+    givenClaim: Claim,
     index: number,
-    input: { readonly now: number; readonly code: string; readonly message: string },
+    given: { readonly now: number; readonly code: string; readonly message: string },
   ): Promise<StepRecord> {
+    const claim = copy(givenClaim);
+    const input = copy(given);
     return this.transaction(async (tx) => {
-      const run = await this.verifyClaim(tx, claim);
-      await this.verifyLocks(tx, run, claim);
-      return toStep(await this.writeFailure(tx, claim, index, input));
+      const { run, now } = await this.hold(tx, claim, input.now, 'verify');
+      // An M4a run's failure is a code of the contract with the contract's text: the caller's message is not written.
+      const failure = isM4aWorkflow(run.workflowKey) ? m4aStepFailure(input.code) : input;
+      return toStep(
+        await this.writeFailure(tx, claim, index, {
+          code: failure.code,
+          message: failure.message,
+          now,
+        }),
+      );
     });
   }
 
@@ -716,30 +826,32 @@ export class PrismaRunStore implements RunStore {
   }
 
   deferStep(
-    claim: Claim,
+    givenClaim: Claim,
     index: number,
-    input: { readonly now: number; readonly reason: string },
+    given: { readonly now: number; readonly reason: string },
   ): Promise<StepRecord> {
+    const claim = copy(givenClaim);
+    const input = copy(given);
     return this.transaction(async (tx) => {
-      const run = await this.verifyClaim(tx, claim);
-      await this.verifyLocks(tx, run, claim);
+      const { run, now } = await this.hold(tx, claim, input.now, 'verify');
+      // An M4a run's step goes back only for a reason of the contract's closed list, written as it is.
+      const reason = isM4aWorkflow(run.workflowKey)
+        ? m4aDeferReason(input.reason)
+        : cleanText(input.reason, MAX_WAITING);
       const step = await this.stepOf(tx, claim.runId, index);
       const updated = await tx.runStep.update({
         where: { runId_index: { runId: claim.runId, index } },
         data: { state: transitionStep(step.state, 'defer') },
       });
-      await this.emit(tx, claim.runId, input.now, 'step.defer', {
-        index,
-        reason: cleanText(input.reason, MAX_WAITING),
-      });
+      await this.emit(tx, claim.runId, now, 'step.defer', { index, reason });
       return toStep(updated);
     });
   }
 
   finishRun(
-    claim: Claim,
+    givenClaim: Claim,
     event: FinishEvent,
-    input: {
+    given: {
       readonly now: number;
       readonly waiting?: string | null;
       readonly retryAfter?: number | null;
@@ -751,13 +863,18 @@ export class PrismaRunStore implements RunStore {
       };
     },
   ): Promise<RunRecord> {
+    const claim = copy(givenClaim);
+    const input = copy(given);
     return this.transaction(async (tx) => {
       if (!(FINISH_EVENTS as readonly string[]).includes(event)) {
         throw new StateConflictError(
           `"${event}" is not an event with which a worker lets go of a run.`,
         );
       }
-      const run = await this.verifyClaim(tx, claim);
+      const { run } = await this.hold(tx, claim, input.now, 'none');
+      // A generic finish never ends an M4a run, as succeeded or otherwise: its outcome, its guard and its run state are one
+      // M4a transaction (and a pending cancel never turns its `await_input` into `cancel`).
+      refuseM4a('finishRun', run);
       // Releasing the locks is a change of their rows too (and with `succeed` or a failed step they must still be the run's).
       if (event === 'succeed' || input.failedStep !== undefined) {
         await this.verifyLocks(tx, run, claim);
@@ -770,7 +887,7 @@ export class PrismaRunStore implements RunStore {
         (event === 'await_input' || event === 'pause') && run.cancelRequestedAt !== null
           ? 'cancel'
           : event;
-      const next = transition(run.state, finish);
+      const next = genericTransition(run.state, finish);
       const ends = next === 'succeeded' || next === 'failed' || next === 'cancelled';
       const waiting =
         (finish === 'wait' || finish === 'await_input') && input.waiting != null
@@ -813,13 +930,18 @@ export class PrismaRunStore implements RunStore {
   }
 
   appendEvent(
-    claim: Claim,
+    givenClaim: Claim,
     type: TimelineType,
-    data: JsonValue,
+    givenData: JsonValue,
     now: number,
   ): Promise<RunEventRow> {
+    const claim = copy(givenClaim);
+    const data = copy(givenData);
     return this.transaction(async (tx) => {
-      await this.verifyClaim(tx, claim);
+      const { run } = await this.hold(tx, claim, now, 'none');
+      if (!isGenericEventAllowed(run.workflowKey, type)) {
+        throw new M4aGenericEntryError('appendEvent', run.id);
+      }
       return this.emit(tx, claim.runId, now, type, data);
     });
   }

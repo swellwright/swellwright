@@ -5,7 +5,7 @@
 // resource or a planned change and the hash is another one.
 
 import { createHash } from 'node:crypto';
-import { lockKey, orderLocks, type ResourceRef } from './locks.js';
+import { lockKey, orderLocks, parseLockKey, type ResourceRef } from './locks.js';
 
 export type JsonValue =
   null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
@@ -233,6 +233,15 @@ export function buildPlan(input: {
     estimateSeconds: steps.reduce((sum, step) => sum + step.estimateSeconds, 0),
     irreversibleFrom: firstIrreversible?.index ?? null,
   };
+}
+
+/**
+ * The locks of a whole run as `buildPlan` joins them from its planned steps: each once, in the order they are taken. The
+ * plan hash covers the locks of every step and not this join, so a store that takes the run's locks from `RunPlan.locks`
+ * checks them against it first (the M4a orchestration does).
+ */
+export function runLocksOf(steps: readonly PlannedStep[]): string[] {
+  return orderLocks(steps.flatMap((step) => step.locks.map(parseLockKey))).map(lockKey);
 }
 
 /**

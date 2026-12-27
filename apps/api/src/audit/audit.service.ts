@@ -44,7 +44,7 @@ import {
 } from './chain.js';
 
 /** An arbitrary constant: one transaction at a time may append to the chain. */
-const AUDIT_LOCK_KEY = 7_761_235;
+export const AUDIT_LOCK_KEY = 7_761_235;
 /** Events read per round trip while verifying. */
 const VERIFY_BATCH = 1000;
 

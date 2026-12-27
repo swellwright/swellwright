@@ -4,11 +4,13 @@ import { describe, it } from 'node:test';
 import { InvalidTransitionError } from './machine.js';
 import {
   LEASED_RUN_STATES,
+  M4A_ONLY_EDGES,
   RUN_EVENTS,
   RUN_STATES,
   canApply,
   holdsLease,
   isFinalRunState,
+  isM4aOnlyEdge,
   isRunEvent,
   isRunState,
   legalEvents,
@@ -29,6 +31,7 @@ const LEGAL: readonly (readonly [RunState, RunEvent, RunState])[] = [
   ['planned', 'queue', 'queued'],
   ['planned', 'cancel', 'cancelled'],
   ['awaiting_approval', 'approve', 'queued'],
+  ['awaiting_approval', 'approve_rollback', 'rollback_requested'],
   ['awaiting_approval', 'reject', 'cancelled'],
   ['awaiting_approval', 'cancel', 'cancelled'],
   ['queued', 'claim', 'running'],
@@ -51,7 +54,11 @@ const LEGAL: readonly (readonly [RunState, RunEvent, RunState])[] = [
   ['failed', 'request_rollback', 'rollback_requested'],
   ['cancelled', 'request_rollback', 'rollback_requested'],
   ['rollback_requested', 'claim', 'rolling_back'],
+  ['rollback_requested', 'cancel', 'cancelled'],
   ['rolling_back', 'claim', 'rolling_back'],
+  ['rolling_back', 'await_input', 'awaiting_input'],
+  ['rolling_back', 'fail', 'failed'],
+  ['rolling_back', 'cancel', 'cancelled'],
   ['rolling_back', 'rollback_done', 'rolled_back'],
   ['rolling_back', 'rollback_partial', 'rollback_partial'],
   ['rollback_partial', 'request_rollback', 'rollback_requested'],
@@ -63,7 +70,7 @@ const expected = (state: RunState, event: RunEvent): RunState | undefined =>
 describe('the state of a run', () => {
   it('has the thirteen states of the design and the events that move them', () => {
     assert.equal(RUN_STATES.length, 13);
-    assert.equal(RUN_EVENTS.length, 17);
+    assert.equal(RUN_EVENTS.length, 18);
     assert.equal(new Set(RUN_STATES).size, RUN_STATES.length);
     assert.equal(new Set(RUN_EVENTS).size, RUN_EVENTS.length);
   });
@@ -169,6 +176,22 @@ describe('the state of a run', () => {
       'rollback_requested',
       'rolling_back',
     ]);
+  });
+
+  it('marks the edges only M4a may take, each an edge of the table', () => {
+    assert.deepEqual(
+      M4A_ONLY_EDGES.map(([from, event]) => [from, event, transition(from, event)]),
+      [
+        ['awaiting_approval', 'approve_rollback', 'rollback_requested'],
+        ['rollback_requested', 'cancel', 'cancelled'],
+        ['rolling_back', 'await_input', 'awaiting_input'],
+        ['rolling_back', 'fail', 'failed'],
+        ['rolling_back', 'cancel', 'cancelled'],
+      ],
+    );
+    assert.equal(isM4aOnlyEdge('rolling_back', 'fail'), true);
+    assert.equal(isM4aOnlyEdge('running', 'fail'), false);
+    assert.equal(isM4aOnlyEdge('awaiting_approval', 'approve'), false);
   });
 
   it('holds a lease in `running` and `rolling_back` only', () => {

@@ -36,12 +36,14 @@ const PRE_LAUNCH_ATTEMPTS = '20261126140000_secret_destinations';
 const SNAPSHOT_EQUALITY = '20261129160000_panel_snapshot_equality';
 const COPY_ATTEMPTS = '20261201000000_artifact_copy_attempts';
 const M4A_RECORDS = '20261227000000_m4a_records';
+const M4A_SEND_RESULTS = '20261228000000_m4a_send_results';
 /** Migrations a predecessor layout lacks at the end of the shipped history, newest first. */
 const PREDECESSOR_TAIL: Readonly<Record<Exclude<ManagedMigrationLayout, 'managed'>, number>> = {
-  pre_m4a_records: 1,
-  pre_artifact_copy_attempts: 2,
-  pre_snapshot_equality: 3,
-  pre_launch_attempts: 4,
+  pre_m4a_send_results: 1,
+  pre_m4a_records: 2,
+  pre_artifact_copy_attempts: 3,
+  pre_snapshot_equality: 4,
+  pre_launch_attempts: 5,
 };
 
 function connection(url: string): pg.Client {
@@ -207,11 +209,12 @@ export async function assertMigrationHistory(
   let expected = await shippedMigrations();
   if (layout !== 'managed') {
     if (
-      expected.at(-1) !== M4A_RECORDS ||
-      expected.at(-2) !== COPY_ATTEMPTS ||
-      expected.at(-3) !== SNAPSHOT_EQUALITY ||
-      expected.at(-4) !== LAUNCH_ATTEMPTS ||
-      expected.at(-5) !== PRE_LAUNCH_ATTEMPTS
+      expected.at(-1) !== M4A_SEND_RESULTS ||
+      expected.at(-2) !== M4A_RECORDS ||
+      expected.at(-3) !== COPY_ATTEMPTS ||
+      expected.at(-4) !== SNAPSHOT_EQUALITY ||
+      expected.at(-5) !== LAUNCH_ATTEMPTS ||
+      expected.at(-6) !== PRE_LAUNCH_ATTEMPTS
     )
       throw new Error();
     expected = expected.slice(0, -PREDECESSOR_TAIL[layout]);

@@ -215,6 +215,34 @@ for (const [label, sql] of [
     'a missing one-removal-per-create index',
     'DROP INDEX {S}.m4a_outcomes_removal_of_attempt_id_key',
   ],
+  // The send result of the winner of a claim (`20261228000000_m4a_send_results`).
+  [
+    'a dropped key of a send result to its claim',
+    'ALTER TABLE {S}.m4a_send_results DROP CONSTRAINT m4a_send_results_claim_fkey',
+  ],
+  [
+    // Another fence or another digest would then be accepted: a holder after a takeover could write one.
+    'a send result bound to its attempt alone',
+    `ALTER TABLE {S}.m4a_send_results DROP CONSTRAINT m4a_send_results_claim_fkey;
+     ALTER TABLE {S}.m4a_send_results ADD CONSTRAINT m4a_send_results_claim_fkey FOREIGN KEY (attempt_id) REFERENCES {S}.m4a_dispatches (attempt_id) ON DELETE RESTRICT ON UPDATE RESTRICT`,
+  ],
+  [
+    'a dropped digest CHECK of a claim',
+    'ALTER TABLE {S}.m4a_dispatches DROP CONSTRAINT m4a_dispatches_claim_digest_check',
+  ],
+  [
+    'a dropped CHECK of a send result',
+    'ALTER TABLE {S}.m4a_send_results DROP CONSTRAINT m4a_send_results_check',
+  ],
+  [
+    'a dropped append-only trigger of the send results',
+    'DROP TRIGGER m4a_send_results_append_only ON {S}.m4a_send_results',
+  ],
+  ['a missing send-result table', 'DROP TABLE {S}.m4a_send_results'],
+  [
+    'a claim digest of another length',
+    'ALTER TABLE {S}.m4a_dispatches ALTER COLUMN claim_digest TYPE varchar(80)',
+  ],
 ] as const) {
   it(`refuses ${label}`, { skip, timeout: 120_000 }, async () => {
     assert.equal(await attest(sql), 'unexpected_catalog');

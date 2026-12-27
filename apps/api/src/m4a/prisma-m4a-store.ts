@@ -1,8 +1,11 @@
-// The M4a store over PostgreSQL (ADR 0057): the rules of the engine's `M4aUnit` operations over one transaction, held to
-// the same suite as the store in memory (`runM4aStoreContract`). What the database holds by itself, whoever writes, is
-// in the migration `20261227000000_m4a_records`: append-only tables (SELECT and INSERT for the runtime, triggers against
-// UPDATE, DELETE and TRUNCATE), the chain of guards per `(target_epoch, slot)`, and the deferred keys that make an
-// outcome or a resolution that releases a guard commit only with its release.
+// The M4a records over PostgreSQL (ADR 0057): the rules of the engine's `M4aUnit` operations over one transaction, held
+// to the same suite as the store in memory (`runM4aStoreContract`, through the tests' record-only store of
+// `m4a-test-support.ts`). The product reaches only `PrismaM4aRecords` (reads, the send's own commits, observations) and
+// the orchestration over it. What the database holds by itself, whoever writes, is in the migrations
+// `20261227000000_m4a_records` and `20261228000000_m4a_send_results`: append-only tables (SELECT and INSERT for the
+// runtime, triggers against UPDATE, DELETE and TRUNCATE), the chain of guards per `(target_epoch, slot)`, the deferred
+// keys that make an outcome or a resolution that releases a guard commit only with its release, and the key of a send
+// result to the exact claim (fence and token digest) that won.
 //
 // Every write is one READ COMMITTED transaction on a connection that says `fsync` is on, with a local
 // `synchronous_commit` of `on`, so a commit that was acknowledged was flushed. It takes advisory locks before it reads:
@@ -21,23 +24,19 @@
 // one registry of the idempotency keys, binds a request to the workflow key and plan hash of its run row, and names the
 // receiver's confirmation of a failure after a claim (see the migration).
 
+import { randomUUID } from 'node:crypto';
+
 import {
   NotFoundError,
   StateConflictError,
   StoreError,
   m4aAssertId,
   m4aGuardedWrite,
-  m4aRecordDecision,
-  m4aRecordEvidence,
   m4aRecordObservation,
-  m4aRecordOutcome,
-  m4aRecordRequest,
-  m4aRecordRevocationEffect,
-  m4aRequestRevocation,
-  m4aReserve,
-  m4aResolveNoEffect,
+  m4aRecordSendResult,
   m4aSnapshot,
   m4aStageDispatch,
+  type JsonValue,
   type M4aAttemptRecord,
   type M4aAuditFact,
   type M4aClock,
@@ -46,6 +45,7 @@ import {
   type M4aDispatchClaim,
   type M4aDispatchClaimRequest,
   type M4aEvidenceRecord,
+  type M4aExecutionRecords,
   type M4aKeyOwner,
   type M4aObservationRecord,
   type M4aOutcomeRecord,
@@ -55,20 +55,13 @@ import {
   type M4aRequestRecord,
   type M4aRevocationRecord,
   type M4aRunRow,
+  type M4aSendResultWrite,
   type M4aSlotHead,
-  type M4aStore,
   type M4aStoreHooks,
   type M4aUnit,
   type M4aWrite,
-  type NewM4aDecision,
-  type NewM4aEvidence,
   type NewM4aObservation,
-  type NewM4aOutcome,
-  type NewM4aRequest,
-  type NewM4aReservation,
-  type NewM4aResolution,
-  type NewM4aRevocation,
-  type NewM4aRevocationEffect,
+  type NewM4aSendResult,
 } from '@swellwright/engine';
 import {
   M4A_UNVERIFIED,
@@ -78,6 +71,7 @@ import {
 } from '@swellwright/contracts';
 import { Prisma, type PrismaClient } from '@swellwright/db';
 
+import { AUDIT_LOCK_KEY } from '../audit/audit.service.js';
 import { RUN_LOCK_NAMESPACE } from '../engine/prisma-run-store.js';
 
 type Tx = Prisma.TransactionClient;
@@ -117,7 +111,7 @@ const seq = (value: bigint): number => {
 };
 
 const ATTEMPT_INCLUDE = {
-  dispatches: true,
+  dispatches: { include: { sendResults: true } },
   outcomes: true,
   resolutions: true,
   releases: true,
@@ -245,6 +239,7 @@ function toRefusal(value: Prisma.JsonValue, attemptId: string): M4aReceiverRefus
 
 function toAttempt(row: AttemptRow): M4aAttemptRecord {
   const dispatch = row.dispatches[0];
+  const sendResult = dispatch?.sendResults[0];
   const outcome = row.outcomes[0];
   const resolution = row.resolutions[0];
   const release = row.releases[0];
@@ -330,6 +325,16 @@ function toAttempt(row: AttemptRow): M4aAttemptRecord {
             at: ms(dispatch.at),
             fence: dispatch.fence,
             eventSeq: dispatch.eventSeq,
+            claimDigest: dispatch.claimDigest,
+          },
+    sendResult:
+      sendResult === undefined
+        ? null
+        : {
+            fence: sendResult.fence,
+            // A JSON `null` (no readable answer) reads back as `null`.
+            answer: sendResult.answer as JsonValue,
+            recordedAt: ms(sendResult.recordedAt),
           },
     outcome: outcomeRecord,
     resolution:
@@ -452,6 +457,7 @@ export function prismaM4aUnit(tx: Tx, audit: PrismaM4aAuditor, clock: M4aClock):
           workerId: true,
           leaseExpiresAt: true,
           fence: true,
+          cancelRequestedAt: true,
         },
       });
       return row === null
@@ -463,6 +469,7 @@ export function prismaM4aUnit(tx: Tx, audit: PrismaM4aAuditor, clock: M4aClock):
             workerId: row.workerId,
             leaseExpiresAt: row.leaseExpiresAt === null ? null : ms(row.leaseExpiresAt),
             fence: row.fence,
+            cancelRequestedAt: row.cancelRequestedAt === null ? null : ms(row.cancelRequestedAt),
           };
     },
     async lockSlot(targetEpoch, slot) {
@@ -573,11 +580,32 @@ export function prismaM4aUnit(tx: Tx, audit: PrismaM4aAuditor, clock: M4aClock):
     async emit(runId, time, type, data) {
       const last = await tx.runEvent.aggregate({ where: { runId }, _max: { seq: true } });
       const next = (last._max.seq ?? 0) + 1;
-      await tx.runEvent.create({ data: { runId, seq: next, at: at(time), type, data } });
+      // The JSON `null` has to be said so, or Prisma would store nothing (the run's own events may carry it).
+      const value = data === null ? Prisma.JsonNull : (data as Prisma.InputJsonValue);
+      await tx.runEvent.create({ data: { runId, seq: next, at: at(time), type, data: value } });
       return next;
     },
     async audit(fact) {
-      return seq(await audit(fact, tx));
+      // The chain's own lock (the auditor takes it again): from here to the commit nobody else appends, so the event the
+      // auditor answers with must be exactly the one new event, of this fact's object and a success. An auditor that wrote
+      // nothing, or answers with an older number, fails the transaction: no record or event names an entry that is not it.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${AUDIT_LOCK_KEY})`;
+      const before = (await tx.auditEvent.aggregate({ _max: { seq: true } }))._max.seq ?? 0n;
+      const written = await audit(fact, tx);
+      const last = await tx.auditEvent.findFirst({
+        orderBy: { seq: 'desc' },
+        select: { seq: true, outcome: true, objectType: true, objectId: true },
+      });
+      if (
+        written !== before + 1n ||
+        last?.seq !== written ||
+        last.outcome !== 'success' ||
+        last.objectType !== fact.object.type ||
+        last.objectId !== fact.object.id
+      ) {
+        throw new StoreError('The strict audit of an M4a record names no event it wrote.');
+      }
+      return seq(written);
     },
     async insertRequest(record) {
       await tx.m4aRequest.create({
@@ -707,6 +735,26 @@ export function prismaM4aUnit(tx: Tx, audit: PrismaM4aAuditor, clock: M4aClock):
           envelopeHash: request.plan.binding.envelopeHash,
           fence: dispatch.fence,
           eventSeq: dispatch.eventSeq,
+          claimDigest: dispatch.claimDigest,
+        },
+      });
+    },
+    async insertSendResult(attempt, result) {
+      const dispatch = dispatchOf(attempt);
+      if (dispatch.kind !== 'claimed' || dispatch.claimDigest === null) {
+        throw new StoreError('A send result follows a claim with a digest.');
+      }
+      // Its key to the claim's row binds it to exactly that attempt, run, fence, digest and time.
+      await tx.m4aSendResult.create({
+        data: {
+          attemptId: attempt.attemptId,
+          runId: attempt.runId,
+          fence: result.fence,
+          claimDigest: dispatch.claimDigest,
+          dispatchedAt: at(dispatch.at),
+          answer:
+            result.answer === null ? Prisma.JsonNull : (result.answer as Prisma.InputJsonValue),
+          recordedAt: at(result.recordedAt),
         },
       });
     },
@@ -865,16 +913,22 @@ const TRANSACTION = {
 const isUniqueViolation = (error: unknown): boolean =>
   error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
 
-export class PrismaM4aStore implements M4aStore {
+/**
+ * The M4a records over PostgreSQL as the product may reach them (slice 4a): the reads, the send's own commits (the claim,
+ * the abandonment, the winner's send result) and the observations. None of them moves a run or its guard, so none is a
+ * way around the orchestration (`PrismaM4aOrchestrationStore`). The record-only writers of PR 3 that would leave the run
+ * behind are not here: they are only the tests' (`m4a-test-support.ts`).
+ */
+export class PrismaM4aRecords implements M4aExecutionRecords {
   /**
    * `clock` is the control plane's trusted clock (the engine's worker clock port), read by the rules inside each write
    * after its locks: no time a caller took before the write waited is decided on or recorded.
    */
   constructor(
-    private readonly client: PrismaClient,
-    private readonly audit: PrismaM4aAuditor,
-    private readonly hooks: M4aStoreHooks = {},
-    private readonly clock: M4aClock = Date.now,
+    protected readonly client: PrismaClient,
+    protected readonly audit: PrismaM4aAuditor,
+    protected readonly hooks: M4aStoreHooks = {},
+    protected readonly clock: M4aClock = Date.now,
   ) {}
 
   /**
@@ -888,10 +942,23 @@ export class PrismaM4aStore implements M4aStore {
     }
   }
 
-  private write<T>(
+  protected write<T>(
     operation: string,
     ids: { readonly runId: string | null; readonly attemptId: string | null },
     body: (u: M4aUnit) => Promise<T>,
+  ): Promise<T> {
+    return this.transact(operation, ids, (tx) => body(prismaM4aUnit(tx, this.audit, this.clock)));
+  }
+
+  /**
+   * One durable write: a READ COMMITTED transaction on a connection that says `fsync` is on, with a local
+   * `synchronous_commit` of `on`, whose failure is a refusal of the store or `M4aCommitUnknownError`. The M4a
+   * orchestration (slice 4) runs its transactions through it too.
+   */
+  protected transact<T>(
+    operation: string,
+    ids: { readonly runId: string | null; readonly attemptId: string | null },
+    body: (tx: Tx) => Promise<T>,
   ): Promise<T> {
     return m4aGuardedWrite(
       operation,
@@ -902,7 +969,7 @@ export class PrismaM4aStore implements M4aStore {
           await tx.$executeRaw`SET LOCAL synchronous_commit TO on`;
           let result: T;
           try {
-            result = await body(prismaM4aUnit(tx, this.audit, this.clock));
+            result = await body(tx);
           } catch (error) {
             // Two writers that checked at the same time meet at a unique key (an approval or a resolution ID used by
             // another run): the statement failed, so this transaction rolls back and nothing was written.
@@ -920,75 +987,40 @@ export class PrismaM4aStore implements M4aStore {
     );
   }
 
-  // Every write copies its input here, when it is called, before its transaction waits for a connection or a lock.
-
-  recordRequest(given: NewM4aRequest): Promise<M4aWrite<M4aRequestRecord>> {
-    const input = m4aSnapshot(given);
-    return this.write(
-      'recordRequest',
-      { runId: input.plan.binding.runId, attemptId: input.plan.binding.attemptId },
-      (u) => m4aRecordRequest(u, input),
-    );
-  }
-
-  recordDecision(given: NewM4aDecision): Promise<M4aWrite<M4aDecisionRecord>> {
-    const input = m4aSnapshot(given);
-    return this.write('recordDecision', { runId: input.runId, attemptId: null }, (u) =>
-      m4aRecordDecision(u, input),
-    );
-  }
-
-  requestRevocation(given: NewM4aRevocation): Promise<M4aWrite<M4aRevocationRecord>> {
-    const input = m4aSnapshot(given);
-    return this.write('requestRevocation', { runId: input.runId, attemptId: null }, (u) =>
-      m4aRequestRevocation(u, input),
-    );
-  }
-
-  recordRevocationEffect(given: NewM4aRevocationEffect): Promise<M4aWrite<M4aRevocationRecord>> {
-    const input = m4aSnapshot(given);
-    return this.write('recordRevocationEffect', { runId: null, attemptId: null }, (u) =>
-      m4aRecordRevocationEffect(u, input),
-    );
-  }
-
-  async reserve(given: NewM4aReservation): Promise<M4aWrite<M4aAttemptRecord>> {
-    const input = m4aSnapshot(given);
-    m4aAssertId(input.runId, 'The run ID');
-    // The attempt ID was chosen with the plan, before anything could be sent: an unknown answer names it for the lookup.
-    const planned = await this.client.m4aRequest.findUnique({
-      where: { runId: input.runId },
-      select: { attemptId: true },
-    });
-    return this.write(
-      'reserve',
-      { runId: input.runId, attemptId: planned?.attemptId ?? null },
-      (u) => m4aReserve(u, input),
-    );
-  }
-
   // A claim or an abandonment is its own transaction, which has committed when `write` resolves; only then does the
   // staged transition become `claimed` or `abandoned` (an answer lost after the commit is `M4aCommitUnknownError`).
   async claimDispatch(given: M4aDispatchClaimRequest): Promise<M4aDispatchClaim> {
     const input = m4aSnapshot(given);
     const ids = { runId: input.runId, attemptId: input.attemptId };
+    // The token is made here, for this one call: the claim keeps only its digest, and the token leaves the store only in
+    // the answer after the commit. A call whose commit is unknown never has it.
+    const sendToken = randomUUID();
     const stage = await this.write('claimDispatch', ids, (u) =>
-      m4aStageDispatch(u, input, 'claimed'),
+      m4aStageDispatch(u, input, 'claimed', sendToken),
     );
-    return { kind: stage === 'staged' ? 'claimed' : stage };
+    return stage === 'staged' ? { kind: 'claimed', sendToken } : { kind: stage };
   }
 
   async abandonDispatch(given: M4aDispatchClaimRequest): Promise<M4aDispatchAbandon> {
     const input = m4aSnapshot(given);
     const ids = { runId: input.runId, attemptId: input.attemptId };
     const stage = await this.write('abandonDispatch', ids, (u) =>
-      m4aStageDispatch(u, input, 'abandoned'),
+      m4aStageDispatch(u, input, 'abandoned', null),
     );
-    if (stage === 'approval_unusable') {
-      // Never: giving a send up needs no usable approval.
-      throw new StoreError('An abandonment does not depend on the approval.');
+    if (stage === 'approval_unusable' || stage === 'cancel_pending') {
+      // Never: giving a send up needs no usable approval, and a pending cancel is what it carries out.
+      throw new StoreError('An abandonment does not depend on the approval or on a cancel.');
     }
     return { kind: stage === 'staged' ? 'abandoned' : stage };
+  }
+
+  async recordSendResult(given: NewM4aSendResult): Promise<M4aSendResultWrite> {
+    const input = m4aSnapshot(given);
+    const ids = { runId: input.runId, attemptId: input.attemptId };
+    const stage = await this.write('recordSendResult', ids, (u) => m4aRecordSendResult(u, input));
+    return stage === 'not_owner'
+      ? { kind: 'not_owner' }
+      : { kind: 'recorded', replayed: stage === 'replayed' };
   }
 
   recordObservation(given: NewM4aObservation): Promise<M4aWrite<M4aObservationRecord>> {
@@ -997,29 +1029,6 @@ export class PrismaM4aStore implements M4aStore {
       'recordObservation',
       { runId: input.runId, attemptId: input.attemptId },
       (u) => m4aRecordObservation(u, input),
-    );
-  }
-
-  recordEvidence(given: NewM4aEvidence): Promise<M4aWrite<M4aEvidenceRecord>> {
-    const input = m4aSnapshot(given);
-    return this.write('recordEvidence', { runId: null, attemptId: input.attemptId }, (u) =>
-      m4aRecordEvidence(u, input),
-    );
-  }
-
-  recordOutcome(given: NewM4aOutcome): Promise<M4aWrite<M4aAttemptRecord>> {
-    const input = m4aSnapshot(given);
-    return this.write('recordOutcome', { runId: null, attemptId: input.attemptId }, (u) =>
-      m4aRecordOutcome(u, input),
-    );
-  }
-
-  resolveNoEffect(given: NewM4aResolution): Promise<M4aWrite<M4aAttemptRecord>> {
-    const input = m4aSnapshot(given);
-    return this.write(
-      'resolveNoEffect',
-      { runId: input.runId, attemptId: input.request.attemptId },
-      (u) => m4aResolveNoEffect(u, input),
     );
   }
 

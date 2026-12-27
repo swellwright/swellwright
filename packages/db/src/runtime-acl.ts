@@ -6,10 +6,12 @@ import {
   M4A_AUDITED_TABLES,
   M4A_AUDIT_ROUTINE,
   M4A_CTES,
+  M4A_RECORDS_SHAPE,
   M4A_ROUTINE,
   M4A_SHAPE,
   M4A_TABLES,
   M4A_TRIGGER_TYPES,
+  m4aTablesOf,
   m4aTriggers,
 } from './m4a-catalog.js';
 
@@ -63,6 +65,7 @@ export const RUNTIME_TABLE_PRIVILEGES: Readonly<Record<string, readonly Dml[]>> 
   m4a_resolutions: APPEND,
   m4a_revocation_effects: APPEND,
   m4a_revocations: APPEND,
+  m4a_send_results: APPEND,
   panel_connections: CRUD,
   panel_snapshot_contents: APPEND,
   panel_snapshots: CRUD,
@@ -678,6 +681,7 @@ const COORDINATOR = `/* acl: coordinator */
     ${COPY_SHAPE} AS copy_shape,
     (SELECT count(*)::int FROM m4a_relations) AS m4a_tables,
     ${M4A_SHAPE} AS m4a_shape,
+    ${M4A_RECORDS_SHAPE} AS m4a_records_shape,
     ((SELECT count(*) FROM columns) = 8 AND NOT EXISTS (
       SELECT 1 FROM expected e LEFT JOIN columns c USING (name)
        WHERE c.name IS NULL OR c.atttypid <> e.type OR c.atttypmod <> e.modifier
@@ -982,7 +986,13 @@ export type ManagedMigrationLayout =
   | 'pre_snapshot_equality'
   | 'pre_artifact_copy_attempts'
   | 'pre_m4a_records'
+  | 'pre_m4a_send_results'
   | 'managed';
+
+/** What `20261228000000_m4a_send_results` added as a table: absent exactly in the layouts before `managed`. */
+const SEND_RESULT_TABLES: readonly string[] = M4A_TABLES.filter(
+  (name) => !m4aTablesOf('records').includes(name),
+);
 
 /** Tables created by the copy-intent migration; every layout before `pre_m4a_records` lacks all three. */
 const COPY_TABLES: readonly string[] = [
@@ -1027,6 +1037,7 @@ export async function assertRuntimeMigrationScope(
     copy_shape: boolean;
     m4a_tables: number;
     m4a_shape: boolean;
+    m4a_records_shape: boolean;
     history_shape: boolean;
   }>(COORDINATOR, [schema]);
   const reject = () =>
@@ -1041,9 +1052,14 @@ export async function assertRuntimeMigrationScope(
   const m4aHeld = inventory.some(
     ({ kind, name }) => kind === 'table' && (M4A_TABLES as readonly string[]).includes(name),
   );
+  const sendHeld = inventory.some(
+    ({ kind, name }) => kind === 'table' && SEND_RESULT_TABLES.includes(name),
+  );
+  const m4aTables = sendHeld ? M4A_TABLES.length : m4aHeld ? m4aTablesOf('records').length : 0;
   assertCatalog(inventory, 'managed', [
     ...(copyHeld ? [] : COPY_TABLES),
     ...(m4aHeld ? [] : M4A_TABLES),
+    ...(m4aHeld && !sendHeld ? SEND_RESULT_TABLES : []),
   ]);
   if (
     !scope.history_shape ||
@@ -1052,25 +1068,29 @@ export async function assertRuntimeMigrationScope(
     !scope.panel_connection_shape ||
     scope.copy_tables !== (copyHeld ? COPY_TABLES.length : 0) ||
     (copyHeld && !scope.copy_shape) ||
-    scope.m4a_tables !== (m4aHeld ? M4A_TABLES.length : 0) ||
-    (m4aHeld && !scope.m4a_shape) ||
+    scope.m4a_tables !== m4aTables ||
+    // The send results come only on top of the exact records, and the records only as their migration left them.
+    (sendHeld && !scope.m4a_shape) ||
+    (m4aHeld && !sendHeld && !scope.m4a_records_shape) ||
     scope.revision_columns !== (scope.equality_column ? 3 : 0) ||
     !sameNames(scope.enums, COORDINATOR_ENUMS) ||
     (scope.equality_column && !scope.launch_column) ||
     (copyHeld && !scope.equality_column) ||
     (m4aHeld && !copyHeld) ||
-    (phase === 'reconcile' && !m4aHeld)
+    (phase === 'reconcile' && !sendHeld)
   )
     throw reject();
-  return m4aHeld
+  return sendHeld
     ? 'managed'
-    : copyHeld
-      ? 'pre_m4a_records'
-      : scope.equality_column
-        ? 'pre_artifact_copy_attempts'
-        : scope.launch_column
-          ? 'pre_snapshot_equality'
-          : 'pre_launch_attempts';
+    : m4aHeld
+      ? 'pre_m4a_send_results'
+      : copyHeld
+        ? 'pre_m4a_records'
+        : scope.equality_column
+          ? 'pre_artifact_copy_attempts'
+          : scope.launch_column
+            ? 'pre_snapshot_equality'
+            : 'pre_launch_attempts';
 }
 
 function sameNames(actual: readonly string[], expected: readonly string[]): boolean {

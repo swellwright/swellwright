@@ -89,7 +89,15 @@ describe('the container image', () => {
   it('carries the built code of every workspace package the server depends on, or the server does not start', () => {
     const needed = runtimePackages();
     // The check has something to hold: the packages that the server certainly needs are among them.
-    for (const dir of ['packages/contracts', 'packages/db', 'packages/engine', 'packages/ssh']) {
+    // The M4a planner (`@swellwright/steps`) and the policy it asks are among them through the API's own dependency.
+    for (const dir of [
+      'packages/contracts',
+      'packages/db',
+      'packages/engine',
+      'packages/policy',
+      'packages/ssh',
+      'packages/steps',
+    ]) {
       assert.ok(needed.includes(dir), `${dir} is a dependency of the API`);
     }
     const missing = needed.filter((dir) => !copied.has(dir));
@@ -104,6 +112,42 @@ describe('the container image', () => {
       [],
       `the image copies packages that the server does not use: ${extra.join(', ')}`,
     );
+  });
+
+  it('ships neither the tests nor the M4a records’ writers that only the tests may use', () => {
+    const build = dockerfile.slice(
+      dockerfile.indexOf('FROM tooling AS build'),
+      dockerfile.indexOf('FROM tooling AS server-deps'),
+    );
+    const removal =
+      /pnpm run build \\\r?\n && find apps packages -path '\*\/dist\/\*' (.+?) -delete/u.exec(
+        build,
+      );
+    assert.ok(removal, 'the build stage removes files from the built dist directories');
+    const names = [...(removal[1] ?? '').matchAll(/-name '([^']+)'/gu)].map(
+      (match) => match[1] ?? '',
+    );
+    const patterns = names.map(
+      (glob) =>
+        new RegExp(`^${glob.replace(/[.+?^${}()|[\]\\]/gu, '\\$&').replaceAll('*', '.*')}$`, 'u'),
+    );
+    const removed = (file: string): boolean => patterns.some((pattern) => pattern.test(file));
+    // The record-only writers exist, and every file the compiler makes of them is removed with the tests.
+    assert.ok(existsSync(join(root, 'apps/api/src/m4a/m4a-test-support.ts')));
+    for (const file of [
+      'm4a-test-support.js',
+      'm4a-test-support.d.ts',
+      'm4a-test-support.js.map',
+      'prisma-m4a-store.test.js',
+    ]) {
+      assert.equal(removed(file), true, `${file} is not in the image`);
+    }
+    // What the server runs stays.
+    for (const file of ['prisma-m4a-store.js', 'prisma-m4a-orchestration.js', 'm4a-authority.js']) {
+      assert.equal(removed(file), false, `${file} is in the image`);
+    }
+    // The server's code comes from that stage, after the removal.
+    assert.match(dockerfile, /^COPY --from=build \/app\/apps\/api\/dist \.\/apps\/api\/dist$/mu);
   });
 });
 

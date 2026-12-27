@@ -201,6 +201,26 @@ export interface M4aDispatchRecord {
   readonly fence: number;
   /** The run event of a claim; an abandonment has none (the contract has no event for it, the outcome follows). */
   readonly eventSeq: number | null;
+  /**
+   * For a claim, `v1:` and the SHA-256 of the send token (`m4aDispatchDigest`): a random value that the store made inside
+   * the claim's own transaction and hands out only in its `claimed` answer, after the commit. A caller whose commit is
+   * unknown, a caller that lost the claim and a reader of the attempt never see it, so only the winner, told so, can record
+   * the send's result. Null for an abandonment.
+   */
+  readonly claimDigest: string | null;
+}
+
+/**
+ * What the winner of the send's claim recorded about its send (ADR 0057, slice 4a): the receiver's answer to it, exactly
+ * as the receiver port gave it, or null when no readable answer came back. Bound to the attempt and to the fence and the
+ * send token of the claim that won: written once, only by that call under its live hold; a later holder may read it and
+ * settle on it, and can never write one. Its absence after a claim means nobody can say what the send did.
+ */
+export interface M4aSendResultRecord {
+  readonly fence: number;
+  readonly answer: JsonValue;
+  /** When the store recorded it, on its own clock. */
+  readonly recordedAt: number;
 }
 
 export interface M4aAttemptRecord {
@@ -219,6 +239,8 @@ export interface M4aAttemptRecord {
   readonly auditSeq: number;
   /** The one decision about sending: claimed (a send may follow) or abandoned (nothing was or will be sent). */
   readonly dispatch: M4aDispatchRecord | null;
+  /** The result the winner of the claim recorded about its send (only after a claim); null until it did. */
+  readonly sendResult: M4aSendResultRecord | null;
   readonly outcome: M4aOutcomeRecord | null;
   readonly resolution: M4aResolutionRecord | null;
   /** Null exactly while the attempt holds the guard of its slot. */
@@ -337,10 +359,32 @@ export interface M4aDispatchClaimRequest {
 }
 
 /**
+ * What the winner of a claim records about its send (`recordSendResult`): its claim on the run, the send token that the
+ * committed `claimed` answer gave it, and the receiver's answer as it came (`null` when nothing readable came back).
+ */
+export interface NewM4aSendResult {
+  readonly runId: string;
+  readonly attemptId: string;
+  readonly fence: number;
+  readonly sendToken: string;
+  readonly answer: JsonValue;
+}
+
+/**
+ * The answer of `recordSendResult`: `recorded` (this call wrote it, or it had written exactly this before: `replayed`), or
+ * `not_owner` (the attempt was not claimed with this send token under this fence, the run is not held live with it now, or
+ * an outcome or another result is recorded already). Nothing is written on `not_owner`.
+ */
+export type M4aSendResultWrite =
+  { readonly kind: 'recorded'; readonly replayed: boolean } | { readonly kind: 'not_owner' };
+
+/**
  * The answer of `claimDispatch`, given only after the claim committed (there is no form of it inside a caller's
  * transaction: a claim that has not committed authorizes nothing):
  *   - `claimed`: this call made the transition from reserved to dispatched; the caller sends exactly once. Of any number
- *     of calls for one attempt, concurrent or later, exactly one ever gets it.
+ *     of calls for one attempt, concurrent or later, exactly one ever gets it. It carries the send token, made by the store
+ *     in the committed transaction and given to nobody else: the only key to `recordSendResult`. A call that throws never
+ *     has it, so a caller that does not know whether it won can never record a result, even when its claim committed.
  *   - `not_owner`: the attempt was reserved for this run, but the transition was made already (claimed or abandoned), or
  *     the run is not held now (on the store's clock) by an executor of the attempt's direction with this fence and a
  *     lease that still runs, or the envelope or the holder of the guard is not this one. Nothing was written; the caller
@@ -354,11 +398,14 @@ export interface M4aDispatchClaimRequest {
  *     nothing about a send (the IDs may be wrong, or a reservation may still be unknown): treat it as unknown. Only an
  *     `abandoned` answer proves that nothing was or will be sent.
  * A call that throws has an unknown result: nothing is sent, and a later call can claim only if this one did not commit.
+ *   - `cancel_pending`: everything is this caller's, but a person asked to cancel the run first: nothing was written and
+ *     nothing may be sent. The caller closes the attempt through `abandonDispatch`; only an `abandoned` answer closes it.
  */
 export type M4aDispatchClaim =
-  | { readonly kind: 'claimed' }
+  | { readonly kind: 'claimed'; readonly sendToken: string }
   | { readonly kind: 'not_owner' }
   | { readonly kind: 'approval_unusable' }
+  | { readonly kind: 'cancel_pending' }
   | { readonly kind: 'not_reserved' };
 
 /**
@@ -485,6 +532,8 @@ export const M4A_AUDIT_KINDS = [
   'reserve',
   'outcome',
   'resolve',
+  /** A person asked to cancel an M4a run (slice 4): a request, which ends the run only when nothing was or can be sent. */
+  'cancel',
 ] as const;
 export type M4aAuditKind = (typeof M4A_AUDIT_KINDS)[number];
 
@@ -508,6 +557,8 @@ export const M4A_AUDIT_OBJECT_TYPES = {
   reserve: 'm4a_attempt',
   outcome: 'm4a_outcome',
   resolve: 'm4a_resolution',
+  // No record of the migration binds it: the cancel request is kept on the run row and in its events.
+  cancel: 'm4a_run',
 } as const satisfies Record<M4aAuditKind, string>;
 export type M4aAuditObjectType = (typeof M4A_AUDIT_OBJECT_TYPES)[M4aAuditKind];
 
@@ -523,7 +574,41 @@ export interface M4aAuditFact {
   readonly approvalId: string | null;
   readonly actor: M4aActorRef | null;
   readonly details: Readonly<Record<string, string | number | boolean | null>>;
+  /**
+   * Where the request of the transaction came from (slice 4): set by the M4a orchestration on every fact of a transaction
+   * a person started, absent on the record-only writes of PR 3 and on what the system does on its own.
+   */
+  readonly context?: M4aRequestContext | null;
 }
+
+/**
+ * Where a person's request came from, for the strict audit of the transaction it starts (the API's request ID and the
+ * client address it saw). Null for what the system does on its own (a reservation, an outcome).
+ */
+export interface M4aRequestContext {
+  readonly ip: string | null;
+  readonly requestId: string | null;
+}
+
+/**
+ * The audit action of each kind of fact (ADR 0057, Delivery slice 4): one action per record, so a rejection is never a
+ * failed approval and an outcome is never a reservation. An auditor writes exactly this action for the fact. These
+ * names are not in the public catalogue (`AuditActionSchema`) yet: the contract keeps the API document free of M4a until
+ * its routes exist, so they are added there, with the OpenAPI document, by the slice that first writes them in the
+ * product (4b/4c). Until then only tests write them.
+ */
+export const M4A_AUDIT_ACTIONS = {
+  request: 'm4a.run.requested',
+  approve: 'm4a.approval.granted',
+  reject: 'm4a.approval.rejected',
+  revoke: 'm4a.revocation.requested',
+  revocation_effective: 'm4a.revocation.effective',
+  reserve: 'm4a.attempt.reserved',
+  outcome: 'm4a.attempt.resolved',
+  resolve: 'm4a.resolution.recorded',
+  cancel: 'm4a.run.cancel_requested',
+} as const satisfies Record<M4aAuditKind, `m4a.${string}`>;
+export type M4aAuditAction = (typeof M4A_AUDIT_ACTIONS)[M4aAuditKind];
 
 /** The types of the run events the store writes; `run.approve` and `run.reject` are those of the contract. */
 export type M4aEventType =
@@ -543,22 +628,35 @@ export type M4aEventType =
  * with other content is refused. Nothing in it updates or deletes a record. A read takes an identifier in its lower-case
  * canonical form only, as a write does; another spelling is refused (`InvalidDataError`), never folded.
  */
-export interface M4aStore {
+export interface M4aStore extends M4aExecutionRecords {
   recordRequest(input: NewM4aRequest): Promise<M4aWrite<M4aRequestRecord>>;
   recordDecision(input: NewM4aDecision): Promise<M4aWrite<M4aDecisionRecord>>;
   requestRevocation(input: NewM4aRevocation): Promise<M4aWrite<M4aRevocationRecord>>;
   recordRevocationEffect(input: NewM4aRevocationEffect): Promise<M4aWrite<M4aRevocationRecord>>;
   /** `reserveOnce`: the approval, the intent and the guard. A repeat returns the original attempt. */
   reserve(input: NewM4aReservation): Promise<M4aWrite<M4aAttemptRecord>>;
+  recordEvidence(input: NewM4aEvidence): Promise<M4aWrite<M4aEvidenceRecord>>;
+  recordOutcome(input: NewM4aOutcome): Promise<M4aWrite<M4aAttemptRecord>>;
+  resolveNoEffect(input: NewM4aResolution): Promise<M4aWrite<M4aAttemptRecord>>;
+}
+
+/**
+ * What a store that the product reaches gives besides the M4a transactions (slice 4a): the reads, the send's own commits
+ * and the observations. None of them moves a run or its guard, so none of them is a way around the orchestration. The
+ * record writers that would leave the run behind (`M4aStore`: a request, a decision, a reservation, an outcome, a
+ * resolution, the revocation records, evidence) are the record-only stores' of the tests alone.
+ */
+export interface M4aExecutionRecords extends M4aRecordReads {
   /** The one compare-and-set from reserved to dispatched (see `M4aDispatchClaim`). */
   claimDispatch(input: M4aDispatchClaimRequest): Promise<M4aDispatchClaim>;
   /** The one compare-and-set from reserved to abandoned, exclusive with a claim (see `M4aDispatchAbandon`). */
   abandonDispatch(input: M4aDispatchClaimRequest): Promise<M4aDispatchAbandon>;
+  /** The winner's record of its send, once (see `M4aSendResultRecord`, `M4aSendResultWrite`). */
+  recordSendResult(input: NewM4aSendResult): Promise<M4aSendResultWrite>;
   recordObservation(input: NewM4aObservation): Promise<M4aWrite<M4aObservationRecord>>;
-  recordEvidence(input: NewM4aEvidence): Promise<M4aWrite<M4aEvidenceRecord>>;
-  recordOutcome(input: NewM4aOutcome): Promise<M4aWrite<M4aAttemptRecord>>;
-  resolveNoEffect(input: NewM4aResolution): Promise<M4aWrite<M4aAttemptRecord>>;
+}
 
+export interface M4aRecordReads {
   getRequest(runId: string): Promise<M4aRequestRecord | null>;
   findRequest(idempotencyKey: string): Promise<M4aRequestRecord | null>;
   getDecision(runId: string): Promise<M4aDecisionRecord | null>;

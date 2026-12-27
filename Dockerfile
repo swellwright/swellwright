@@ -54,8 +54,10 @@ COPY --from=manifests /manifests ./
 COPY pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
 RUN pnpm install --frozen-lockfile --ignore-scripts
 COPY . .
+# The tests are not shipped, and neither is what only the tests use: the M4a records' writers apart from the run
+# (`apps/api/src/m4a/m4a-test-support.ts`, ADR 0057). `apps/api/src/deployment.test.ts` holds this to the list.
 RUN pnpm run build \
- && find apps packages -path '*/dist/*' -name '*.test.*' -delete \
+ && find apps packages -path '*/dist/*' \( -name '*.test.*' -o -name 'm4a-test-support.*' \) -delete \
  && find artifacts -type d -name test -prune -exec rm -rf '{}' +
 
 # The packages the server needs at run time (the console is already built, its framework is not needed).
@@ -109,10 +111,13 @@ RUN test -f packages/db/dist/migrate-runtime-cli.js
 # does not start. `apps/api/src/deployment.test.ts` holds this list to the workspace packages the API depends on.
 COPY --from=build /app/packages/engine/dist ./packages/engine/dist
 COPY --from=build /app/packages/plugin-api/dist ./packages/plugin-api/dist
+# The planner of M4a (ADR 0057) and the policy it asks; nothing in the server constructs it yet.
+COPY --from=build /app/packages/policy/dist ./packages/policy/dist
 COPY --from=build /app/packages/remnawave/dist ./packages/remnawave/dist
 # The frozen description of the panel's API: the API console builds its catalogue from it when it is first asked (ADR 0046).
 COPY --from=build /app/packages/remnawave/spec ./packages/remnawave/spec
 COPY --from=build /app/packages/ssh/dist ./packages/ssh/dist
+COPY --from=build /app/packages/steps/dist ./packages/steps/dist
 # The built-in artifacts (ADR 0039): a script and its manifest each. The server checks every file against its manifest
 # when it starts; `node apps/api/dist/admin.js artifacts` does the same from outside.
 COPY --from=build /app/artifacts ./artifacts

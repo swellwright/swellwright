@@ -1,0 +1,627 @@
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { describe, it } from 'node:test';
+
+import type { Database, Prisma } from '@swellwright/db';
+import { M4A_FIXTURES, M4A_SLOT, M4A_WORKFLOW_KEYS } from '@swellwright/contracts';
+import {
+  FenceLostError,
+  M4aAuthorityError,
+  M4aRefusedError,
+  StoreError,
+  type Claim,
+  type M4aActorRef,
+  type M4aRunPlanner,
+  type M4aSessionRow,
+} from '@swellwright/engine';
+import {
+  FakeClock,
+  m4aAuthorityFor,
+  m4aClaimOf,
+  m4aIds,
+  m4aRunIdsOf,
+  m4aSessionRow,
+  m4aTestPlanner,
+  runM4aOrchestrationContract,
+  type M4aOrchestrationTestOptions,
+  type M4aOrchestrationUnderTest,
+  type M4aTestSessions,
+} from '@swellwright/engine/testing';
+import type { M4aPlanningFactsSource } from '@swellwright/steps';
+
+import { AuditService, type AuditInput, type AuditWriter } from '../audit/audit.service.js';
+import {
+  PrismaRunStore,
+  RESOURCE_LOCK_NAMESPACE,
+  resourceLockName,
+} from '../engine/prisma-run-store.js';
+import { createApiFixture, databaseUrl } from '../test-support.js';
+import {
+  PrismaM4aOrchestrationStore,
+  createPrismaM4aOrchestration,
+  type PrismaM4aOrchestrationOptions,
+} from './prisma-m4a-orchestration.js';
+
+const skip = databaseUrl === undefined ? 'no PostgreSQL test database is configured' : false;
+/** The development stand serialises everything on one connection: no second connection, no race. */
+const stand = process.env['SW_TEST_DATABASE_POOL'] === '1';
+const raceSkip = skip !== false ? skip : stand ? 'the stand has one connection' : false;
+
+const T0 = Date.parse('2026-12-26T10:00:00.000Z');
+const MIN = 60_000;
+const LEASE = 10 * MIN;
+const OWNER: M4aActorRef = { id: '0193f5a0-7b3c-7000-8000-0000000000c1', name: 'race-owner' };
+const REQUESTER: M4aActorRef = {
+  id: '0193f5a0-7b3c-7000-8000-0000000000c2',
+  name: 'race-operator',
+};
+const OWNER_SESSION = '0193f5a0-7b3c-7000-8000-0000000000d1';
+const REQUESTER_SESSION = '0193f5a0-7b3c-7000-8000-0000000000d2';
+
+/**
+ * The tests' orchestration: the contract's planner instead of the server's (the constructor is protected, only a subclass
+ * passes one). PGlite runs with `fsync` off: the stand skips the durability check only when the connection says so.
+ */
+class StandOrchestration extends PrismaM4aOrchestrationStore {
+  constructor(
+    database: Database,
+    audit: AuditService,
+    planner: M4aRunPlanner,
+    options: PrismaM4aOrchestrationOptions = {},
+  ) {
+    super(database, audit, planner, options);
+  }
+
+  protected override async assertDurable(tx: Prisma.TransactionClient): Promise<void> {
+    const [setting] = await tx.$queryRaw<{ v: string }[]>`SELECT current_setting('fsync') AS v`;
+    if (setting?.v === 'on') {
+      await super.assertDurable(tx);
+    }
+  }
+}
+
+/** The API's audit service, which a test can make fail; the strict auditor over it is the store's own. */
+class FlakyAudit extends AuditService {
+  constructor(
+    database: Database,
+    private readonly fail: () => boolean,
+  ) {
+    super(database);
+  }
+
+  override recordSequenced(input: AuditInput, within: AuditWriter): Promise<bigint> {
+    return this.fail()
+      ? Promise.reject(new Error('the audit store is down'))
+      : super.recordSequenced(input, within);
+  }
+}
+
+/** An audit service that answers with a number of the chain (its last, or the next) and writes nothing. */
+class SilentAudit extends AuditService {
+  constructor(
+    database: Database,
+    private readonly ahead: bigint,
+  ) {
+    super(database);
+  }
+
+  override async recordSequenced(_input: AuditInput, within: AuditWriter): Promise<bigint> {
+    const last = await within.auditEvent.aggregate({ _max: { seq: true } });
+    return (last._max.seq ?? 0n) + this.ahead;
+  }
+}
+
+/**
+ * Waits until another connection waits for a lock this transaction holds (a row lock or an advisory lock), so a test
+ * changes what the waiter will find only once it is really waiting. Bounded: a waiter that never comes fails the test.
+ */
+async function blockedBy(tx: Prisma.TransactionClient): Promise<void> {
+  const [self] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const [row] = await tx.$queryRaw<{ n: number }[]>`
+      SELECT count(*)::int AS n FROM pg_stat_activity WHERE ${self?.pid ?? -1}::int = ANY(pg_blocking_pids(pid))`;
+    if ((row?.n ?? 0) > 0) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error('Nothing waited for the lock within 10 s.');
+}
+
+/** A transaction that holds its locks while a test waits for a waiter: longer than the client's default of 5 s. */
+const HOLDING = { maxWait: 10_000, timeout: 20_000 } as const;
+
+/** The rows of a session and of its user, written as the sign-in would have left them. */
+function sessionsOf(database: Database): M4aTestSessions {
+  const client = database.client;
+  return {
+    put: async (row: M4aSessionRow) => {
+      const epoch = BigInt(row.credentialEpoch);
+      const user = {
+        username: row.actor.name,
+        role: row.role as Prisma.UserCreateInput['role'],
+        status: row.userActive ? ('active' as const) : ('disabled' as const),
+        // A session of another epoch than its user's is dead (ADR 0049).
+        credentialEpoch: row.sameEpoch ? epoch : epoch + 1n,
+      };
+      await client.user.upsert({
+        where: { id: row.userId },
+        create: { id: row.userId, ...user },
+        update: user,
+      });
+      await client.session.deleteMany({ where: { id: row.sessionId } });
+      await client.session.create({
+        data: {
+          id: row.sessionId,
+          userId: row.userId,
+          tokenHash: randomBytes(32).toString('hex'),
+          stage: row.stage as Prisma.SessionCreateInput['stage'],
+          expiresAt: new Date(row.expiresAt),
+          absoluteExpiresAt: new Date(row.absoluteExpiresAt),
+          elevatedUntil: row.elevatedUntil === null ? null : new Date(row.elevatedUntil),
+          sourceBucket: 'test',
+          credentialEpoch: epoch,
+        },
+      });
+    },
+    remove: async (sessionId) => {
+      await client.session.deleteMany({ where: { id: sessionId } });
+    },
+  };
+}
+
+async function make(options: M4aOrchestrationTestOptions): Promise<
+  M4aOrchestrationUnderTest & {
+    readonly database: Database;
+    readonly open: () => Promise<{
+      store: StandOrchestration;
+      runs: PrismaRunStore;
+      database: Database;
+    }>;
+  }
+> {
+  const isolated = await createApiFixture();
+  const database = isolated.database;
+  const client = database.client;
+  const audit = new FlakyAudit(database, () => options.failAudit?.() === true);
+  const opened: Database[] = [];
+  return {
+    database,
+    store: new StandOrchestration(database, audit, options.planner, {
+      hooks: options.hooks ?? {},
+      clock: options.clock,
+    }),
+    runs: new PrismaRunStore(client, { clock: options.clock }),
+    audit: async () =>
+      (
+        await client.auditEvent.findMany({
+          orderBy: { seq: 'asc' },
+          select: { seq: true, action: true },
+        })
+      ).map((row) => ({ seq: Number(row.seq), action: row.action })),
+    sessions: sessionsOf(database),
+    open: async () => {
+      const actor = await isolated.openActor();
+      opened.push(actor);
+      return {
+        store: new StandOrchestration(actor, audit, options.planner, { clock: options.clock }),
+        runs: new PrismaRunStore(actor.client, { clock: options.clock }),
+        database: actor,
+      };
+    },
+    close: async () => {
+      for (const actor of opened) {
+        await actor.close();
+      }
+      await isolated.drop();
+    },
+  };
+}
+
+runM4aOrchestrationContract('PostgreSQL', make, { skip });
+
+type Made = Awaited<ReturnType<typeof make>>;
+type Other = Awaited<ReturnType<Made['open']>>;
+
+async function withTwo(
+  body: (a: Made, b: Other, clock: FakeClock) => Promise<void>,
+): Promise<void> {
+  const clock = new FakeClock(T0);
+  const a = await make({ clock: clock.now, planner: m4aTestPlanner() });
+  try {
+    await a.sessions.put(m4aSessionRow(OWNER_SESSION, OWNER));
+    await a.sessions.put(m4aSessionRow(REQUESTER_SESSION, REQUESTER));
+    await body(a, await a.open(), clock);
+  } finally {
+    await a.close?.();
+  }
+}
+
+type Orchestration = Made['store'];
+
+async function request(store: Orchestration, n: number) {
+  const ids = m4aIds(n);
+  const write = await store.requestRun({
+    request: { idempotencyKey: ids.key },
+    ids: m4aRunIdsOf(n),
+    authority: m4aAuthorityFor('request', ids.key, REQUESTER_SESSION, REQUESTER),
+  });
+  return { ids, plan: write.request.plan };
+}
+
+const approve = (
+  n: number,
+  envelopeHash: string,
+  planHash: string,
+  key = m4aIds(n).decisionKey,
+) => ({
+  runId: m4aIds(n).run,
+  request: { decision: 'approve' as const, idempotencyKey: key, planHash, envelopeHash },
+  authority: m4aAuthorityFor('approve', m4aIds(n).run, OWNER_SESSION, OWNER),
+});
+
+const cancelOf = (n: number) => ({
+  runId: m4aIds(n).run,
+  authority: m4aAuthorityFor('cancel', m4aIds(n).run, OWNER_SESSION, OWNER),
+});
+
+async function claimed(store: Orchestration, runs: Made['runs'], at: number): Promise<Claim> {
+  const got = await store.claimNextM4a({ workerId: 'm4a-worker-a', leaseMs: LEASE });
+  assert.equal(got?.kind, 'claimed');
+  const claim = got.claimed.claim;
+  assert.equal((await runs.acquireLocks(claim, { now: at, ttlMs: LEASE })).ok, true);
+  return claim;
+}
+
+describe('the M4a orchestration over two connections (PostgreSQL)', { skip: raceSkip }, () => {
+  it('shows a committed transaction to another connection, whole', async () => {
+    await withTwo(async (a, b, clock) => {
+      const { ids, plan } = await request(a.store, 40);
+      assert.equal((await b.runs.getRun(ids.run))?.state, 'awaiting_approval');
+      assert.equal((await b.store.getRequest(ids.run))?.attemptId, ids.attempt);
+      clock.time = T0 + MIN;
+      await b.store.decide(approve(40, plan.binding.envelopeHash, plan.planHash));
+      assert.equal((await a.runs.getRun(ids.run))?.state, 'queued');
+      assert.equal((await a.store.getDecision(ids.run))?.decision, 'approved');
+    });
+  });
+
+  it('lets one of two approvals with different keys decide, and the other is refused', async () => {
+    await withTwo(async (a, b, clock) => {
+      const { ids, plan } = await request(a.store, 41);
+      clock.time = T0 + MIN;
+      const results = await Promise.allSettled([
+        a.store.decide(approve(41, plan.binding.envelopeHash, plan.planHash)),
+        b.store.decide(
+          approve(41, plan.binding.envelopeHash, plan.planHash, m4aIds(42).decisionKey),
+        ),
+      ]);
+      assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1);
+      const refused = results.find((r) => r.status === 'rejected');
+      assert.ok(refused?.status === 'rejected' && refused.reason instanceof M4aRefusedError);
+      assert.equal(refused.reason.code, 'm4a_decision_conflict');
+      assert.equal((await a.runs.getRun(ids.run))?.state, 'queued');
+      const grants = (await a.audit()).filter((entry) => entry.action === 'm4a.approval.granted');
+      assert.equal(grants.length, 1);
+    });
+  });
+
+  it('hands an approved run to one of two M4a executors', async () => {
+    await withTwo(async (a, b, clock) => {
+      const { ids, plan } = await request(a.store, 43);
+      clock.time = T0 + MIN;
+      await a.store.decide(approve(43, plan.binding.envelopeHash, plan.planHash));
+      clock.time = T0 + 2 * MIN;
+      const got = await Promise.all([
+        a.store.claimNextM4a({ workerId: 'm4a-worker-a', leaseMs: LEASE }),
+        b.store.claimNextM4a({ workerId: 'm4a-worker-b', leaseMs: LEASE }),
+      ]);
+      assert.equal(got.filter((result) => result?.kind === 'claimed').length, 1);
+      assert.equal((await a.runs.getRun(ids.run))?.fence, 1);
+    });
+  });
+
+  it('orders a cancel and a reservation: the run ends cancelled, and an attempt only without a send', async () => {
+    await withTwo(async (a, b, clock) => {
+      const { ids, plan } = await request(a.store, 44);
+      clock.time = T0 + MIN;
+      await a.store.decide(approve(44, plan.binding.envelopeHash, plan.planHash));
+      clock.time = T0 + 2 * MIN;
+      const claim = await claimed(a.store, a.runs, T0 + 2 * MIN);
+      await Promise.allSettled([
+        a.store.reserveForExecution({ claim, actor: OWNER }),
+        b.store.cancel(cancelOf(44)),
+      ]);
+      assert.equal((await a.runs.getRun(ids.run))?.state, 'cancelled');
+      const attempt = await a.store.getAttempt(ids.attempt);
+      if (attempt !== null) {
+        assert.equal(attempt.outcome?.failure, 'cancelled_before_send');
+        assert.notEqual(attempt.release, null);
+      }
+    });
+  });
+
+  it('orders a cancel and the send: either the send is closed, or the cancel is only a request', async () => {
+    await withTwo(async (a, b, clock) => {
+      const { ids, plan } = await request(a.store, 45);
+      clock.time = T0 + MIN;
+      await a.store.decide(approve(45, plan.binding.envelopeHash, plan.planHash));
+      clock.time = T0 + 2 * MIN;
+      const claim = await claimed(a.store, a.runs, T0 + 2 * MIN);
+      await a.store.reserveForExecution({ claim, actor: OWNER });
+      clock.time = T0 + 2 * MIN + 1;
+      const [send, cancel] = await Promise.allSettled([
+        a.store.claimDispatch(
+          m4aClaimOf(45, T0 + 2 * MIN + 1, {
+            fence: claim.fence,
+            envelopeHash: plan.binding.envelopeHash,
+          }),
+        ),
+        b.store.cancel(cancelOf(45)),
+      ]);
+      assert.equal(send.status, 'fulfilled');
+      assert.equal(cancel.status, 'fulfilled');
+      const run = await a.runs.getRun(ids.run);
+      const attempt = await a.store.getAttempt(ids.attempt);
+      if (send.value.kind === 'claimed') {
+        assert.equal(cancel.value.kind, 'requested');
+        assert.equal(run?.state, 'running');
+        assert.notEqual(run.cancelRequestedAt, null);
+        assert.equal(attempt?.dispatch?.kind, 'claimed');
+      } else {
+        // The cancel came first: the claim found it pending and wrote nothing, and the cancel closed the attempt.
+        assert.equal(send.value.kind, 'not_owner');
+        assert.equal(cancel.value.kind, 'cancelled');
+        assert.equal(run?.state, 'cancelled');
+        assert.equal(attempt?.dispatch?.kind, 'abandoned');
+        assert.equal(attempt.outcome?.failure, 'cancelled_before_send');
+      }
+    });
+  });
+
+  it('orders a cancel and an approval: the run ends cancelled either way', async () => {
+    await withTwo(async (a, b, clock) => {
+      const { ids, plan } = await request(a.store, 46);
+      clock.time = T0 + MIN;
+      await Promise.allSettled([
+        a.store.decide(approve(46, plan.binding.envelopeHash, plan.planHash)),
+        b.store.cancel(cancelOf(46)),
+      ]);
+      assert.equal((await a.runs.getRun(ids.run))?.state, 'cancelled');
+      const seqs = (await a.runs.listEvents(ids.run, 0, 100)).map((event) => event.seq);
+      assert.deepEqual(
+        seqs,
+        seqs.map((_, index) => index + 1),
+      );
+    });
+  });
+
+  it('holds an approval on the session as it is after the wait: a sign-out that was first refuses it', async () => {
+    await withTwo(async (a, b, clock) => {
+      const { ids, plan } = await request(a.store, 47);
+      clock.time = T0 + MIN;
+      // The sign-out holds the session row while the approval waits for it; the approval then finds no session.
+      let settled: Promise<unknown> = Promise.resolve(null);
+      await b.database.client.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT 1 FROM ${b.database.schemaIdentifier}."sessions" WHERE id = ${OWNER_SESSION}::uuid FOR UPDATE`;
+        settled = a.store.decide(approve(47, plan.binding.envelopeHash, plan.planHash)).then(
+          () => 'decided',
+          (error: unknown) => error,
+        );
+        await blockedBy(tx);
+        await tx.session.deleteMany({ where: { id: OWNER_SESSION } });
+      }, HOLDING);
+      const value = await settled;
+      assert.ok(value instanceof M4aAuthorityError, String(value));
+      assert.equal(value.reason, 'session_invalid');
+      assert.equal((await a.runs.getRun(ids.run))?.state, 'awaiting_approval');
+      assert.equal(await a.store.getDecision(ids.run), null);
+    });
+  });
+
+  it('refuses a holder write whose lease ran out while it waited for a lock: its time is read after the wait', async () => {
+    await withTwo(async (a, b, clock) => {
+      const { ids, plan } = await request(a.store, 49);
+      clock.time = T0 + MIN;
+      await a.store.decide(approve(49, plan.binding.envelopeHash, plan.planHash));
+      clock.time = T0 + 2 * MIN;
+      const claim = await claimed(a.store, a.runs, T0 + 2 * MIN);
+      const until = T0 + 2 * MIN + LEASE;
+      assert.equal((await a.runs.getRun(ids.run))?.leaseExpiresAt, until);
+      const [key] = (await a.runs.getRun(ids.run))?.plan.locks ?? [];
+      assert.ok(key !== undefined);
+      let renewal: Promise<unknown> = Promise.resolve(null);
+      // Another transaction decides about the lock of the run's resource; the renewal starts with its lease live, says a
+      // time well inside it, and waits. The lease runs out while it waits.
+      await b.database.client.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(${RESOURCE_LOCK_NAMESPACE}::int, hashtext(${resourceLockName(key)}))`;
+        clock.time = until - 1;
+        renewal = a.runs.renewLease(claim, { now: T0 + 2 * MIN + 1, leaseMs: LEASE }).then(
+          () => 'renewed',
+          (error: unknown) => error,
+        );
+        await blockedBy(tx);
+        clock.time = until;
+      }, HOLDING);
+      const value = await renewal;
+      assert.ok(value instanceof FenceLostError, String(value));
+      const run = await a.runs.getRun(ids.run);
+      assert.equal(run?.leaseExpiresAt, until);
+      assert.equal(run.fence, claim.fence);
+    });
+  });
+});
+
+const WRITERS = [
+  'recordRequest',
+  'recordDecision',
+  'requestRevocation',
+  'recordRevocationEffect',
+  'reserve',
+  'recordEvidence',
+  'recordOutcome',
+  'resolveNoEffect',
+  'registerRun',
+  'setRun',
+] as const;
+
+const BINDING = M4A_FIXTURES.runs.succeeded.plan.binding;
+
+/** The configuration of the lab target as the server would give it, in `mode`. */
+const configOf = (mode: 'disabled' | 'emulator') => ({
+  mode,
+  targetAlias: 'lab-one',
+  targetEpoch: 3,
+  admissionGeneration: 2,
+  labSetRevision: BINDING.labSetRevision,
+  hostPin: BINDING.hostPin,
+  accessRevision: BINDING.accessRevision,
+  destinationRevision: BINDING.destinationRevision,
+  helperDigest: BINDING.helperDigest,
+  windowMs: 60 * MIN,
+});
+
+/** The stored snapshot the facts below are. */
+const EVIDENCE = '0193f5a0-7b3c-7000-8000-0000000004e1';
+
+/** The stored facts of a lab target with an empty slot. */
+const FACTS: M4aPlanningFactsSource = {
+  facts: () =>
+    Promise.resolve({
+      evidenceId: EVIDENCE,
+      labSet: {
+        revision: BINDING.labSetRevision,
+        member: {
+          targetAlias: 'lab-one',
+          targetEpoch: 3,
+          hostPin: BINDING.hostPin,
+          identity: 'verified',
+          tag: 'sw-lab',
+          scope: [M4A_SLOT],
+        },
+      },
+      preimage: { slot: 'absent', ownerAttemptId: null, ledger: 'consistent' },
+      evidenceExpiresAt: T0 + 45 * MIN,
+      clockUncertaintyMs: 0,
+    }),
+};
+
+describe('the M4a orchestration the product builds (PostgreSQL)', { skip: raceSkip }, () => {
+  it('has no record-only writer on a second client built by the factory, and its abandonment closes nothing', async () => {
+    await withTwo(async (a, b, clock) => {
+      const product = createPrismaM4aOrchestration({
+        database: b.database,
+        audit: new AuditService(b.database),
+        config: configOf('emulator'),
+        facts: FACTS,
+        clock: clock.now,
+      });
+      for (const store of [a.store, product]) {
+        for (const writer of WRITERS) {
+          assert.equal(writer in store, false, writer);
+        }
+      }
+      const { ids, plan } = await request(a.store, 48);
+      clock.time = T0 + MIN;
+      await a.store.decide(approve(48, plan.binding.envelopeHash, plan.planHash));
+      clock.time = T0 + 2 * MIN;
+      const claim = await claimed(a.store, a.runs, T0 + 2 * MIN);
+      await a.store.reserveForExecution({ claim, actor: OWNER });
+      // The send's own commits stay: an abandonment by the holder writes the abandonment and nothing else.
+      clock.time = T0 + 2 * MIN + 1;
+      assert.deepEqual(
+        await product.abandonDispatch(
+          m4aClaimOf(48, T0 + 2 * MIN + 1, {
+            fence: claim.fence,
+            envelopeHash: plan.binding.envelopeHash,
+          }),
+        ),
+        { kind: 'abandoned' },
+      );
+      const attempt = await a.store.getAttempt(ids.attempt);
+      assert.equal(attempt?.dispatch?.kind, 'abandoned');
+      assert.equal(attempt.outcome, null);
+      assert.equal(attempt.release, null);
+      assert.equal((await a.runs.getRun(ids.run))?.state, 'running');
+    });
+  });
+
+  it('plans a request with the registered workflow in the emulator build, and writes nothing in the disabled one', async () => {
+    await withTwo(async (a, b, clock) => {
+      const audit = new AuditService(b.database);
+      const disabled = createPrismaM4aOrchestration({
+        database: b.database,
+        audit,
+        config: configOf('disabled'),
+        facts: FACTS,
+        clock: clock.now,
+      });
+      const key = m4aIds(50).key;
+      const before = (await a.audit()).length;
+      await assert.rejects(
+        disabled.requestRun({
+          request: { idempotencyKey: key },
+          ids: m4aRunIdsOf(50),
+          authority: m4aAuthorityFor('request', key, REQUESTER_SESSION, REQUESTER),
+        }),
+        (error: unknown) => error instanceof M4aRefusedError && error.code === 'm4a_disabled',
+      );
+      assert.equal(await a.runs.getRun(m4aIds(50).run), null);
+      assert.equal(await a.store.findRequest(key), null);
+      assert.equal((await a.audit()).length, before);
+
+      const emulator = createPrismaM4aOrchestration({
+        database: b.database,
+        audit,
+        config: configOf('emulator'),
+        facts: FACTS,
+        clock: clock.now,
+      });
+      const written = await emulator.requestRun({
+        request: { idempotencyKey: key },
+        ids: m4aRunIdsOf(50),
+        authority: m4aAuthorityFor('request', key, REQUESTER_SESSION, REQUESTER),
+      });
+      assert.equal(written.run.workflowKey, M4A_WORKFLOW_KEYS.apply);
+      assert.equal(written.run.state, 'awaiting_approval');
+      assert.equal(written.request.plan.planHash, written.run.planHash);
+      assert.ok(written.run.plan.locks.length > 0);
+      assert.equal(written.request.plan.binding.runId, m4aIds(50).run);
+      assert.equal(written.request.plan.binding.evidenceId, EVIDENCE);
+    });
+  });
+});
+
+describe('the M4a orchestration and its audit (PostgreSQL)', { skip }, () => {
+  it('commits no cancel on an audit number that names no event it wrote', async () => {
+    const clock = new FakeClock(T0);
+    const a = await make({ clock: clock.now, planner: m4aTestPlanner() });
+    try {
+      await a.sessions.put(m4aSessionRow(OWNER_SESSION, OWNER));
+      await a.sessions.put(m4aSessionRow(REQUESTER_SESSION, REQUESTER));
+      for (const [n, ahead] of [
+        [52, 0n],
+        [53, 1n],
+      ] as const) {
+        const { ids } = await request(a.store, n);
+        const before = await a.audit();
+        const silent = new StandOrchestration(
+          a.database,
+          new SilentAudit(a.database, ahead),
+          m4aTestPlanner(),
+          { clock: clock.now },
+        );
+        await assert.rejects(silent.cancel(cancelOf(n)), StoreError);
+        assert.equal((await a.runs.getRun(ids.run))?.state, 'awaiting_approval');
+        assert.equal((await a.runs.getRun(ids.run))?.cancelRequestedAt, null);
+        assert.deepEqual(await a.audit(), before);
+        // The same cancel through the strict auditor commits, with its event.
+        assert.equal((await a.store.cancel(cancelOf(n))).kind, 'cancelled');
+        assert.equal((await a.audit()).length, before.length + 1);
+      }
+    } finally {
+      await a.close?.();
+    }
+  });
+});

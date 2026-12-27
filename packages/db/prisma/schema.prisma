@@ -1602,14 +1602,39 @@ model M4aDispatch {
   fence        Int
   /// The run event of a claim; an abandonment has none.
   eventSeq     Int?     @map("event_seq")
+  /// For a claim made since `20261228000000_m4a_send_results`: `v1:` and the SHA-256 of the send token that only the
+  /// committed answer of the claim carried. The one key to its send result; null for an abandonment.
+  claimDigest  String?  @map("claim_digest") @db.VarChar(67)
 
-  attempt  M4aAttempt   @relation(fields: [attemptId, runId, reservedAt], references: [attemptId, runId, reservedAt], onDelete: Restrict, onUpdate: Restrict, map: "m4a_dispatches_attempt_fkey")
-  request  M4aRequest   @relation(fields: [attemptId, runId, envelopeHash], references: [attemptId, runId, envelopeHash], onDelete: Restrict, onUpdate: Restrict, map: "m4a_dispatches_request_fkey")
-  event    RunEvent?    @relation(fields: [runId, eventSeq], references: [runId, seq], onDelete: Restrict, onUpdate: Restrict, map: "m4a_dispatches_event_fkey")
-  outcomes M4aOutcome[]
+  attempt     M4aAttempt      @relation(fields: [attemptId, runId, reservedAt], references: [attemptId, runId, reservedAt], onDelete: Restrict, onUpdate: Restrict, map: "m4a_dispatches_attempt_fkey")
+  request     M4aRequest      @relation(fields: [attemptId, runId, envelopeHash], references: [attemptId, runId, envelopeHash], onDelete: Restrict, onUpdate: Restrict, map: "m4a_dispatches_request_fkey")
+  event       RunEvent?       @relation(fields: [runId, eventSeq], references: [runId, seq], onDelete: Restrict, onUpdate: Restrict, map: "m4a_dispatches_event_fkey")
+  outcomes    M4aOutcome[]
+  sendResults M4aSendResult[]
 
   @@unique([attemptId, kind, at], map: "m4a_dispatches_outcome_key")
+  @@unique([attemptId, runId, fence, claimDigest, at], map: "m4a_dispatches_claim_key")
   @@map("m4a_dispatches")
+}
+
+/// What the winner of the claim of a send recorded about it (ADR 0057, slice 4a): the receiver's answer as the port gave
+/// it (JSON `null` when nothing readable came back). One per attempt, bound by its key to the claim's own row, fence and
+/// digest, so only a claim with a digest has one; append-only.
+model M4aSendResult {
+  attemptId    String   @id @map("attempt_id") @db.Uuid
+  runId        String   @map("run_id") @db.Uuid
+  /// The fence of the claim that won (ADR 0048).
+  fence        Int
+  claimDigest  String   @map("claim_digest") @db.VarChar(67)
+  /// When the claim was made (the claim's `at`).
+  dispatchedAt DateTime @map("dispatched_at") @db.Timestamptz(3)
+  answer       Json
+  /// The control plane's clock.
+  recordedAt   DateTime @map("recorded_at") @db.Timestamptz(3)
+
+  dispatch M4aDispatch @relation(fields: [attemptId, runId, fence, claimDigest, dispatchedAt], references: [attemptId, runId, fence, claimDigest, at], onDelete: Restrict, onUpdate: Restrict, map: "m4a_send_results_claim_fkey")
+
+  @@map("m4a_send_results")
 }
 
 /// A separate, read-only observation of the slot, as findings from closed lists. Never what the receiver printed.

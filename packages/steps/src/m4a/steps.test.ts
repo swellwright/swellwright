@@ -517,7 +517,53 @@ describe('the M4a steps', () => {
       assert.ok(m4aCreateStep.output.parse(output));
       assert.deepEqual(emulator.pending(), []);
       assert.equal(emulator.mutations().total, 0);
+      // With no answer of the store there is no send token either: nothing is recorded as this caller's result.
+      assert.equal(sender.results.size, 0);
     }
+  });
+
+  it('record what came back as the winner’s result, with the token of its claim, before it is called final', async () => {
+    const { sender, create, output } = await applied();
+    assert.equal(output.result.kind, 'terminal');
+    assert.deepEqual(sender.results.get(create.binding.attemptId), output.answer);
+  });
+
+  it('call the answer unknown when its record as the winner’s result is refused or its answer is lost', async () => {
+    for (const failResult of ['throw', 'refuse'] as const) {
+      const emulator = createM4aEmulator();
+      const create = envelope(emulator, 'apply', 0x340);
+      const sender = new MemorySender().reserve(senderFacts(emulator, create));
+      sender.failResult = failResult;
+      emulator.clock.advance(60_000);
+      const output = await m4aCreateStep.apply(
+        stepContext(create.binding.runId, emulator.port, sender, () => emulator.clock.now()),
+        MARKER,
+      );
+      // It was sent once; the receiver's answer is kept as it came, and nothing final rests on it.
+      assert.equal(output.dispatch, 'sent');
+      assert.equal(output.answer?.kind, 'terminal');
+      assert.deepEqual(output.result, { kind: 'unknown', uncertainty: 'admission' });
+      assert.ok(m4aCreateStep.output.parse(output));
+      assert.equal(emulator.mutations().creates, 1);
+    }
+  });
+
+  it('send nothing while a cancel is pending, and close the attempt it never sent', async () => {
+    const emulator = createM4aEmulator();
+    const create = envelope(emulator, 'apply', 0x350);
+    const sender = new MemorySender().reserve(senderFacts(emulator, create));
+    sender.cancelPending = true;
+    const { port, calls } = counting(emulator);
+    const output = await m4aCreateStep.apply(
+      stepContext(create.binding.runId, port, sender, () => emulator.clock.now()),
+      MARKER,
+    );
+    assert.equal(output.dispatch, 'abandoned');
+    assert.ok(output.result.kind === 'refused');
+    assert.equal(output.result.refusal.cause, 'sender_policy');
+    assert.ok(m4aCreateStep.output.parse(output));
+    assert.deepEqual(sender.answers, ['cancel_pending', 'abandoned']);
+    assert.deepEqual([calls.create, emulator.mutations().total], [0, 0]);
   });
 
   it('let exactly one of two executors send; the other sends nothing and records no outcome', async () => {
