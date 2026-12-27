@@ -337,10 +337,12 @@ it(
         { id: active, launch_attempted_at: started },
         { id: queued, launch_attempted_at: null },
       ]);
-      assert.equal(
-        (await client.query<{ count: number }>(`SELECT count(*)::int AS count FROM ${history}`))
-          .rows[0]?.count,
-        prefix.length + 4,
+      const applied = await client.query<{ migration_name: string }>(
+        `SELECT migration_name FROM ${history} ORDER BY migration_name`,
+      );
+      assert.deepEqual(
+        applied.rows.map(({ migration_name }) => migration_name),
+        await shippedMigrations(),
       );
       const { rows: rights } = await client.query<{ readable: boolean }>(
         `SELECT pg_catalog.has_column_privilege($1::name, $2::text, 'checksum', 'SELECT')
@@ -894,7 +896,45 @@ it(
       }
       await before();
 
+      // A claim as the records of PR 3 wrote it, put straight into their table: its parents are the business of the
+      // store's tests, here only the row has to live through the upgrade. The owner of the CI database is a superuser,
+      // which alone may leave out the keys of a fixture row.
+      const dispatches = table('m4a_dispatches');
+      await client.query('SET session_replication_role = replica');
+      try {
+        await client.query(
+          `INSERT INTO ${dispatches}
+             (attempt_id, run_id, reserved_at, kind, at, envelope_hash, fence, event_seq)
+           VALUES ($1, $2, '2026-11-01T10:00:00Z', 'claimed', '2026-11-01T10:00:00.001Z', $3, 2, 1)`,
+          [randomUUID(), randomUUID(), 'a'.repeat(64)],
+        );
+      } finally {
+        await client.query('SET session_replication_role = origin');
+      }
+      const written = async () =>
+        (
+          await client.query<Record<string, unknown>>(
+            `SELECT attempt_id, run_id, reserved_at, kind, at, envelope_hash, fence, event_seq FROM ${dispatches}`,
+          )
+        ).rows;
+      const old = await written();
+      assert.equal(old.length, 1);
+
       await runCoordinator(owner, runtime);
+      assert.deepEqual(await written(), old);
+      assert.deepEqual((await client.query(`SELECT claim_digest FROM ${dispatches}`)).rows, [
+        { claim_digest: null },
+      ]);
+      // Without a digest no result binds to it, whatever digest a writer names.
+      await assert.rejects(
+        client.query(
+          `INSERT INTO ${results}
+             (attempt_id, run_id, fence, claim_digest, dispatched_at, answer, recorded_at)
+           SELECT attempt_id, run_id, fence, $1, at, 'null'::jsonb, at FROM ${dispatches}`,
+          [`v1:${'0'.repeat(64)}`],
+        ),
+        { code: '23503' },
+      );
       const applied = await client.query<{ migration_name: string }>(
         `SELECT migration_name FROM ${history} ORDER BY migration_name`,
       );

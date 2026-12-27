@@ -226,13 +226,17 @@ export interface GuardPrincipal {
 const AUTHENTICATED = new WeakMap<AuthContext, GuardPrincipal>();
 
 function authenticated(auth: AuthContext): AuthContext {
-  AUTHENTICATED.set(auth, {
-    via: auth.via,
-    stage: auth.stage,
-    sessionId: auth.sessionId,
-    userId: auth.user.id,
-    sessionEpoch: auth.sessionEpoch,
-  });
+  // Frozen: a holder of what `guardPrincipalOf` answers cannot change what the guard saw.
+  AUTHENTICATED.set(
+    auth,
+    Object.freeze({
+      via: auth.via,
+      stage: auth.stage,
+      sessionId: auth.sessionId,
+      userId: auth.user.id,
+      sessionEpoch: auth.sessionEpoch,
+    }),
+  );
   return auth;
 }
 

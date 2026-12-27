@@ -6,7 +6,7 @@ import { routes, type RouteDef } from '@swellwright/contracts';
 import { m4aIssueAuthority } from '@swellwright/engine/m4a-authority-issuer';
 
 import type { AuthContext } from '../auth/context.js';
-import { AuthGuard, DEFAULT_ATTEMPT_POLICY } from '../auth/guards.js';
+import { AuthGuard, DEFAULT_ATTEMPT_POLICY, guardPrincipalOf } from '../auth/guards.js';
 import type { SessionService } from '../auth/session.service.js';
 import type { TokenService } from '../auth/token.service.js';
 import { ROUTE_METADATA } from '../contract-route.js';
@@ -111,6 +111,14 @@ describe('the authority of an M4a request, as the API issues it', () => {
     assert.equal(authority.sessionId, SESSION);
     assert.equal(authority.userId, USER);
     assert.equal(authority.sessionEpoch, '4');
+  });
+
+  it('gives out a principal that nobody can change', async () => {
+    const ctx = await throughGuard('session', sessionContext());
+    const principal = guardPrincipalOf(ctx);
+    assert.ok(principal);
+    assert.throws(() => Object.assign(principal, { userId: TOKEN }), TypeError);
+    assert.equal(m4aAuthorityOf(ctx, 'approve', RUN, null).userId, USER);
   });
 
   it('issues none for an API token, a sign-in that only verified a password, or a session of no epoch', async () => {

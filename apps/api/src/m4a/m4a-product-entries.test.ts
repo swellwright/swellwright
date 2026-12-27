@@ -59,6 +59,32 @@ async function productImports(): Promise<{ readonly scanned: number; readonly im
 
 const ORCHESTRATION = /(?:^|\/)prisma-m4a-orchestration(?:\.js)?$/u;
 const ISSUER = '@swellwright/engine/m4a-authority-issuer';
+const RECORDS_UNIT = /(?:^|\/)prisma-m4a-store(?:\.js)?$/u;
+/** The engine's operations that write one M4a record apart from the run it belongs to. */
+const RECORD_WRITERS = new Set([
+  'm4aRecordDecision',
+  'm4aRecordEvidence',
+  'm4aRecordObservation',
+  'm4aRecordOutcome',
+  'm4aRecordRequest',
+  'm4aRecordRevocationEffect',
+  'm4aRecordSendResult',
+  'm4aRequestRevocation',
+  'm4aReserve',
+  'm4aResolveNoEffect',
+  'm4aStageDispatch',
+]);
+/** The modules that build the store and the composite transactions out of those operations. */
+const RECORDS_MODULE = 'm4a/prisma-m4a-store.js';
+const ORCHESTRATION_MODULE = 'm4a/prisma-m4a-orchestration.js';
+
+/** The names a clause takes (`{ a, b as c }` takes `a` and `b`), or null when it takes a module as a whole. */
+const namesOf = (clause: string | null): string[] | null =>
+  /^\{([^}]*)\}$/u
+    .exec(clause?.trim() ?? '')?.[1]
+    ?.split(',')
+    .map((name) => name.trim().split(/\s+as\s+/u)[0] ?? '')
+    .filter((name) => name !== '') ?? null;
 
 /** What is wrong with the product's imports of M4a, one line each. */
 function violations(imports: readonly Import[]): string[] {
@@ -76,15 +102,25 @@ function violations(imports: readonly Import[]): string[] {
     if (specifier === ISSUER && file !== 'm4a/m4a-authority.js') {
       found.push(`${file} imports the issuer of an authority`);
     }
+    const names = namesOf(clause);
     if (ORCHESTRATION.test(specifier)) {
-      const names = /^\{([^}]*)\}$/u
-        .exec(clause?.trim() ?? '')?.[1]
-        ?.split(',')
-        .map((name) => name.trim())
-        .filter((name) => name !== '');
-      if (names === undefined || names.some((name) => name !== 'createPrismaM4aOrchestration')) {
+      if (names?.some((name) => name !== 'createPrismaM4aOrchestration') ?? true) {
         found.push(`${file} reaches the orchestration past its factory`);
       }
+    }
+    if (
+      specifier === '@swellwright/engine' &&
+      file !== RECORDS_MODULE &&
+      (names?.some((name) => RECORD_WRITERS.has(name)) ?? true)
+    ) {
+      found.push(`${file} takes the engine's record writers`);
+    }
+    if (
+      RECORDS_UNIT.test(specifier) &&
+      file !== ORCHESTRATION_MODULE &&
+      (names?.includes('prismaM4aUnit') ?? true)
+    ) {
+      found.push(`${file} takes the records’ unit`);
     }
   }
   return found;
@@ -125,6 +161,9 @@ describe('what the product reaches of M4a', () => {
         "export { PrismaM4aOrchestrationStore } from './m4a/prisma-m4a-orchestration.js';",
       ],
       ['runs/x.js', "const o = await import('../m4a/prisma-m4a-orchestration.js');"],
+      ['runs/x.js', "import { m4aRecordOutcome as write } from '@swellwright/engine';"],
+      ['runs/x.js', "import * as engine from '@swellwright/engine';"],
+      ['runs/x.js', "import { prismaM4aUnit } from '../m4a/prisma-m4a-store.js';"],
     ] as const) {
       assert.equal(of(file, text).length, 1, text);
     }
@@ -143,6 +182,12 @@ describe('what the product reaches of M4a', () => {
         "/* import { m4aIssueAuthority } from '@swellwright/engine/m4a-authority-issuer'; */",
       ],
       ['runs/x.js', "import { M4aRefusedError } from '@swellwright/engine';"],
+      [
+        'm4a/prisma-m4a-store.js',
+        "import { m4aRecordSendResult, m4aStageDispatch } from '@swellwright/engine';",
+      ],
+      ['m4a/prisma-m4a-orchestration.js', "import { prismaM4aUnit } from './prisma-m4a-store.js';"],
+      ['runs/x.js', "import { PrismaM4aRecords } from '../m4a/prisma-m4a-store.js';"],
     ] as const) {
       assert.deepEqual(of(file, text), [], text);
     }
