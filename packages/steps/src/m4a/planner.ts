@@ -68,6 +68,12 @@ export interface M4aPlanningFacts {
   readonly labSet: M4aLabSetFact;
   /** `null` when no scoped state is held. */
   readonly preimage: M4aSlotFact | null;
+  /**
+   * When the snapshot was taken, on the control plane's clock: what places it against a later look at the slot (a look
+   * not older than the snapshot decides, an older one is superseded by it). A snapshot of unknown or future time is
+   * not planned on.
+   */
+  readonly takenAt: number;
   /** When the evidence the plan rests on stops being enough, on the control plane's clock. */
   readonly evidenceExpiresAt: number;
   /** How far the control plane's clock may be from true time; `null` when that is not bounded. */
@@ -186,7 +192,9 @@ export function m4aRunPlanner(
         typeof facts.evidenceId !== 'string' ||
         !UUID.test(facts.evidenceId) ||
         [ids.runId, ids.attemptId, ids.approvalId].includes(facts.evidenceId) ||
-        !Number.isSafeInteger(facts.evidenceExpiresAt)
+        !Number.isSafeInteger(facts.evidenceExpiresAt) ||
+        !Number.isSafeInteger(facts.takenAt) ||
+        facts.takenAt > now
       ) {
         throw new InvalidDataError(
           'The facts of the plan name no stored evidence snapshot of their own.',

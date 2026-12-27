@@ -165,6 +165,7 @@ export function m4aTimedStore(store: M4aStore, clock: FakeClock): M4aTimedStore 
     getRevocation: (approvalId) => store.getRevocation(approvalId),
     getAttempt: (attemptId) => store.getAttempt(attemptId),
     listObservations: (runId) => store.listObservations(runId),
+    getObservation: (observationId) => store.getObservation(observationId),
     getEvidence: (evidenceId) => store.getEvidence(evidenceId),
     slotHead: (targetEpoch, slot) => store.slotHead(targetEpoch, slot),
   };

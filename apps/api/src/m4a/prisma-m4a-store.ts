@@ -1068,6 +1068,12 @@ export class PrismaM4aRecords implements M4aExecutionRecords {
     return rows.map(toObservation);
   }
 
+  async getObservation(observationId: string): Promise<M4aObservationRecord | null> {
+    m4aAssertId(observationId, 'The observation ID');
+    const row = await this.client.m4aObservation.findUnique({ where: { observationId } });
+    return row === null ? null : toObservation(row);
+  }
+
   async getEvidence(evidenceId: string): Promise<M4aEvidenceRecord | null> {
     m4aAssertId(evidenceId, 'The evidence ID');
     const row = await this.client.m4aEvidence.findUnique({ where: { evidenceId } });

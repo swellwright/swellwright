@@ -449,6 +449,13 @@ function verifiedLook(
   };
 }
 
+/** A look sealed as the receiver adapter seals it, for the envelope of the n-th run's binding unless another is named. */
+const issued = (
+  n: number,
+  look: NewM4aObservation,
+  envelopeHash = m4aBoundPlan(n).plan.binding.envelopeHash,
+) => m4aIssueObservation({ ...look, envelopeHash });
+
 /** The executor's steps after the send: the terminal answer checkpointed with the send, the verification observed. */
 async function checkpointed(t: Suite, n: number, claim: Claim, at = T0 + 4 * MIN) {
   const terminal = terminalOf(n);
@@ -464,7 +471,7 @@ async function checkpointed(t: Suite, n: number, claim: Claim, at = T0 + 4 * MIN
   // the live hold of the run.
   const observation = await t.store.recordHeldObservation({
     claim,
-    observation: m4aIssueObservation(verifiedLook(n, at)),
+    observation: issued(n, verifiedLook(n, at)),
   });
   await t.runs.beginStep(claim, 1, { now: at });
   await t.runs.checkpointStep(claim, 1, {
@@ -1407,7 +1414,7 @@ export function runM4aOrchestrationContract(
           const { ids, claim } = await sent(t, 40);
           t.clock.time = T0 + 4 * MIN;
           const look = verifiedLook(40, T0 + 4 * MIN);
-          const sealed = m4aIssueObservation(look);
+          const sealed = issued(40, look);
           const forged: unknown[] = [
             // No seal at all: findings a caller made up, the ones a step checkpoint could carry.
             look,
@@ -1415,11 +1422,14 @@ export function runM4aOrchestrationContract(
             // The seal of the adapter over other findings: a proof of no late writer it never saw.
             { ...sealed, noLateWriter: 'not_proven' },
             {
-              ...m4aIssueObservation({ ...look, noLateWriter: 'not_proven' }),
+              ...issued(40, { ...look, noLateWriter: 'not_proven' }),
               noLateWriter: 'proven',
             },
-            { ...m4aIssueObservation({ ...look, ledger: 'missing' }), ledger: 'consistent' },
+            { ...issued(40, { ...look, ledger: 'missing' }), ledger: 'consistent' },
             { ...sealed, observedAt: T0 + 4 * MIN - 1 },
+            // The envelope the look was made for is sealed too, and no other can be put in its place.
+            { ...issued(40, look, 'e'.repeat(64)), envelopeHash: sealed.envelopeHash },
+            Object.fromEntries(Object.entries(sealed).filter(([key]) => key !== 'envelopeHash')),
             // A field more, or one fewer, than the adapter sealed.
             { ...sealed, extra: true },
             Object.fromEntries(Object.entries(sealed).filter(([key]) => key !== 'ledger')),
@@ -1454,7 +1464,7 @@ export function runM4aOrchestrationContract(
           await assert.rejects(
             t.store.recordHeldObservation({
               claim,
-              observation: m4aIssueObservation({ ...look, observedAt: T0 + 4 * MIN + 1 }),
+              observation: issued(40, { ...look, observedAt: T0 + 4 * MIN + 1 }),
             }),
             StateConflictError,
           );
@@ -1483,13 +1493,22 @@ export function runM4aOrchestrationContract(
             await assert.rejects(
               t.store.recordHeldObservation({
                 claim,
-                observation: m4aIssueObservation(verifiedLook(41, at, extra)),
+                observation: issued(41, verifiedLook(41, at, extra)),
               }),
               InvalidDataError,
               label,
             );
           }
-          const sealed = m4aIssueObservation(verifiedLook(41, at));
+          // Sealed by the adapter, but for another envelope than the binding of the run under its lock.
+          await assert.rejects(
+            t.store.recordHeldObservation({
+              claim,
+              observation: issued(41, verifiedLook(41, at), 'e'.repeat(64)),
+            }),
+            InvalidDataError,
+            'another envelope',
+          );
+          const sealed = issued(41, verifiedLook(41, at));
           for (const stale of [
             { ...claim, fence: claim.fence + 1 },
             { ...claim, workerId: 'm4a-worker-b' },
@@ -1571,6 +1590,38 @@ export function runM4aOrchestrationContract(
           // The holder of the create has let go: it reads nothing any more.
           await assert.rejects(t.store.readExecution({ claim }), FenceLostError);
         });
+      });
+
+      it('reads no current look when the looks at the slot disagree on their order', async () => {
+        for (const [label, laterAt] of [
+          // A look made before the one recorded first, recorded after it: the highest place is not the newest look.
+          ['an older look recorded late', T0 + 4 * MIN - 1],
+          // Two looks in the same millisecond: neither is the current one.
+          ['two looks at the same time', T0 + 4 * MIN],
+        ] as const) {
+          await withSuite(make, {}, async (t) => {
+            const { claim } = await sent(t, 46);
+            const at = T0 + 4 * MIN;
+            t.clock.time = at;
+            await t.store.recordHeldObservation({
+              claim,
+              observation: issued(46, verifiedLook(46, at)),
+            });
+            const first = await t.store.readExecution({ claim });
+            assert.equal(first.slotObservationCurrent, true, label);
+            t.clock.time = at + 1;
+            const late = await t.store.recordHeldObservation({
+              claim,
+              observation: issued(
+                46,
+                verifiedLook(46, laterAt, { observationId: m4aTestId(46 * 0x100 + 0x42) }),
+              ),
+            });
+            const read = await t.store.readExecution({ claim });
+            assert.deepEqual(read.slotObservation, late.record, label);
+            assert.equal(read.slotObservationCurrent, false, label);
+          });
+        }
       });
     });
   });

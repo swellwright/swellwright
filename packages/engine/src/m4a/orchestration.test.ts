@@ -482,22 +482,28 @@ describe('the seal of an M4a observation', () => {
     assert.deepEqual(Object.keys(entry), ['m4aIssueObservation']);
   });
 
-  it('covers every field, is a frozen copy, and is checked field for field', () => {
-    const given = look();
+  const ENVELOPE = 'a'.repeat(64);
+
+  it('covers every field and the envelope, is a frozen copy, and is checked field for field', () => {
+    const given = { ...look(), envelopeHash: ENVELOPE };
     const sealed = m4aIssueObservation(given);
     assert.ok(Object.isFrozen(sealed));
     assert.match(sealed.seal, /^[0-9a-f]{64}$/);
     // A change of the caller's object afterwards is not what was sealed.
     (given as { ledger: string }).ledger = 'missing';
     assert.equal(sealed.ledger, 'consistent');
-    assert.deepEqual(m4aUnsealObservation(sealed), look());
-    for (const key of Object.keys(look()) as (keyof NewM4aObservation)[]) {
+    // The envelope is returned beside the observation, never as one of its recorded fields.
+    assert.deepEqual(m4aUnsealObservation(sealed), { observation: look(), envelopeHash: ENVELOPE });
+    for (const key of [...Object.keys(look()), 'envelopeHash'] as (keyof typeof sealed)[]) {
       const changed = { ...sealed, [key]: key === 'observedAt' ? T0 + 1 : 'x' };
       assert.throws(() => m4aUnsealObservation(changed), InvalidDataError, key);
     }
-    assert.throws(
-      () => m4aIssueObservation({ ...look(), ledger: undefined } as never),
-      InvalidDataError,
-    );
+    for (const incomplete of [
+      { ...look(), envelopeHash: ENVELOPE, ledger: undefined },
+      look(),
+      { ...look(), envelopeHash: 7 },
+    ]) {
+      assert.throws(() => m4aIssueObservation(incomplete as never), InvalidDataError);
+    }
   });
 });

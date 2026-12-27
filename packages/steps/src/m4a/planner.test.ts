@@ -71,6 +71,7 @@ function facts(owner: string | null = null): M4aPlanningFacts {
       owner === null
         ? { slot: 'absent', ownerAttemptId: null, ledger: 'consistent' }
         : { slot: 'present_owned', ownerAttemptId: owner, ledger: 'consistent' },
+    takenAt: T0 - MIN,
     evidenceExpiresAt: T0 + 45 * MIN,
     clockUncertaintyMs: 0,
   };
@@ -205,6 +206,19 @@ describe('the M4a planner of the server', () => {
         }),
         InvalidDataError,
         String(evidenceId),
+      );
+    }
+    // A snapshot of unknown time, or one taken after the plan is made, is no evidence to plan on.
+    for (const takenAt of [undefined, Number.NaN, 1.5, T0 + 1]) {
+      await assert.rejects(
+        m4aRunPlanner(CONFIG, source({ ...facts(), takenAt } as unknown as M4aPlanningFacts)).plan({
+          request: { idempotencyKey: id(0x105) },
+          ids: IDS,
+          now: T0,
+          guard: FREE,
+        }),
+        InvalidDataError,
+        String(takenAt),
       );
     }
   });

@@ -731,6 +731,14 @@ export class MemoryM4aStore implements M4aStore {
     );
   }
 
+  getObservation(observationId: string): Promise<M4aObservationRecord | null> {
+    return this.lookup(
+      observationId,
+      'The observation ID',
+      () => this.state.observations.get(observationId) ?? null,
+    );
+  }
+
   getEvidence(evidenceId: string): Promise<M4aEvidenceRecord | null> {
     return this.lookup(
       evidenceId,

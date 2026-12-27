@@ -4,11 +4,14 @@
 // of the receiver to one look, read by the receiver adapter of the API (`apps/api/src/m4a/m4a-emulator-adapter.ts`), never
 // from a client, a step checkpoint or any other caller. The orchestration's one product path that writes an observation
 // under a live hold (`M4aOrchestrationStore.recordHeldObservation`) takes only an observation that carries the seal of this
-// process over exactly its fields: the issuer is kept out of the public index of the engine (`./m4a-observation-issuer`),
-// and a test of the API holds every product module but the adapter away from it.
+// process over exactly its fields and the envelope hash of the binding the look was made for (which is checked against
+// the run's request under its lock and is not stored). The issuer is kept out of the public index of the engine
+// (`./m4a-observation-issuer`), and a static test over the sources of the repository holds every module but an
+// allowlist away from it.
 //
 // The seal separates the callers in this process from one another. It does not stand against code that holds the runtime
-// credentials of the database (the same limit as the send token, ADR 0057 "Trust boundary").
+// credentials of the database, nor against code in the process that deliberately evades the static test (a computed
+// import): both are outside the trust model (ADR 0057, "Trust boundary").
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
@@ -17,13 +20,24 @@ import { InvalidDataError } from '../store.js';
 import { m4aSnapshot } from './operations.js';
 import type { NewM4aObservation } from './records.js';
 
+/** An observation as the receiver adapter made it, and the envelope of the binding it was made for. */
+export interface M4aObservationToSeal extends NewM4aObservation {
+  readonly envelopeHash: string;
+}
+
 /** An observation as the receiver adapter made it, with the seal of this process over every field. */
-export interface M4aSealedObservation extends NewM4aObservation {
+export interface M4aSealedObservation extends M4aObservationToSeal {
   readonly seal: string;
 }
 
-/** Every field the seal covers: all of an observation as it was made, in a fixed order. */
-const FIELDS = [
+/** An observation the seal was checked for, and the envelope it was made for. */
+export interface M4aUnsealedObservation {
+  readonly observation: NewM4aObservation;
+  readonly envelopeHash: string;
+}
+
+/** The fields of an observation as it is recorded, in a fixed order. */
+const RECORD_FIELDS = [
   'observationId',
   'runId',
   'attemptId',
@@ -40,42 +54,58 @@ const FIELDS = [
   'ledger',
 ] as const satisfies readonly (keyof NewM4aObservation)[];
 
+/** Every field the seal covers. */
+const FIELDS = [
+  ...RECORD_FIELDS,
+  'envelopeHash',
+] as const satisfies readonly (keyof M4aObservationToSeal)[];
+
 /** Made when the process loads this module and never leaves it: a stored or forwarded seal is worthless elsewhere. */
 const SEAL_KEY = randomBytes(32);
 
-const fieldsOf = (value: Readonly<Record<string, unknown>>): Record<string, unknown> =>
-  Object.fromEntries(FIELDS.map((key) => [key, value[key]]));
+const pick = (
+  value: Readonly<Record<string, unknown>>,
+  keys: readonly string[],
+): Record<string, unknown> => Object.fromEntries(keys.map((key) => [key, value[key]]));
 
 const sealOf = (fields: Readonly<Record<string, unknown>>): string =>
   createHmac('sha256', SEAL_KEY)
-    .update(canonicalJson({ kind: 'swellwright.m4a.observation', fields: fieldsOf(fields) }))
+    .update(canonicalJson({ kind: 'swellwright.m4a.observation', fields: pick(fields, FIELDS) }))
     .digest('hex');
 
+/** Every field is there, and none is an object. */
+const complete = (fields: Readonly<Record<string, unknown>>): boolean =>
+  FIELDS.every((key) => {
+    const field = fields[key];
+    return field !== undefined && (typeof field !== 'object' || field === null);
+  });
+
 /**
- * Seals an observation the receiver adapter built from the live answer of one look. A copy is sealed and frozen, so what
- * the caller does to its object afterwards is not what was sealed. The store still checks every field against the run,
- * its request and the contract inside its transaction. A field that is missing is refused (`InvalidDataError`).
+ * Seals an observation the receiver adapter built from the live answer of one look, with the envelope hash of the
+ * binding it looked for. A copy is sealed and frozen, so what the caller does to its object afterwards is not what was
+ * sealed. The store still checks every field against the run, its request and the contract inside its transaction. A
+ * field that is missing is refused (`InvalidDataError`).
  */
-export function m4aIssueObservation(given: NewM4aObservation): M4aSealedObservation {
+export function m4aIssueObservation(given: M4aObservationToSeal): M4aSealedObservation {
   const copy = m4aSnapshot(given) as unknown as Readonly<Record<string, unknown>>;
-  const fields = fieldsOf(copy);
+  const fields = pick(copy, FIELDS);
   let seal: string;
   try {
-    if (FIELDS.some((key) => fields[key] === undefined)) {
-      throw new Error('missing');
+    if (!complete(fields) || typeof fields['envelopeHash'] !== 'string') {
+      throw new Error('incomplete');
     }
     seal = sealOf(fields);
   } catch {
     throw new InvalidDataError('An observation is sealed with every one of its fields.');
   }
-  return Object.freeze({ ...(fields as unknown as NewM4aObservation), seal });
+  return Object.freeze({ ...(fields as unknown as M4aObservationToSeal), seal });
 }
 
 /**
- * The observation, when the value is one this process sealed with exactly these fields and nothing else; otherwise an
- * `InvalidDataError` with a fixed text (nothing is written).
+ * The observation and its envelope, when the value is one this process sealed with exactly these fields and nothing
+ * else; otherwise an `InvalidDataError` with a fixed text (nothing is written).
  */
-export function m4aUnsealObservation(value: unknown): NewM4aObservation {
+export function m4aUnsealObservation(value: unknown): M4aUnsealedObservation {
   const refuse = (): never => {
     throw new InvalidDataError('The observation was not made by the trusted receiver adapter.');
   };
@@ -88,15 +118,8 @@ export function m4aUnsealObservation(value: unknown): NewM4aObservation {
     return refuse();
   }
   // Every field is read once, into a plain copy: what is checked is what is returned.
-  const record: Readonly<Record<string, unknown>> = Object.fromEntries(
-    [...FIELDS, 'seal'].map((key) => [key, given[key]]),
-  );
-  if (
-    FIELDS.some((key) => {
-      const field = record[key];
-      return field === undefined || (typeof field === 'object' && field !== null);
-    })
-  ) {
+  const record = pick(given, [...FIELDS, 'seal']);
+  if (!complete(record) || typeof record['envelopeHash'] !== 'string') {
     return refuse();
   }
   const seal = record['seal'];
@@ -112,5 +135,8 @@ export function m4aUnsealObservation(value: unknown): NewM4aObservation {
   if (!timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(seal, 'hex'))) {
     return refuse();
   }
-  return fieldsOf(record) as unknown as NewM4aObservation;
+  return {
+    observation: pick(record, RECORD_FIELDS) as unknown as NewM4aObservation,
+    envelopeHash: record['envelopeHash'],
+  };
 }

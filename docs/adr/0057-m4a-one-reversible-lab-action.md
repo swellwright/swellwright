@@ -391,27 +391,50 @@ Slice 4b.1 (2026-12-27; the executor is not connected, slice 4b.2 connects it):
   store's clock read after them. It takes only the verification of the run's own attempt in its direction, of its target
   and installation, and only an observation sealed by the receiver adapter of the API
   (`apps/api/src/m4a/m4a-emulator-adapter.ts`, issuer `@swellwright/engine/m4a-observation-issuer`, outside the
-  engine's public index). The seal covers every field. A repeat of the same observation is a replay, and another one
-  under its ID is refused. The writer of an observation with the findings a caller gives is in test support only, and a
-  test of the API keeps the issuer out of every other product module.
-- The receiver adapter runs the observe step once against the closed receiver port and builds the record from the live
-  answer of that call. Nothing deserializes a step output for it. The time of the observation is read before the receiver
-  is asked. One observation has one ID that the caller chose. After a lost answer the record is read back by that ID, or
-  the same sealed observation is written again; the slot is never looked at again for it.
+  engine's public index). The seal covers every field and the envelope hash of the binding the look was made for; the
+  writer checks that hash against the run's request under its lock and does not store it (no schema change). A repeat
+  of the same observation is a replay, and another one under its ID is refused. The writer of an observation with the
+  findings a caller gives is in test support only.
+- One composition: `createM4aAdapters` (`apps/api/src/m4a/m4a-adapters.ts`) binds the closed receiver port, the
+  execution facts, the store and the control plane's clock once, and gives an executor only a send scope per call and
+  the trusted look. The send and the look use the same receiver instance, and no caller hands either of them a
+  receiver, a sender port, facts, a clock, an answer or an observation. Nothing in the product calls it yet.
+- Static guard: `m4a-trusted-sources.test.ts` parses every non-test source under `apps/` and `packages/`. Only an
+  explicit allowlist may refer to the factories (`createM4aAdapters`, `openM4aSendScope`, `createM4aEmulatorAdapter`)
+  or to the seal (`observation-seal`, `m4a-observation-issuer`, `m4aIssueObservation`, `m4aUnsealObservation`), by any
+  path (a package entry, a relative path, a built file, a re-export from another package) or by name. This is a static
+  check of the repository. In-process code that deliberately evades it (for example an import whose specifier is
+  computed at run time) is outside the trust model, as is a writer with the runtime role of the database.
+- The look: before the receiver is asked, the installation as the control plane holds it now (alias, epoch, host pin,
+  access and destination revisions, helper digest) and the envelope hash computed again must equal the binding's;
+  otherwise nothing is asked or recorded (`not_current`). The admission generation may differ. The adapter runs the
+  observe step once against the closed receiver port and builds the record from the live answer of that call; nothing
+  deserializes a step output for it. The time of the observation is read before the receiver is asked. One observation
+  has one ID that the caller chose, and one ID is one look: before anything is asked the record of that ID is read, of
+  any run; one of the same run, attempt and purpose is the answer, any other is a conflict. Concurrent calls for one
+  ID share one look. After a lost answer the same sealed observation is written again, never a new look. The claim and
+  the request are copied when a call comes in, before anything is awaited.
 - Facts of a send: `m4a-execution-facts.ts` builds `M4aSenderPort.reserved` from one read of the store under the live
   hold (`readExecution`) and from two other sources: the installation as the control plane holds it now and the stored
   planning snapshot. The plan hash and the envelope hash are computed again from the stored run and binding. The approval
-  comes from the decision record. Only a revocation with its receiver effect ends the approval. A self-approval is never
-  confirmed, because no confirmation is recorded yet. The preimage is the current look at the physical slot, whatever run
-  made it. If that look is not usable now, or if the snapshot is not the one the envelope names, the preimage is null.
-  An older look never stands in for it. A missing fact makes the policy refuse, and the step then abandons the attempt.
-- Life of the send token: `openM4aSendScope` serves one call of an executor. The scope keeps the token of its won claim
-  in its closure and gives the step a handle of its own. The token never appears in a step output, an event, an audit
-  entry, an error or a shared map, and the scope never reads it back from an attempt. The scope makes at most one
-  transition. A store call that throws is passed on, not turned into a refusal. Two scopes on one claim are two owners;
-  only the winner can record the result and settle.
-- Takeover and recovery (a new fence, a lost send result, a lost checkpoint) are slice 4b.2. The same applies to audit
-  actions in the public catalogue.
+  comes from the decision record. Only a revocation with its receiver effect ends the approval. An approved
+  self-approval is confirmed: `m4aDecide` writes one only with `confirmSelfApproval`, so no new field is needed.
+- Preimage: the planning snapshot carries the time it was taken (`M4aPlanningFacts.takenAt`, a field of the facts
+  source, not persisted; the planner refuses an unknown or future time). A look at the physical slot, whatever run
+  made it, that is not older than the snapshot decides: if it is not usable now, the preimage is null, and neither the
+  snapshot nor an older look stands in. A look older than the snapshot is superseded by it. Looks that disagree on
+  their order, a snapshot of unknown or future time, or a snapshot that is not the one the envelope names give no
+  preimage. A missing fact makes the policy refuse, and the step then abandons the attempt.
+- The send scope: `openSendScope` serves one call of an executor. It runs the registered create or remove step itself,
+  with the ports it builds, and exposes only `dispatch`, `retryRecord`, `settle` and `close`. The scope captures a copy
+  of the answer when the step records it; `retryRecord` takes no argument and writes that same copy again, at most
+  `M4A_RECORD_RETRIES` times, so a caller can neither invent an answer nor see the token or the handle. The scope keeps
+  the token of its won claim in its closure and gives the step a handle of its own. The token never appears in a step
+  output, an event, an audit entry, an error or a shared map, and the scope never reads it back from an attempt. The
+  scope runs its step once and makes at most one transition. A store call that throws is passed on, not turned into a
+  refusal. Two scopes on one claim are two owners; only the winner can record the result and settle.
+- Takeover and recovery (a new fence, a lost send result after the scope is gone, a lost checkpoint) are slice 4b.2.
+  The same applies to audit actions in the public catalogue.
 - Limit of the emulator: the seal separates the callers in one process. Like the send token, it does not stand against
   code that holds the runtime credentials of the database. The emulator stands in for the receiver and contacts no host.
 

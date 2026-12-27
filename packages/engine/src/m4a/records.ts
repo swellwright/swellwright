@@ -670,6 +670,8 @@ export interface M4aRecordReads {
   /** The lookup after an unknown acknowledgement: by the attempt ID the plan was bound to. Null authorizes nothing. */
   getAttempt(attemptId: string): Promise<M4aAttemptRecord | null>;
   listObservations(runId: string): Promise<readonly M4aObservationRecord[]>;
+  /** The observation with this ID, of any run; null when there is none. */
+  getObservation(observationId: string): Promise<M4aObservationRecord | null>;
   getEvidence(evidenceId: string): Promise<M4aEvidenceRecord | null>;
   slotHead(targetEpoch: number, slot: string): Promise<M4aSlotHead | null>;
 }

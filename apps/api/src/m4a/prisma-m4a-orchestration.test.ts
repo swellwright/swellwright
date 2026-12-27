@@ -455,56 +455,58 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
   });
 
   it('refuses a held observation and a holder read whose lease ran out while they waited for the slot', async () => {
-    await withTwo(async (a, b, clock) => {
-      const { ids, plan } = await request(a.store, 51);
-      clock.time = T0 + MIN;
-      await a.store.decide(approve(51, plan.binding.envelopeHash, plan.planHash));
-      clock.time = T0 + 2 * MIN;
-      const claim = await claimed(a.store, a.runs, T0 + 2 * MIN);
-      assert.equal((await a.store.reserveForExecution({ claim, actor: OWNER })).kind, 'reserved');
-      const until = T0 + 2 * MIN + LEASE;
-      const request51 = await a.store.getRequest(ids.run);
-      assert.ok(request51 !== null);
-      const observation = m4aIssueObservation({
-        observationId: m4aIds(51).decisionKey,
-        runId: ids.run,
-        attemptId: ids.attempt,
-        purpose: 'verify_apply',
-        observedAt: T0 + 2 * MIN + 1,
-        targetAlias: plan.targetAlias,
-        targetEpoch: request51.targetEpoch,
-        accessRevision: 4,
-        destinationRevision: 7,
-        slot: 'present_owned',
-        ownerAttemptId: ids.attempt,
-        unrelatedEntries: 'unchanged',
-        noLateWriter: 'proven',
-        ledger: 'consistent',
+    // Each on its own barrier: the one operation is started with its lease live, is seen waiting for the slot itself,
+    // and only then does the lease run out. One that read its clock before the wait would find the lease live.
+    for (const operation of ['write', 'read'] as const) {
+      await withTwo(async (a, b, clock) => {
+        const { ids, plan } = await request(a.store, 51);
+        clock.time = T0 + MIN;
+        await a.store.decide(approve(51, plan.binding.envelopeHash, plan.planHash));
+        clock.time = T0 + 2 * MIN;
+        const claim = await claimed(a.store, a.runs, T0 + 2 * MIN);
+        assert.equal((await a.store.reserveForExecution({ claim, actor: OWNER })).kind, 'reserved');
+        const until = T0 + 2 * MIN + LEASE;
+        const request51 = await a.store.getRequest(ids.run);
+        assert.ok(request51 !== null);
+        const observation = m4aIssueObservation({
+          observationId: m4aIds(51).decisionKey,
+          runId: ids.run,
+          attemptId: ids.attempt,
+          purpose: 'verify_apply',
+          observedAt: T0 + 2 * MIN + 1,
+          targetAlias: plan.targetAlias,
+          targetEpoch: request51.targetEpoch,
+          accessRevision: 4,
+          destinationRevision: 7,
+          slot: 'present_owned',
+          ownerAttemptId: ids.attempt,
+          unrelatedEntries: 'unchanged',
+          noLateWriter: 'proven',
+          ledger: 'consistent',
+          envelopeHash: plan.binding.envelopeHash,
+        });
+        const slotLock = m4aSlotLockName(request51.targetEpoch, request51.slot);
+        let settled: Promise<unknown> = Promise.resolve(null);
+        // Another transaction holds the slot (as any look at it does).
+        await b.database.client.$transaction(async (tx) => {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(${M4A_SLOT_LOCK_NAMESPACE}::int, hashtext(${slotLock}))`;
+          clock.time = until - 1;
+          settled = (
+            operation === 'write'
+              ? a.store.recordHeldObservation({ claim, observation })
+              : a.store.readExecution({ claim })
+          ).then(
+            () => 'done',
+            (error: unknown) => error,
+          );
+          await blockedBy(tx);
+          clock.time = until;
+        }, HOLDING);
+        const value = await settled;
+        assert.ok(value instanceof FenceLostError, `${operation}: ${String(value)}`);
+        assert.deepEqual(await a.store.listObservations(ids.run), [], operation);
       });
-      const slotLock = m4aSlotLockName(request51.targetEpoch, request51.slot);
-      let write: Promise<unknown> = Promise.resolve(null);
-      let read: Promise<unknown> = Promise.resolve(null);
-      // Another transaction holds the slot (as any look at it does). Both start with their lease live and wait; the lease
-      // runs out meanwhile, and the time they decide at is the one read after the wait.
-      await b.database.client.$transaction(async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(${M4A_SLOT_LOCK_NAMESPACE}::int, hashtext(${slotLock}))`;
-        clock.time = until - 1;
-        write = a.store.recordHeldObservation({ claim, observation }).then(
-          () => 'written',
-          (error: unknown) => error,
-        );
-        await blockedBy(tx);
-        read = b.store.readExecution({ claim }).then(
-          () => 'read',
-          (error: unknown) => error,
-        );
-        clock.time = until;
-      }, HOLDING);
-      for (const value of [await write, await read]) {
-        assert.ok(value instanceof FenceLostError, String(value));
-      }
-      assert.deepEqual(await a.store.listObservations(ids.run), []);
-    });
+    }
   });
 });
 
@@ -559,6 +561,7 @@ const FACTS: M4aPlanningFactsSource = {
         },
       },
       preimage: { slot: 'absent', ownerAttemptId: null, ledger: 'consistent' },
+      takenAt: T0 - MIN,
       evidenceExpiresAt: T0 + 45 * MIN,
       clockUncertaintyMs: 0,
     }),

@@ -1317,7 +1317,7 @@ export async function m4aRecordHeldObservation(
   assertClaim(input.claim);
   const { claim } = input;
   // Only what the trusted receiver adapter sealed, field for field: findings a caller made up are refused before a lock.
-  const observation = m4aUnsealObservation(input.observation);
+  const { observation, envelopeHash } = m4aUnsealObservation(input.observation);
   if (observation.runId !== claim.runId) {
     invalid('The observation is of another run than the hold.');
   }
@@ -1337,6 +1337,11 @@ export async function m4aRecordHeldObservation(
     observation.purpose !== VERIFY_PURPOSE[direction]
   ) {
     invalid('The observation is not the verification of the attempt of this run.');
+  }
+  // The look was made for the envelope of this run's binding as it is now under the lock, and for no other: a binding
+  // that changed since the look was asked for is not the one it verifies. The hash is checked here and is not stored.
+  if (envelopeHash !== request.plan.binding.envelopeHash) {
+    invalid('The observation was made for another envelope than the run’s.');
   }
   return recordObservation(u, observation);
 }
