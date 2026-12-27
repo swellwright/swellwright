@@ -109,13 +109,20 @@ export type M4aDispatchAbandonRequest = M4aDispatchClaimRequest;
  *     claimed or abandoned, by another executor or an earlier try), the caller's fence or envelope is not the reservation's,
  *     or the guard of the slot is not held by this attempt now. The caller sends nothing and records nothing about the
  *     attempt: the delivery of whoever claimed it may be in flight.
+ *   - `approval_unusable`: the attempt is still reserved and this caller's (run, envelope, fence and guard), but its
+ *     approval can no longer be used on the store's clock (the deadline passed, or a revocation took effect). Nothing
+ *     changed and nothing is sent. The caller closes the attempt through `abandonDispatch`, and the attempt is closed
+ *     only when that answers `abandoned`; this answer by itself is not an outcome.
  *   - `not_reserved`: the store holds no reservation of this attempt for this run. The caller sends nothing; it is not an
  *     outcome of the attempt either (it contradicts the facts the store gave), so the answer is unknown.
  * A call that throws has an unknown outcome (the transition may have committed): the caller sends nothing, the answer is
  * unknown, the guard stays held, and the attempt is read back by its original ID, never sent again.
  */
 export type M4aDispatchClaim =
-  { readonly kind: 'claimed' } | { readonly kind: 'not_owner' } | { readonly kind: 'not_reserved' };
+  | { readonly kind: 'claimed' }
+  | { readonly kind: 'not_owner' }
+  | { readonly kind: 'approval_unusable' }
+  | { readonly kind: 'not_reserved' };
 
 /**
  * The answer of the one durable transition of an attempt from `reserved` to `abandoned`: closed for good without a send.
@@ -199,7 +206,8 @@ export type M4aDispatchState = (typeof M4A_DISPATCH_STATES)[number];
 /**
  * What is known about the outcome of the attempt. `refused` and `terminal` are final, and only two things make them so: the
  * store closed the attempt without a send (`abandoned`), or the receiver answered this call for this attempt, this envelope
- * and the effect the attempt was for. Everything else is `unknown`.
+ * and the effect the attempt was for (a refusal only with its place in the receiver order: one the receiver could not record
+ * is not final). Everything else is `unknown`.
  */
 export const M4aAttemptResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({
@@ -263,6 +271,19 @@ export const M4aDispatchStepOutputSchema = z
     ) {
       issue('result', 'Only the store or a bound answer of the receiver makes an outcome final.');
     }
+    if (output.result.kind === 'refused' && output.result.receiverSeq === null) {
+      issue('result', 'A refusal of a sent attempt is final only when the receiver recorded it.');
+    }
+    // And it is that answer's refusal, at that answer's place in the receiver order, and nothing else.
+    if (
+      output.result.kind === 'refused' &&
+      answer?.kind === 'refused' &&
+      (canonicalJson(output.result.refusal) !== canonicalJson(answer.refusal) ||
+        output.result.replayed !== answer.replayed ||
+        output.result.receiverSeq !== answer.receiverSeq)
+    ) {
+      issue('result', 'A final refusal is the one the receiver gave, as it gave it.');
+    }
   });
 export type M4aDispatchStepOutput = z.infer<typeof M4aDispatchStepOutputSchema>;
 
@@ -314,6 +335,11 @@ function attemptResult(
   }
   if (answer.kind === 'refused') {
     const { refusal, replayed, receiverSeq } = answer;
+    if (receiverSeq === null) {
+      // The receiver could not record the refusal: no ledger entry makes it final, so a claimed attempt is not known to
+      // have had no effect (the store keeps its guard; the attempt is lost).
+      return { kind: 'unknown', uncertainty: 'admission' };
+    }
     return { kind: 'refused', refusal, replayed, receiverSeq };
   }
   if (answer.effect !== EXPECTED_EFFECT[direction]) {
@@ -443,6 +469,13 @@ async function dispatch(
     claim = await sender.claimDispatch({ ...transition, at: iso(ctx.now()) });
   } catch {
     return nothingSent(attemptId, 'claim_unknown');
+  }
+  if (claim.kind === 'approval_unusable') {
+    // The approval ended between this call's own look and the claim, on the store's clock. The attempt is still this
+    // call's and was never sent: it closes it, and only an `abandoned` answer of the store makes that so.
+    return close(
+      m4aRefusal('sender_policy', 'm4a_admission_refused', { reason: 'authority_unavailable' }),
+    );
   }
   if (claim.kind !== 'claimed') {
     return nothingSent(attemptId, claim.kind);

@@ -265,6 +265,48 @@ describe('the M4a steps', () => {
     assert.deepEqual(sender.answers, ['abandoned', 'not_owner']);
   });
 
+  it('close an attempt whose approval ended between its own check and the claim, only through the store', async () => {
+    const emulator = createM4aEmulator();
+    const create = envelope(emulator, 'apply', 0x550);
+    const sender = new MemorySender().reserve(senderFacts(emulator, create));
+    const { port, calls } = counting(emulator);
+    // The step's own look finds the approval usable; at the claim the store's clock is past its end.
+    sender.afterRead = () => {
+      sender.approvalEnded = true;
+    };
+    const output = await m4aCreateStep.apply(
+      stepContext(create.binding.runId, port, sender, () => emulator.clock.now()),
+      MARKER,
+    );
+    assert.equal(output.dispatch, 'abandoned');
+    assert.ok(output.result.kind === 'refused');
+    assert.equal(output.result.refusal.cause, 'sender_policy');
+    assert.equal(output.result.receiverSeq, null);
+    assert.ok(m4aCreateStep.output.parse(output));
+    assert.deepEqual(sender.answers, ['approval_unusable', 'abandoned']);
+    assert.deepEqual(sender.abandoned, [create.binding.attemptId]);
+    assert.deepEqual([calls.create, emulator.mutations().total], [0, 0]);
+
+    // A competitor claims the attempt between the two answers: the abandonment is not this call's, and nothing of the
+    // competitor's is touched or called final.
+    const other = envelope(emulator, 'apply', 0x560);
+    const competing = new MemorySender().reserve(senderFacts(emulator, other));
+    competing.approvalEnded = true;
+    competing.afterClaim = () => {
+      competing.claimByAnother(other.binding.attemptId);
+    };
+    const lost = await m4aCreateStep.apply(
+      stepContext(other.binding.runId, port, competing, () => emulator.clock.now()),
+      MARKER,
+    );
+    assert.deepEqual([lost.dispatch, lost.result.kind], ['not_owner', 'unknown']);
+    assert.ok(m4aCreateStep.output.parse(lost));
+    assert.equal(competing.state(other.binding.attemptId), 'dispatched');
+    assert.deepEqual(competing.abandoned, []);
+    assert.deepEqual(competing.answers, ['approval_unusable', 'not_owner']);
+    assert.equal(calls.create, 0);
+  });
+
   it('send nothing and close nothing when the guard moves between the read of the facts and the transition', async () => {
     for (const clock of ['in time', 'late'] as const) {
       const emulator = createM4aEmulator();
@@ -320,6 +362,12 @@ describe('the M4a steps', () => {
         'admission',
       ],
       [{ kind: 'rejected', rejection: 'wrong_operation' }, 'admission'],
+      // A refusal the receiver could not record (no place in its order): nothing in a ledger makes it final, so the
+      // claimed attempt may still be admitted by a later delivery as far as the control plane can tell.
+      [
+        { kind: 'refused', ...bound, refusal: refusedBy, replayed: false, receiverSeq: null },
+        'admission',
+      ],
     ];
     for (const [answer, uncertainty] of cases) {
       const sender = new MemorySender().reserve(senderFacts(emulator, create));
@@ -331,6 +379,34 @@ describe('the M4a steps', () => {
       );
       assert.deepEqual(output.result, { kind: 'unknown', uncertainty }, answer.kind);
       assert.deepEqual(output.answer, answer);
+      assert.ok(m4aCreateStep.output.parse(output));
+    }
+    // A refusal no receiver gives (a cause that is the sender's own, a check named twice, an attempt not in its canonical
+    // form) is not an answer of the port: it cannot be read, so it proves nothing.
+    for (const refusal of [
+      m4aRefusal('sender_policy', 'm4a_admission_refused', { reason: 'window_closed' }),
+      m4aRefusal('not_reserved', 'm4a_commit_unknown'),
+      m4aRefusal('policy', 'm4a_approval_stale', {
+        checks: ['revision_changed', 'revision_changed'],
+      }),
+      m4aRefusal('policy', 'm4a_guard_held', { attemptId: id(0x531).toUpperCase() }),
+    ]) {
+      const answer = {
+        kind: 'refused',
+        ...bound,
+        refusal,
+        replayed: false,
+        receiverSeq: 2,
+      } as unknown as M4aDispatchResult;
+      const sender = new MemorySender().reserve(senderFacts(emulator, create));
+      const output = await m4aCreateStep.apply(
+        stepContext(create.binding.runId, answering(emulator, answer), sender, () =>
+          emulator.clock.now(),
+        ),
+        MARKER,
+      );
+      assert.deepEqual(output.result, { kind: 'unknown', uncertainty: 'admission' }, refusal.cause);
+      assert.equal(output.answer, null, refusal.cause);
       assert.ok(m4aCreateStep.output.parse(output));
     }
     // The same answers, bound to this attempt, are its outcome.
@@ -361,6 +437,48 @@ describe('the M4a steps', () => {
         .success,
       false,
     );
+    // Nor a final refusal of a sent attempt on an answer the receiver did not record.
+    const unrecorded = {
+      kind: 'refused',
+      ...bound,
+      refusal: refusedBy,
+      replayed: false,
+      receiverSeq: null,
+    } as const;
+    assert.equal(
+      M4aDispatchStepOutputSchema.safeParse({
+        attemptId: create.binding.attemptId,
+        dispatch: 'sent',
+        senderRefusal: null,
+        answer: unrecorded,
+        result: { kind: 'refused', refusal: refusedBy, replayed: false, receiverSeq: null },
+      }).success,
+      false,
+    );
+    // Nor a refusal, or a place in the receiver order, other than the ones the receiver gave.
+    const recorded = { ...unrecorded, receiverSeq: 4 } as const;
+    for (const result of [
+      {
+        kind: 'refused',
+        refusal: m4aRefusal('sender_policy', 'm4a_admission_refused', { reason: 'window_closed' }),
+        replayed: false,
+        receiverSeq: 4,
+      },
+      { kind: 'refused', refusal: refusedBy, replayed: false, receiverSeq: 5 },
+      { kind: 'refused', refusal: refusedBy, replayed: true, receiverSeq: 4 },
+    ]) {
+      assert.equal(
+        M4aDispatchStepOutputSchema.safeParse({
+          attemptId: create.binding.attemptId,
+          dispatch: 'sent',
+          senderRefusal: null,
+          answer: recorded,
+          result,
+        }).success,
+        false,
+        JSON.stringify(result),
+      );
+    }
   });
 
   it('call it unknown when the store does not answer whether it closed the attempt', async () => {

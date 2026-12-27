@@ -24,6 +24,7 @@
 
 import {
   M4A_APPROVAL_MAX_AGE_SECONDS,
+  M4A_POLICY_CHECKS,
   M4A_STALE_REASONS,
   M4aBindingSchema,
   M4aPlanSchema,
@@ -65,49 +66,8 @@ export const M4A_POLICY_RULES = [
 ] as const;
 export type M4aPolicyRule = (typeof M4A_POLICY_RULES)[number];
 
-/** Every check this policy makes, by name, so a test or an audit entry can say which one refused. */
-export const M4A_POLICY_CHECKS = [
-  'build_disabled',
-  'mode_mismatch',
-  'plan_invalid',
-  'binding_invalid',
-  'action_not_in_catalogue',
-  'risk_not_high',
-  'inverse_missing',
-  'post_check_missing',
-  'exclusions_missing',
-  'lab_set_changed',
-  'lab_member_missing',
-  'lab_member_mismatch',
-  'lab_identity_unverified',
-  'lab_tag_missing',
-  'lab_scope_incomplete',
-  'approval_required',
-  'approval_missing',
-  'approval_rejected',
-  'approval_for_other_plan',
-  'approval_for_other_envelope',
-  'approver_not_interactive_owner',
-  'step_up_missing',
-  'self_approval_unconfirmed',
-  'approval_revoked',
-  'approval_not_yet_decided',
-  'revision_changed',
-  'generation_stale',
-  'clock_unbounded',
-  'window_not_open',
-  'window_closed',
-  'approval_too_old',
-  'evidence_expired',
-  'preimage_missing',
-  'preimage_unknown',
-  'entry_present',
-  'expected_entry_missing',
-  'entry_not_owned',
-  'guard_held',
-  'guard_not_reserved',
-  'guard_unknown',
-] as const;
+/** Every check this policy makes, by name (the closed list of the contract, which a refusal carries). */
+export { M4A_POLICY_CHECKS };
 export type M4aPolicyCheck = (typeof M4A_POLICY_CHECKS)[number];
 
 type SlotFinding = (typeof M4A_SLOT_FINDINGS)[number];

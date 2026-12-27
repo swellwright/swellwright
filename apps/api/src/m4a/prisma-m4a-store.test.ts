@@ -1,19 +1,37 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import type { AuditAction } from '@swellwright/contracts';
-import type { Database, Prisma } from '@swellwright/db';
-import { M4aRefusedError, StateConflictError, type M4aStore } from '@swellwright/engine';
 import {
+  M4A_ERROR_CODES,
+  M4A_ERROR_REASON_LIST,
+  M4A_POLICY_CHECKS,
+  M4A_RECEIVER_REFUSAL_CAUSES,
+  M4A_STALE_REASONS,
+  type AuditAction,
+} from '@swellwright/contracts';
+import type { Database, Prisma } from '@swellwright/db';
+import {
+  M4A_CONFIRMATION_CAUSES,
+  M4A_CONFIRMATION_CHECKS,
+  M4A_CONFIRMATION_CODES,
+  M4A_CONFIRMATION_REASONS,
+  M4A_CONFIRMATION_STALE_REASONS,
+} from '@swellwright/db/testing';
+import { M4aRefusedError, StateConflictError } from '@swellwright/engine';
+import {
+  FakeClock,
   m4aClaimOf,
+  m4aTerminalOf,
   m4aHeld,
   m4aIds,
   m4aPlan,
   m4aRunBinding,
   m4aTestId,
+  m4aTimedStore,
   runM4aStoreContract,
   type M4aStoreTestOptions,
   type M4aStoreUnderTest,
+  type M4aTimedStore,
 } from '@swellwright/engine/testing';
 
 import { AuditService } from '../audit/audit.service.js';
@@ -81,10 +99,11 @@ async function make(options: M4aStoreTestOptions): Promise<
   const open = async (): Promise<PrismaM4aStore> => {
     const database = await isolated.openActor();
     opened.push(database);
-    return new StandM4aStore(database.client, auditor);
+    return new StandM4aStore(database.client, auditor, {}, options.clock);
   };
   return {
-    store: new StandM4aStore(client, auditor, options.hooks ?? {}),
+    // The store reads the test's clock: what it decides on and keeps is that clock, read after its locks.
+    store: new StandM4aStore(client, auditor, options.hooks ?? {}, options.clock),
     schema: isolated.schema,
     database: isolated.database,
     open,
@@ -141,12 +160,34 @@ async function make(options: M4aStoreTestOptions): Promise<
 
 runM4aStoreContract('PostgreSQL', make, { skip });
 
+/**
+ * The PostgreSQL store on a test clock, with writes that set it (`now`) as the shared suite's do, and connections of their
+ * own (`open`) on the same clock.
+ */
+async function timed(options: Omit<M4aStoreTestOptions, 'clock'> = {}) {
+  const clock = new FakeClock(T0);
+  const t = await make({ ...options, clock: clock.now });
+  return {
+    ...t,
+    store: m4aTimedStore(t.store, clock),
+    raw: t.store,
+    clock,
+    open: async (): Promise<M4aTimedStore> => m4aTimedStore(await t.open(), clock),
+  };
+}
+type Timed = Awaited<ReturnType<typeof timed>>;
+
+it('checks a kept refusal against the closed lists of the contract', () => {
+  // The migration and its catalog copy the lists (the database package depends on no other): they must stay equal.
+  assert.deepEqual([...M4A_CONFIRMATION_CAUSES], [...M4A_RECEIVER_REFUSAL_CAUSES]);
+  assert.deepEqual([...M4A_CONFIRMATION_STALE_REASONS], [...M4A_STALE_REASONS]);
+  assert.deepEqual([...M4A_CONFIRMATION_CHECKS], [...M4A_POLICY_CHECKS]);
+  assert.deepEqual([...M4A_CONFIRMATION_CODES], [...M4A_ERROR_CODES]);
+  assert.deepEqual([...M4A_CONFIRMATION_REASONS], [...M4A_ERROR_REASON_LIST]);
+});
+
 /** A run with its request and its approval, through the store, held by its executor (fence 0). */
-async function approvedRun(
-  t: Awaited<ReturnType<typeof make>>,
-  n: number,
-  targetEpoch = 3,
-): Promise<void> {
+async function approvedRun(t: Timed, n: number, targetEpoch = 3): Promise<void> {
   const ids = m4aIds(n);
   await t.createRun(ids.run, m4aRunBinding(n));
   await t.setRun(ids.run, m4aHeld('apply'));
@@ -172,7 +213,7 @@ async function approvedRun(
 }
 
 /** The n-th run as a create that was reserved, sent, admitted and verified as succeeded. */
-async function succeededRun(t: Awaited<ReturnType<typeof make>>, n: number): Promise<void> {
+async function succeededRun(t: Timed, n: number): Promise<void> {
   await approvedRun(t, n);
   const ids = m4aIds(n);
   await t.store.reserve({ runId: ids.run, actor: OWNER, now: T0 + 120_000 });
@@ -202,13 +243,13 @@ async function succeededRun(t: Awaited<ReturnType<typeof make>>, n: number): Pro
     unverified: [],
     verifiedByObservationId: observation.record.observationId,
     confirmation: null,
-    admission: { admittedAt: T0 + 120_002, receiverSeq: 10 + n },
+    terminal: m4aTerminalOf(n, 'created', T0 + 120_002, 10 + n),
     now: T0 + 180_000,
   });
 }
 
 /** Requests, for the n-th run, the rollback of the create attempt `source`. */
-const requestRollback = (store: M4aStore, n: number, source: string) =>
+const requestRollback = (store: M4aTimedStore, n: number, source: string) =>
   store.recordRequest({
     request: { idempotencyKey: m4aIds(n).key, sourceAttemptId: source },
     plan: m4aPlan(n, 'rollback', source),
@@ -231,27 +272,88 @@ const rawAttempt = (schema: string, generation: number, previous: number | null)
     FROM "${schema}".m4a_requests r JOIN "${schema}".m4a_decisions d ON d.run_id = r.run_id
    WHERE r.run_id = $1::uuid`;
 
+/** A refusal of the receiver as the store keeps it, with fields to change. */
+const refusalJson = (change: Readonly<Record<string, unknown>> = {}): string => {
+  const json = JSON.stringify({
+    cause: 'policy',
+    code: 'm4a_admission_refused',
+    reason: 'window_closed',
+    staleReasons: ['window_closed'],
+    checks: ['window_closed'],
+    attemptId: null,
+    ...change,
+  });
+  assert.doesNotMatch(json, /'/);
+  return json;
+};
+
 /**
  * A failed outcome written past the store for the attempt `$1` after its transition of the send (`kind`, at the time of
- * the one recorded), releasing the guard, with or without the receiver's confirmation; its audit event is `$2`.
+ * the one recorded), releasing the guard, with or without the receiver's confirmation (`confirmed`, or the refusal it
+ * keeps as JSON); its audit event is `$2`.
  */
-const rawOutcome = (schema: string, failure: string, kind: string, confirmed: boolean): string => `
-  INSERT INTO "${schema}".m4a_outcomes (attempt_id, run_id, direction, outcome, failure, uncertainty,
-     open_slot_absent, open_unrelated_entries, open_guard_retained, dispatch_kind, dispatch_at, admitted_at,
-     admission_receiver_seq, verified_by_observation_id, confirmation_envelope_hash, confirmation_receiver_seq,
-     confirmation_reported_at, removal_of_attempt_id, guard, release_kind, resolved_at, event_seq, audit_seq)
-  SELECT a.attempt_id, a.run_id, a.direction, 'failed', '${failure}', NULL, false, false, false,
-         '${kind}', COALESCE(d.at, a.reserved_at), NULL, NULL, NULL,
-         ${confirmed ? 'r.envelope_hash, 3, COALESCE(d.at, a.reserved_at)' : 'NULL, NULL, NULL'}, NULL,
-         'released', 'outcome', COALESCE(d.at, a.reserved_at), a.event_seq, $2::bigint
+const rawOutcome = (
+  schema: string,
+  failure: string,
+  kind: string,
+  confirmed: boolean | string,
+  columns: Readonly<Record<string, string>> = {},
+): string => {
+  const values: Record<string, string> = {
+    attempt_id: 'a.attempt_id',
+    run_id: 'a.run_id',
+    direction: 'a.direction',
+    outcome: `'failed'`,
+    failure: `'${failure}'`,
+    uncertainty: 'NULL',
+    open_slot_absent: 'false',
+    open_unrelated_entries: 'false',
+    open_guard_retained: 'false',
+    dispatch_kind: `'${kind}'`,
+    dispatch_at: 'COALESCE(d.at, a.reserved_at)',
+    admitted_at: 'NULL',
+    admission_receiver_seq: 'NULL',
+    terminal_envelope_hash: 'NULL',
+    terminal_effect: 'NULL',
+    terminal_replayed: 'NULL',
+    verified_by_observation_id: 'NULL',
+    confirmation_envelope_hash: confirmed === false ? 'NULL' : 'r.envelope_hash',
+    confirmation_receiver_seq: confirmed === false ? 'NULL' : '3',
+    confirmation_refusal:
+      confirmed === false ? 'NULL' : `'${confirmed === true ? refusalJson() : confirmed}'::jsonb`,
+    confirmation_replayed: confirmed === false ? 'NULL' : 'false',
+    removal_of_attempt_id: 'NULL',
+    guard: `'released'`,
+    release_kind: `'outcome'`,
+    resolved_at: 'COALESCE(d.at, a.reserved_at)',
+    event_seq: 'a.event_seq',
+    audit_seq: '$2::bigint',
+    ...columns,
+  };
+  return `
+  INSERT INTO "${schema}".m4a_outcomes (${Object.keys(values).join(', ')})
+  SELECT ${Object.values(values).join(', ')}
     FROM "${schema}".m4a_attempts a
     JOIN "${schema}".m4a_requests r ON r.attempt_id = a.attempt_id
     LEFT JOIN "${schema}".m4a_dispatches d ON d.attempt_id = a.attempt_id
    WHERE a.attempt_id = $1::uuid`;
+};
+
+/**
+ * The receiver's terminal answer, as a raw outcome names it: its admission (at the time of the claim, early in the
+ * receiver order), the envelope of the attempt's request, the effect of its direction, and no replay.
+ */
+const ADMITTED = {
+  admitted_at: 'd.at',
+  admission_receiver_seq: '2',
+  terminal_envelope_hash: 'r.envelope_hash',
+  terminal_effect: `CASE a.direction WHEN 'apply' THEN 'created' ELSE 'removed' END`,
+  terminal_replayed: 'false',
+} as const;
 
 /** Writes an audit event of this object as the auditor would, in `tx`, and answers with its number. */
 const auditOf = (
-  t: Awaited<ReturnType<typeof make>>,
+  t: Timed,
   tx: Prisma.TransactionClient,
   type: string,
   id: string,
@@ -285,12 +387,7 @@ type RawEvent =
  * was seen to answer out of turn after a statement failed inside an interactive transaction. The values are synthetic
  * and inlined (a DO block takes no parameters).
  */
-async function rawDo(
-  t: Awaited<ReturnType<typeof make>>,
-  sql: string,
-  param: string,
-  event: RawEvent,
-): Promise<void> {
+async function rawDo(t: Timed, sql: string, param: string, event: RawEvent): Promise<void> {
   assert.match(param, /^[0-9a-f-]{36}$/);
   const schema = `"${t.schema}"`;
   const body = sql
@@ -318,7 +415,7 @@ async function rawDo(
 
 /** `rawDo` after an audit event of the record the statement writes (the object `type`/`id`). */
 const rawWithAudit = (
-  t: Awaited<ReturnType<typeof make>>,
+  t: Timed,
   sql: string,
   param: string,
   type: string,
@@ -378,7 +475,7 @@ async function refusedWith(
 // take a held slot, release a lost guard by an outcome, commit a releasing outcome without its release, or rewrite.
 describe('the M4a records in PostgreSQL, past the store', { skip }, () => {
   it('refuse a second holder of a slot and a next generation without a release', async () => {
-    const t = await make({});
+    const t = await timed();
     try {
       await approvedRun(t, 1);
       await approvedRun(t, 2);
@@ -443,7 +540,7 @@ describe('the M4a records in PostgreSQL, past the store', { skip }, () => {
   });
 
   it('refuse to release a lost guard by an outcome, and an outcome that releases without its release', async () => {
-    const t = await make({});
+    const t = await timed();
     try {
       await approvedRun(t, 1);
       const ids = m4aIds(1);
@@ -483,7 +580,7 @@ describe('the M4a records in PostgreSQL, past the store', { skip }, () => {
         unverified: [],
         verifiedByObservationId: null,
         confirmation: null,
-        admission: null,
+        terminal: null,
         now: T0 + 180_000,
       });
       // The release of a lost guard by an outcome: the outcome's guard is `retained`, so the key finds nothing.
@@ -518,7 +615,7 @@ describe('the M4a records in PostgreSQL, past the store', { skip }, () => {
   });
 
   it('refuse a second transition of a send, one for another envelope, and an outcome that does not follow it', async () => {
-    const t = await make({});
+    const t = await timed();
     try {
       await approvedRun(t, 1);
       await approvedRun(t, 2, 4);
@@ -590,7 +687,7 @@ describe('the M4a records in PostgreSQL, past the store', { skip }, () => {
   });
 
   it('bind every record to its own audit event, written by the same transaction and not inside a savepoint', async () => {
-    const t = await make({});
+    const t = await timed();
     try {
       await approvedRun(t, 1);
       await approvedRun(t, 2, 4);
@@ -627,8 +724,275 @@ describe('the M4a records in PostgreSQL, past the store', { skip }, () => {
     }
   });
 
+  it('bind an approval and a rejection each to an audit event of its own kind', async () => {
+    const t = await timed();
+    try {
+      await approvedRun(t, 1);
+      const ids = m4aIds(1);
+      // A copy of the decision (approved, or turned into a rejection), after an audit event of one kind or the other.
+      const copy = (decision: string) => `
+        INSERT INTO "${t.schema}".m4a_decisions (approval_id, run_id, idempotency_key, key_kind, request_digest,
+               decision, plan_hash, envelope_hash, not_after, evidence_expires_at, decided_by_id, decided_by_name,
+               self_approval, step_up, decided_at, valid_until, event_seq, audit_seq)
+        SELECT approval_id, run_id, idempotency_key, key_kind, request_digest, '${decision}', plan_hash, envelope_hash,
+               not_after, evidence_expires_at, decided_by_id, decided_by_name, self_approval, step_up, decided_at,
+               valid_until, event_seq, $2::bigint
+          FROM "${t.schema}".m4a_decisions WHERE run_id = $1::uuid`;
+      for (const [decision, borrowed, own] of [
+        ['approved', 'm4a_rejection', 'm4a_approval'],
+        ['rejected', 'm4a_approval', 'm4a_rejection'],
+      ] as const) {
+        await refusedWith(
+          rawWithAudit(t, copy(decision), ids.run, borrowed, ids.approval),
+          ['23000'],
+          `${decision} under the audit of ${borrowed}`,
+        );
+        // Its own kind passes the binding and meets the other rules of the table instead (the key, the CHECK).
+        await refusedWith(
+          rawWithAudit(t, copy(decision), ids.run, own, ids.approval),
+          ['23505', '23514'],
+          `${decision} under its own audit`,
+        );
+      }
+      assert.equal(await t.database.client.m4aDecision.count(), 1);
+    } finally {
+      await t.close?.();
+    }
+  });
+
+  it('number the looks at a physical slot without a gap or a second look at one place', async () => {
+    const t = await timed();
+    try {
+      await approvedRun(t, 1);
+      const ids = m4aIds(1);
+      await t.store.reserve({ runId: ids.run, actor: OWNER, now: T0 + 120_000 });
+      const look = await t.store.recordObservation({
+        observationId: m4aTestId(0x141),
+        runId: ids.run,
+        attemptId: null,
+        purpose: 'inspect',
+        observedAt: T0 + 130_000,
+        targetAlias: 'lab-one',
+        targetEpoch: 3,
+        accessRevision: 4,
+        destinationRevision: 7,
+        slot: 'absent',
+        ownerAttemptId: null,
+        unrelatedEntries: 'unchanged',
+        noLateWriter: 'not_proven',
+        ledger: 'consistent',
+        now: T0 + 130_000,
+      });
+      assert.equal(look.record.slotSeq, 1);
+      const client = t.database.client;
+      const copy = (slotSeq: string, previous: string) =>
+        client.$executeRawUnsafe(
+          `INSERT INTO "${t.schema}".m4a_observations (observation_id, run_id, attempt_id, purpose, observed_at,
+             target_alias, target_epoch, access_revision, destination_revision, slot_finding, owner_attempt_id,
+             unrelated_entries, no_late_writer, ledger, event_seq, slot, slot_seq, previous_slot_seq)
+           SELECT gen_random_uuid(), run_id, attempt_id, purpose, observed_at, target_alias, target_epoch,
+                  access_revision, destination_revision, slot_finding, owner_attempt_id, unrelated_entries,
+                  no_late_writer, ledger, event_seq, slot, ${slotSeq}, ${previous}
+             FROM "${t.schema}".m4a_observations WHERE observation_id = $1::uuid`,
+          look.record.observationId,
+        );
+      await refusedWith(copy('1', 'NULL'), ['23505'], 'a second look at the same place');
+      await refusedWith(copy('3', '2'), ['23503'], 'a look after a place nobody took');
+      await refusedWith(copy('3', '1'), ['23514'], 'a look that skips a place');
+      await refusedWith(copy('2', 'NULL'), ['23514'], 'a later look that names no predecessor');
+      assert.equal(await client.m4aObservation.count(), 1);
+    } finally {
+      await t.close?.();
+    }
+  });
+
+  it('keep a refusal as the confirmation of no effect only from the closed lists of the contract', async () => {
+    const t = await timed();
+    try {
+      await approvedRun(t, 1);
+      const ids = m4aIds(1);
+      await t.store.reserve({ runId: ids.run, actor: OWNER, now: T0 + 120_000 });
+      await t.store.claimDispatch(m4aClaimOf(1, T0 + 120_001));
+      const outcome = (refusal: string) =>
+        rawWithAudit(
+          t,
+          rawOutcome(t.schema, 'definite_rejection', 'claimed', refusal),
+          ids.attempt,
+          'm4a_outcome',
+          ids.attempt,
+        );
+      for (const [label, change] of [
+        ['a cause of the sender', { cause: 'sender_policy' }],
+        ['a cause of no list', { cause: 'receiver_mood' }],
+        ['a check of no list', { checks: ['not_a_check'] }],
+        ['a stale reason of no list', { staleReasons: ['later'] }],
+        ['a reason that is not text', { reason: 3 }],
+        ['another field', { note: 'extra' }],
+        // What the store and its readback refuse, the table refuses too: a code or a reason of no list, a check or a
+        // stale reason named twice, and an attempt that is not a canonical (lower-case) UUID.
+        ['a code of no list', { code: 'm4a_unknown' }],
+        ['a reason of no list', { reason: 'because' }],
+        ['a check named twice', { checks: ['window_closed', 'window_closed'] }],
+        ['a stale reason named twice', { staleReasons: ['window_closed', 'window_closed'] }],
+        ['an attempt that is no UUID', { attemptId: 'A' }],
+        ['an attempt in upper case', { attemptId: ids.attempt.toUpperCase() }],
+        ['an attempt that is not text', { attemptId: 7 }],
+      ] as const) {
+        await refusedWith(outcome(refusalJson(change)), ['23514'], label);
+      }
+      // The control: the refusal passes the CHECK, and the outcome meets the missing release at the commit.
+      await refusedWith(outcome(refusalJson()), ['23503'], 'the control');
+      await refusedWith(
+        outcome(
+          refusalJson({
+            code: 'm4a_guard_held',
+            reason: null,
+            checks: ['guard_held', 'window_closed'],
+            attemptId: ids.attempt,
+          }),
+        ),
+        ['23503'],
+        'the control with an attempt and two checks',
+      );
+      assert.equal(await t.database.client.m4aOutcome.count(), 0);
+    } finally {
+      await t.close?.();
+    }
+  });
+
+  it('record only what an answer of the receiver proves (ADR 0057, "What a receiver answer proves")', async () => {
+    const t = await timed();
+    try {
+      // On an installation of its own (epoch 4): its guard stays held, and the rollback below uses epoch 3.
+      await approvedRun(t, 1, 4);
+      const ids = m4aIds(1);
+      await t.store.reserve({ runId: ids.run, actor: OWNER, now: T0 + 120_000 });
+      await t.store.claimDispatch(m4aClaimOf(1, T0 + 120_001));
+      const absent = await t.store.recordObservation({
+        observationId: m4aTestId(0x151),
+        runId: ids.run,
+        attemptId: ids.attempt,
+        purpose: 'verify_apply',
+        observedAt: T0 + 130_000,
+        targetAlias: 'lab-one',
+        targetEpoch: 4,
+        accessRevision: 4,
+        destinationRevision: 7,
+        slot: 'absent',
+        ownerAttemptId: null,
+        unrelatedEntries: 'unchanged',
+        noLateWriter: 'proven',
+        ledger: 'consistent',
+        now: T0 + 130_000,
+      });
+      const observed = { verified_by_observation_id: `'${absent.record.observationId}'::uuid` };
+      const outcome = (failure: string, confirmed: boolean, columns: Record<string, string>) =>
+        rawWithAudit(
+          t,
+          rawOutcome(t.schema, failure, 'claimed', confirmed, columns),
+          ids.attempt,
+          'm4a_outcome',
+          ids.attempt,
+        );
+      // A recorded refusal proves only that the attempt was not admitted: never an accounted end, never next to an
+      // admission. An accounted end has no answer of this port that proves it, so the table holds none.
+      for (const [label, failure, confirmed, columns] of [
+        ['an accounted end on a refusal', 'terminal_accounted', true, observed],
+        [
+          'an accounted end on a refusal and an admission',
+          'terminal_accounted',
+          true,
+          { ...observed, ...ADMITTED },
+        ],
+        [
+          'an accounted end on an admission',
+          'terminal_accounted',
+          false,
+          { ...observed, ...ADMITTED },
+        ],
+        ['a rejection on a refusal and an admission', 'definite_rejection', true, ADMITTED],
+        ['a rejection on a refusal and an observation', 'definite_rejection', true, observed],
+      ] as const) {
+        await refusedWith(outcome(failure, confirmed, columns), ['23514'], label);
+      }
+      // The control: a rejection on the refusal alone passes the CHECKs and meets the missing release at the commit.
+      await refusedWith(outcome('definite_rejection', true, {}), ['23503'], 'the control');
+      assert.equal(await t.database.client.m4aOutcome.count(), 0);
+
+      // A partial removal is a terminal remove: without the receiver's terminal answer (its admission) it is no record,
+      // whatever was observed (a refused remove left the marker, and leaves room for another rollback).
+      await succeededRun(t, 2);
+      const rollback = m4aIds(3);
+      await t.createRun(rollback.run, m4aRunBinding(3, 'rollback'));
+      await requestRollback(t.store, 3, m4aIds(2).attempt);
+      await t.store.recordDecision({
+        runId: rollback.run,
+        request: {
+          decision: 'approve',
+          idempotencyKey: rollback.decisionKey,
+          planHash: rollback.planHash,
+          envelopeHash: rollback.envelopeHash,
+        },
+        actor: OWNER,
+        stepUp: true,
+        now: T0 + 210_000,
+      });
+      await t.store.reserve({ runId: rollback.run, actor: OWNER, now: T0 + 220_000 });
+      await t.setRun(rollback.run, m4aHeld('rollback'));
+      assert.deepEqual(await t.store.claimDispatch(m4aClaimOf(3, T0 + 220_001)), {
+        kind: 'claimed',
+      });
+      const partial = (columns: Record<string, string>) =>
+        rawWithAudit(
+          t,
+          rawOutcome(t.schema, 'x', 'claimed', false, {
+            outcome: `'rollback_partial'`,
+            failure: 'NULL',
+            open_guard_retained: 'true',
+            guard: `'retained'`,
+            release_kind: 'NULL',
+            removal_of_attempt_id: 'a.rollback_of_attempt_id',
+            ...columns,
+          }),
+          rollback.attempt,
+          'm4a_outcome',
+          rollback.attempt,
+        );
+      await refusedWith(partial({}), ['23514'], 'a partial removal without an admission');
+      // The terminal answer is bound as a refusal is: an admission with no answer kept, the effect of the create, or the
+      // envelope of the create's own request (its answer handed on for the remove) is no record either.
+      for (const [label, columns, code] of [
+        [
+          'an admission with no terminal answer',
+          { admitted_at: 'd.at', admission_receiver_seq: '2' },
+          '23514',
+        ],
+        [
+          'a terminal answer with no replay flag',
+          { ...ADMITTED, terminal_replayed: 'NULL' },
+          '23514',
+        ],
+        ['the effect of a create', { ...ADMITTED, terminal_effect: `'created'` }, '23514'],
+        ['an unknown effect', { ...ADMITTED, terminal_effect: `'moved'` }, '23514'],
+        [
+          'the answer of the create it undoes',
+          { ...ADMITTED, terminal_envelope_hash: `'${m4aIds(2).envelopeHash}'` },
+          '23503',
+        ],
+      ] as const) {
+        await refusedWith(partial(columns), [code], label);
+      }
+      assert.equal(await t.database.client.m4aOutcome.count(), 1);
+      // The control: with the admission the row is one the table holds.
+      await partial(ADMITTED);
+      assert.equal(await t.database.client.m4aOutcome.count(), 2);
+    } finally {
+      await t.close?.();
+    }
+  });
+
   it('keep one owner per idempotency key, and the run row of a request planned as it was', async () => {
-    const t = await make({});
+    const t = await timed();
     try {
       await approvedRun(t, 1);
       const ids = m4aIds(1);
@@ -669,7 +1033,7 @@ describe('the M4a records in PostgreSQL, past the store', { skip }, () => {
   });
 
   it('refuse to change or remove a record', async () => {
-    const t = await make({});
+    const t = await timed();
     try {
       await approvedRun(t, 1);
       await t.store.reserve({ runId: m4aIds(1).run, actor: OWNER, now: T0 + 120_000 });
@@ -690,7 +1054,7 @@ describe('the M4a records in PostgreSQL, past the store', { skip }, () => {
   });
 
   it('refuse a rollback request whose source outcome is left NULL', async () => {
-    const t = await make({});
+    const t = await timed();
     try {
       // A create that succeeded, and a rollback of it requested through the store.
       await succeededRun(t, 1);
@@ -736,7 +1100,7 @@ describe(
   { skip: skip !== false ? skip : stand ? 'the stand runs one connection' : false },
   () => {
     it('gives a slot that two runs reserve at the same moment to one of them', async () => {
-      const t = await make({});
+      const t = await timed();
       try {
         await approvedRun(t, 1);
         await approvedRun(t, 2);
@@ -759,7 +1123,7 @@ describe(
     });
 
     it('reserves one approval once when two workers reserve it at the same moment', async () => {
-      const t = await make({});
+      const t = await timed();
       try {
         await approvedRun(t, 1);
         const [a, b] = [await t.open(), await t.open()];
@@ -779,7 +1143,7 @@ describe(
     });
 
     it('links one rollback to a create when two runs request its rollback at the same moment', async () => {
-      const t = await make({});
+      const t = await timed();
       try {
         await succeededRun(t, 1);
         await t.createRun(m4aIds(2).run, m4aRunBinding(2, 'rollback'));
@@ -807,7 +1171,7 @@ describe(
     });
 
     it('gives a send to one of several workers that claim it at the same moment', async () => {
-      const t = await make({});
+      const t = await timed();
       try {
         await approvedRun(t, 1);
         await t.store.reserve({ runId: m4aIds(1).run, actor: OWNER, now: T0 + 120_000 });
@@ -828,7 +1192,7 @@ describe(
     });
 
     it('lets one of a claim and an abandonment on two connections win, in both orders', async () => {
-      const t = await make({});
+      const t = await timed();
       try {
         for (const n of [1, 2]) {
           const ids = m4aIds(n);
@@ -878,7 +1242,7 @@ describe(
     });
 
     it('records one outcome when two workers record different outcomes at the same moment', async () => {
-      const t = await make({});
+      const t = await timed();
       try {
         await approvedRun(t, 1);
         const ids = m4aIds(1);
@@ -894,7 +1258,7 @@ describe(
             unverified: [],
             verifiedByObservationId: null,
             confirmation: null,
-            admission: null,
+            terminal: null,
             now: T0 + 180_000,
           }),
           // A definite rejection that the receiver confirmed: valid alone, so only the race decides between the two.
@@ -906,14 +1270,21 @@ describe(
             unverified: [],
             verifiedByObservationId: null,
             confirmation: {
+              kind: 'refused',
               attemptId: ids.attempt,
               envelopeHash: ids.envelopeHash,
-              action: 'lab.marker.create.v1',
-              effect: 'none',
+              refusal: {
+                cause: 'policy',
+                code: 'm4a_admission_refused',
+                reason: 'window_closed',
+                staleReasons: [],
+                checks: ['window_closed'],
+                attemptId: null,
+              },
+              replayed: false,
               receiverSeq: 3,
-              reportedAt: T0 + 170_000,
             },
-            admission: null,
+            terminal: null,
             now: T0 + 180_000,
           }),
         ]);

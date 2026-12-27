@@ -31,7 +31,7 @@ export const M4A_ROUTINE_BODY =
 export const M4A_AUDIT_ROUTINE = 'm4a_records_audit_bound';
 /** Its body exactly as the migration writes it. */
 export const M4A_AUDIT_ROUTINE_BODY =
-  "\nDECLARE\n    expected_type text;\n    expected_id text;\n    bound boolean;\nBEGIN\n    CASE TG_TABLE_NAME\n        WHEN 'm4a_requests' THEN expected_type := 'm4a_request'; expected_id := NEW.run_id::text;\n        WHEN 'm4a_decisions' THEN expected_type := 'm4a_decision'; expected_id := NEW.approval_id::text;\n        WHEN 'm4a_revocations' THEN expected_type := 'm4a_revocation'; expected_id := NEW.approval_id::text;\n        WHEN 'm4a_revocation_effects' THEN expected_type := 'm4a_revocation_effect'; expected_id := NEW.approval_id::text;\n        WHEN 'm4a_attempts' THEN expected_type := 'm4a_attempt'; expected_id := NEW.attempt_id::text;\n        WHEN 'm4a_outcomes' THEN expected_type := 'm4a_outcome'; expected_id := NEW.attempt_id::text;\n        WHEN 'm4a_resolutions' THEN expected_type := 'm4a_resolution'; expected_id := NEW.attempt_id::text;\n    END CASE;\n    EXECUTE pg_catalog.format(\n        'SELECT EXISTS (SELECT 1 FROM %I.audit_events a WHERE a.seq = $1 AND a.object_type = $2 AND a.object_id = $3'\n        ' AND a.outcome = ''success'' AND a.xmin = pg_catalog.pg_current_xact_id()::xid)',\n        TG_TABLE_SCHEMA)\n        INTO bound USING NEW.audit_seq, expected_type, expected_id;\n    IF NOT bound THEN\n        RAISE EXCEPTION '% needs its own audit event (% %) written by the same transaction', TG_TABLE_NAME,\n            expected_type, expected_id USING ERRCODE = 'integrity_constraint_violation';\n    END IF;\n    RETURN NEW;\nEND;\n";
+  "\nDECLARE\n    expected_type text;\n    expected_id text;\n    bound boolean;\nBEGIN\n    CASE TG_TABLE_NAME\n        WHEN 'm4a_requests' THEN expected_type := 'm4a_request'; expected_id := NEW.run_id::text;\n        -- An approval and a rejection are objects of their own type: a decision cannot borrow the audit of the other.\n        WHEN 'm4a_decisions' THEN\n            expected_type := CASE NEW.decision WHEN 'approved' THEN 'm4a_approval' ELSE 'm4a_rejection' END;\n            expected_id := NEW.approval_id::text;\n        WHEN 'm4a_revocations' THEN expected_type := 'm4a_revocation'; expected_id := NEW.approval_id::text;\n        WHEN 'm4a_revocation_effects' THEN expected_type := 'm4a_revocation_effect'; expected_id := NEW.approval_id::text;\n        WHEN 'm4a_attempts' THEN expected_type := 'm4a_attempt'; expected_id := NEW.attempt_id::text;\n        WHEN 'm4a_outcomes' THEN expected_type := 'm4a_outcome'; expected_id := NEW.attempt_id::text;\n        WHEN 'm4a_resolutions' THEN expected_type := 'm4a_resolution'; expected_id := NEW.attempt_id::text;\n    END CASE;\n    EXECUTE pg_catalog.format(\n        'SELECT EXISTS (SELECT 1 FROM %I.audit_events a WHERE a.seq = $1 AND a.object_type = $2 AND a.object_id = $3'\n        ' AND a.outcome = ''success'' AND a.xmin = pg_catalog.pg_current_xact_id()::xid)',\n        TG_TABLE_SCHEMA)\n        INTO bound USING NEW.audit_seq, expected_type, expected_id;\n    IF NOT bound THEN\n        RAISE EXCEPTION '% needs its own audit event (% %) written by the same transaction', TG_TABLE_NAME,\n            expected_type, expected_id USING ERRCODE = 'integrity_constraint_violation';\n    END IF;\n    RETURN NEW;\nEND;\n";
 /** The tables whose records ADR 0057 audits: each has a BEFORE INSERT trigger of `M4A_AUDIT_ROUTINE`. */
 export const M4A_AUDITED_TABLES: readonly (typeof M4A_TABLES)[number][] = [
   'm4a_requests',
@@ -181,6 +181,9 @@ const COLUMNS: Readonly<Record<(typeof M4A_TABLES)[number], readonly Column[]>> 
     C('no_late_writer', 'v16'),
     C('ledger', 'v16'),
     C('event_seq', 'int4'),
+    C('slot', 'v16'),
+    C('slot_seq', 'int4'),
+    C('previous_slot_seq', 'int4', false),
   ],
   m4a_evidence: [
     C('evidence_id', 'uuid'),
@@ -210,10 +213,14 @@ const COLUMNS: Readonly<Record<(typeof M4A_TABLES)[number], readonly Column[]>> 
     C('dispatch_at', 'ts'),
     C('admitted_at', 'ts', false),
     C('admission_receiver_seq', 'int4', false),
+    C('terminal_envelope_hash', 'v64', false),
+    C('terminal_effect', 'v8', false),
+    C('terminal_replayed', 'bool', false),
     C('verified_by_observation_id', 'uuid', false),
     C('confirmation_envelope_hash', 'v64', false),
     C('confirmation_receiver_seq', 'int4', false),
-    C('confirmation_reported_at', 'ts', false),
+    C('confirmation_refusal', 'jsonb', false),
+    C('confirmation_replayed', 'bool', false),
     C('removal_of_attempt_id', 'uuid', false),
     C('guard', 'v8'),
     C('release_kind', 'v10', false),
@@ -290,6 +297,7 @@ const INDEXES: readonly Index[] = [
   ),
   uq('m4a_requests', 'm4a_requests_rollback_key', 'attempt_id', 'rollback_of_attempt_id'),
   uq('m4a_requests', 'm4a_requests_envelope_key', 'attempt_id', 'run_id', 'envelope_hash'),
+  uq('m4a_requests', 'm4a_requests_slot_key', 'run_id', 'slot'),
   uq(
     'm4a_requests',
     'm4a_requests_decision_key',
@@ -346,6 +354,7 @@ const INDEXES: readonly Index[] = [
   uq('m4a_dispatches', 'm4a_dispatches_outcome_key', 'attempt_id', 'kind', 'at'),
   pk('m4a_observations', 'observation_id'),
   uq('m4a_observations', 'm4a_observations_attempt_key', 'observation_id', 'attempt_id'),
+  uq('m4a_observations', 'm4a_observations_slot_seq_key', 'target_epoch', 'slot', 'slot_seq'),
   pk('m4a_evidence', 'evidence_id'),
   uq('m4a_evidence', 'm4a_evidence_resolution_key', 'evidence_id', 'attempt_id', 'observation_id'),
   pk('m4a_outcomes', 'attempt_id'),
@@ -532,11 +541,19 @@ const FOREIGN_KEYS: readonly ForeignKey[] = [
   event('m4a_dispatches'),
   fk(
     'm4a_observations',
-    'm4a_observations_run_id_fkey',
-    ['run_id'],
+    'm4a_observations_request_fkey',
+    ['run_id', 'slot'],
     'm4a_requests',
-    ['run_id'],
-    'm4a_requests_pkey',
+    ['run_id', 'slot'],
+    'm4a_requests_slot_key',
+  ),
+  fk(
+    'm4a_observations',
+    'm4a_observations_previous_fkey',
+    ['target_epoch', 'slot', 'previous_slot_seq'],
+    'm4a_observations',
+    ['target_epoch', 'slot', 'slot_seq'],
+    'm4a_observations_slot_seq_key',
   ),
   fk(
     'm4a_observations',
@@ -591,6 +608,14 @@ const FOREIGN_KEYS: readonly ForeignKey[] = [
     'm4a_outcomes',
     'm4a_outcomes_confirmation_fkey',
     ['attempt_id', 'run_id', 'confirmation_envelope_hash'],
+    'm4a_requests',
+    ['attempt_id', 'run_id', 'envelope_hash'],
+    'm4a_requests_envelope_key',
+  ),
+  fk(
+    'm4a_outcomes',
+    'm4a_outcomes_terminal_fkey',
+    ['attempt_id', 'run_id', 'terminal_envelope_hash'],
     'm4a_requests',
     ['attempt_id', 'run_id', 'envelope_hash'],
     'm4a_requests_envelope_key',
@@ -685,6 +710,130 @@ const list = (column: string, values: readonly string[]): string =>
   `((${column})::text = ANY ((ARRAY[${values.map((value) => `'${value}'::character varying`).join(', ')}])::text[]))`;
 const notIn = (column: string, values: readonly string[]): string =>
   `((${column})::text <> ALL ((ARRAY[${values.map((value) => `'${value}'::character varying`).join(', ')}])::text[]))`;
+/**
+ * The closed lists a kept refusal is checked against (the confirmation of no effect of a failed outcome). They are the
+ * contract's `M4A_RECEIVER_REFUSAL_CAUSES`, `M4A_STALE_REASONS`, `M4A_POLICY_CHECKS`, `M4A_ERROR_CODES` and
+ * `M4A_ERROR_REASON_LIST`, copied because this package depends on no other; a test of the API keeps them equal.
+ */
+export const M4A_CONFIRMATION_CAUSES = [
+  'disabled',
+  'request_invalid',
+  'other_installation',
+  'ledger_unusable',
+  'disarmed',
+  'helper_unverified',
+  'authority_unavailable',
+  'approval_consumed',
+  'slot_quarantined',
+  'source_unknown',
+  'source_unresolved',
+  'source_removed',
+  'access_not_current',
+  'policy',
+] as const;
+export const M4A_CONFIRMATION_STALE_REASONS = [
+  'plan_changed',
+  'envelope_changed',
+  'target_epoch_changed',
+  'admission_generation_changed',
+  'lab_set_changed',
+  'host_pin_changed',
+  'access_revision_changed',
+  'destination_revision_changed',
+  'helper_digest_changed',
+  'policy_version_changed',
+  'approval_age_exceeded',
+  'window_closed',
+  'evidence_expired',
+] as const;
+export const M4A_CONFIRMATION_CHECKS = [
+  'build_disabled',
+  'mode_mismatch',
+  'plan_invalid',
+  'binding_invalid',
+  'action_not_in_catalogue',
+  'risk_not_high',
+  'inverse_missing',
+  'post_check_missing',
+  'exclusions_missing',
+  'lab_set_changed',
+  'lab_member_missing',
+  'lab_member_mismatch',
+  'lab_identity_unverified',
+  'lab_tag_missing',
+  'lab_scope_incomplete',
+  'approval_required',
+  'approval_missing',
+  'approval_rejected',
+  'approval_for_other_plan',
+  'approval_for_other_envelope',
+  'approver_not_interactive_owner',
+  'step_up_missing',
+  'self_approval_unconfirmed',
+  'approval_revoked',
+  'approval_not_yet_decided',
+  'revision_changed',
+  'generation_stale',
+  'clock_unbounded',
+  'window_not_open',
+  'window_closed',
+  'approval_too_old',
+  'evidence_expired',
+  'preimage_missing',
+  'preimage_unknown',
+  'entry_present',
+  'expected_entry_missing',
+  'entry_not_owned',
+  'guard_held',
+  'guard_not_reserved',
+  'guard_unknown',
+] as const;
+export const M4A_CONFIRMATION_CODES = [
+  'm4a_disabled',
+  'm4a_disarmed',
+  'm4a_unsupported_action',
+  'm4a_approval_stale',
+  'm4a_decision_conflict',
+  'm4a_idempotency_mismatch',
+  'm4a_slot_blocked',
+  'm4a_guard_held',
+  'm4a_commit_unknown',
+  'm4a_admission_refused',
+  'm4a_rollback_unavailable',
+  'm4a_resolution_refused',
+] as const;
+export const M4A_CONFIRMATION_REASONS = [
+  'build_disabled',
+  'disarm_confirmed',
+  'disarm_unconfirmed',
+  'entry_present',
+  'entry_unexpected',
+  'window_closed',
+  'approval_too_old',
+  'evidence_expired',
+  'authority_unavailable',
+  'ledger_unavailable',
+  'epoch_unknown',
+  'generation_stale',
+  'source_not_succeeded',
+  'already_rolled_back',
+  'source_unresolved',
+  'attempt_not_lost',
+  'already_resolved',
+  'evidence_insufficient',
+  'evidence_stale',
+] as const;
+const REFUSAL_KEYS = ['cause', 'code', 'reason', 'staleReasons', 'checks', 'attemptId'];
+const CANONICAL_UUID = "'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text";
+/** A quoted name of the array that comes back later in it: a name listed twice. */
+const REPEATED = `'("[a-z_]+"), (.*, )?\\1[],]'::text`;
+const textArray = (values: readonly string[]): string =>
+  `ARRAY[${values.map((value) => `'${value}'::text`).join(', ')}]`;
+const jsonArray = (values: readonly string[]): string =>
+  `'[${values.map((value) => `"${value}"`).join(', ')}]'::jsonb`;
+const field = (name: string): string => `(confirmation_refusal -> '${name}'::text)`;
+const CONFIRMATION = `(((((outcome)::text = 'failed'::text) AND ((dispatch_kind)::text = 'claimed'::text)) = (confirmation_receiver_seq IS NOT NULL)) AND ((confirmation_receiver_seq IS NULL) OR (((failure)::text = 'definite_rejection'::text) AND (admitted_at IS NULL) AND (admission_receiver_seq IS NULL))) AND ((confirmation_receiver_seq IS NULL) = (confirmation_envelope_hash IS NULL)) AND ((confirmation_receiver_seq IS NULL) = (confirmation_refusal IS NULL)) AND ((confirmation_receiver_seq IS NULL) = (confirmation_replayed IS NULL)) AND ((confirmation_refusal IS NULL) OR ((jsonb_typeof(confirmation_refusal) = 'object'::text) AND (confirmation_refusal ?& ${textArray(REFUSAL_KEYS)}) AND ((confirmation_refusal - ${textArray(REFUSAL_KEYS)}) = '{}'::jsonb) AND (jsonb_typeof(${field('cause')}) = 'string'::text) AND ((confirmation_refusal ->> 'cause'::text) = ANY (${textArray(M4A_CONFIRMATION_CAUSES)})) AND (jsonb_typeof(${field('code')}) = 'string'::text) AND ((confirmation_refusal ->> 'code'::text) = ANY (${textArray(M4A_CONFIRMATION_CODES)})) AND ((jsonb_typeof(${field('reason')}) = 'null'::text) OR ((jsonb_typeof(${field('reason')}) = 'string'::text) AND ((confirmation_refusal ->> 'reason'::text) = ANY (${textArray(M4A_CONFIRMATION_REASONS)})))) AND ((jsonb_typeof(${field('attemptId')}) = 'null'::text) OR ((jsonb_typeof(${field('attemptId')}) = 'string'::text) AND ((confirmation_refusal ->> 'attemptId'::text) ~ ${CANONICAL_UUID}))) AND ((${field('staleReasons')})::text !~ ${REPEATED}) AND ((${field('checks')})::text !~ ${REPEATED}) AND (jsonb_typeof(${field('staleReasons')}) = 'array'::text) AND (${field('staleReasons')} <@ ${jsonArray(M4A_CONFIRMATION_STALE_REASONS)}) AND (jsonb_typeof(${field('checks')}) = 'array'::text) AND (${field('checks')} <@ ${jsonArray(M4A_CONFIRMATION_CHECKS)}))) AND ((confirmation_receiver_seq IS NULL) OR (confirmation_receiver_seq > 0)))`;
+
 const same = (json: string, column: string): string =>
   `(NOT (${json} IS DISTINCT FROM (${column})::text))`;
 
@@ -846,6 +995,12 @@ const CHECKS: readonly Check[] = [
     `(${list('purpose', ['verify_apply', 'verify_rollback', 'reconcile', 'inspect'])} AND ${list('slot_finding', ['absent', 'present_owned', 'present_foreign', 'unknown'])} AND ${list('unrelated_entries', ['unchanged', 'changed', 'unknown'])} AND ${list('no_late_writer', ['proven', 'not_proven'])} AND ${list('ledger', ['consistent', 'missing', 'restored', 'inconsistent', 'unreadable'])} AND (((slot_finding)::text = 'present_owned'::text) = (owner_attempt_id IS NOT NULL)) AND (((ledger)::text = 'consistent'::text) OR (((slot_finding)::text = 'unknown'::text) AND ((no_late_writer)::text = 'not_proven'::text))) AND ${ALIAS} AND (target_epoch > 0) AND (access_revision > 0) AND (destination_revision > 0))`,
   ],
   [
+    'm4a_observations',
+    'm4a_observations_slot_seq_check',
+    ['previous_slot_seq', 'slot_seq'],
+    '(((slot_seq = 1) AND (previous_slot_seq IS NULL)) OR ((slot_seq > 1) AND (previous_slot_seq IS NOT NULL) AND (previous_slot_seq = (slot_seq - 1))))',
+  ],
+  [
     'm4a_evidence',
     'm4a_evidence_check',
     [
@@ -873,20 +1028,23 @@ const CHECKS: readonly Check[] = [
       'uncertainty',
       'verified_by_observation_id',
     ],
-    `(((((direction)::text = 'apply'::text) AND ${list('outcome', ['succeeded', 'failed', 'lost'])}) OR (((direction)::text = 'rollback'::text) AND ${list('outcome', ['rolled_back', 'rollback_partial', 'failed', 'lost'])})) AND (((outcome)::text = 'failed'::text) = (failure IS NOT NULL)) AND ((failure IS NULL) OR ${list('failure', ['definite_rejection', 'terminal_accounted', 'cancelled_before_send'])}) AND (((outcome)::text = 'lost'::text) = (uncertainty IS NOT NULL)) AND ((uncertainty IS NULL) OR ${list('uncertainty', ['send', 'admission', 'effect', 'writer_termination'])}) AND (((outcome)::text = 'rollback_partial'::text) = (open_slot_absent OR open_unrelated_entries OR open_guard_retained)) AND ((${list('outcome', ['succeeded', 'rolled_back'])} OR (NOT ((failure)::text IS DISTINCT FROM 'terminal_accounted'::text))) = (verified_by_observation_id IS NOT NULL)) AND (${list('outcome', ['rolled_back', 'rollback_partial'])} = (removal_of_attempt_id IS NOT NULL)))`,
+    `(((((direction)::text = 'apply'::text) AND ${list('outcome', ['succeeded', 'failed', 'lost'])}) OR (((direction)::text = 'rollback'::text) AND ${list('outcome', ['rolled_back', 'rollback_partial', 'failed', 'lost'])})) AND (((outcome)::text = 'failed'::text) = (failure IS NOT NULL)) AND ((failure IS NULL) OR ${list('failure', ['definite_rejection', 'terminal_accounted', 'cancelled_before_send'])}) AND (((outcome)::text = 'lost'::text) = (uncertainty IS NOT NULL)) AND ((uncertainty IS NULL) OR ${list('uncertainty', ['send', 'admission', 'effect', 'writer_termination'])}) AND (((outcome)::text = 'rollback_partial'::text) = (open_slot_absent OR open_unrelated_entries OR open_guard_retained)) AND ((failure)::text IS DISTINCT FROM 'terminal_accounted'::text) AND (${list('outcome', ['succeeded', 'rolled_back'])} = (verified_by_observation_id IS NOT NULL)) AND (${list('outcome', ['rolled_back', 'rollback_partial'])} = (removal_of_attempt_id IS NOT NULL)))`,
   ],
   [
     'm4a_outcomes',
     'm4a_outcomes_confirmation_check',
     [
       'admission_receiver_seq',
+      'admitted_at',
       'confirmation_envelope_hash',
       'confirmation_receiver_seq',
-      'confirmation_reported_at',
+      'confirmation_refusal',
+      'confirmation_replayed',
       'dispatch_kind',
+      'failure',
       'outcome',
     ],
-    "(((((outcome)::text = 'failed'::text) AND ((dispatch_kind)::text = 'claimed'::text)) = (confirmation_receiver_seq IS NOT NULL)) AND ((confirmation_receiver_seq IS NULL) = (confirmation_envelope_hash IS NULL)) AND ((confirmation_receiver_seq IS NULL) = (confirmation_reported_at IS NULL)) AND ((confirmation_receiver_seq IS NULL) OR (confirmation_receiver_seq > 0)) AND ((confirmation_receiver_seq IS NULL) OR (admission_receiver_seq IS NULL) OR (confirmation_receiver_seq > admission_receiver_seq)))",
+    CONFIRMATION,
   ],
   [
     'm4a_outcomes',
@@ -900,7 +1058,13 @@ const CHECKS: readonly Check[] = [
       'outcome',
       'resolved_at',
     ],
-    `(${list('dispatch_kind', ['claimed', 'abandoned'])} AND (${notIn('outcome', ['succeeded', 'rolled_back', 'rollback_partial', 'lost'])} OR ((dispatch_kind)::text = 'claimed'::text)) AND (((failure)::text IS DISTINCT FROM 'cancelled_before_send'::text) OR ((dispatch_kind)::text = 'abandoned'::text)) AND (((dispatch_kind)::text <> 'abandoned'::text) OR ((failure IS NOT NULL) AND ${list('failure', ['cancelled_before_send', 'definite_rejection'])})) AND (resolved_at >= dispatch_at) AND ((admitted_at IS NULL) = (admission_receiver_seq IS NULL)) AND ((admission_receiver_seq IS NULL) OR (admission_receiver_seq > 0)) AND ((admitted_at IS NULL) OR ((dispatch_kind)::text = 'claimed'::text)) AND (${notIn('outcome', ['succeeded', 'rolled_back'])} OR (admitted_at IS NOT NULL)) AND ((admitted_at IS NULL) OR (((outcome)::text <> 'lost'::text) AND ((failure)::text IS DISTINCT FROM 'cancelled_before_send'::text) AND ((failure)::text IS DISTINCT FROM 'definite_rejection'::text))))`,
+    `(${list('dispatch_kind', ['claimed', 'abandoned'])} AND (${notIn('outcome', ['succeeded', 'rolled_back', 'rollback_partial', 'lost'])} OR ((dispatch_kind)::text = 'claimed'::text)) AND (((failure)::text IS DISTINCT FROM 'cancelled_before_send'::text) OR ((dispatch_kind)::text = 'abandoned'::text)) AND (((dispatch_kind)::text <> 'abandoned'::text) OR ((failure IS NOT NULL) AND ${list('failure', ['cancelled_before_send', 'definite_rejection'])})) AND (resolved_at >= dispatch_at) AND ((admitted_at IS NULL) = (admission_receiver_seq IS NULL)) AND ((admission_receiver_seq IS NULL) OR (admission_receiver_seq > 0)) AND (${list('outcome', ['succeeded', 'rolled_back', 'rollback_partial'])} = (admitted_at IS NOT NULL)))`,
+  ],
+  [
+    'm4a_outcomes',
+    'm4a_outcomes_terminal_check',
+    ['admitted_at', 'direction', 'terminal_effect', 'terminal_envelope_hash', 'terminal_replayed'],
+    "(((admitted_at IS NULL) = (terminal_envelope_hash IS NULL)) AND ((admitted_at IS NULL) = (terminal_effect IS NULL)) AND ((admitted_at IS NULL) = (terminal_replayed IS NULL)) AND ((terminal_effect IS NULL) OR (((direction)::text = 'apply'::text) AND ((terminal_effect)::text = 'created'::text)) OR (((direction)::text = 'rollback'::text) AND ((terminal_effect)::text = 'removed'::text))))",
   ],
   [
     'm4a_outcomes',

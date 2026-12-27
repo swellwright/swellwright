@@ -19,8 +19,12 @@
 --     abandonment;
 --   - an outcome is one of those its direction allows, with the fields each outcome requires; a resolution is only for a
 --     `lost` outcome, with a step-up, on evidence of the same attempt;
---   - a failure after a claim names the receiver's confirmation for the envelope of its request (and a terminal, accounted
---     one also its observation); after an abandonment only a cancel before send or a definite rejection can follow;
+--   - a failure after a claim names the receiver's recorded refusal for the envelope of its request, as its port gave it
+--     (and a terminal, accounted one also its observation); after an abandonment only a cancel before send or a definite
+--     rejection can follow;
+--   - the observations of one physical slot (target epoch, slot of the run), in any run, are numbered in one chain
+--     without gaps, so which look at the slot came later is a fact of the database, not of a clock;
+--   - an approval is decided under the audit object of its kind (`m4a_approval` or `m4a_rejection`);
 --   - a linked rollback names a successful create attempt of the same target epoch and slot; earlier rollback requests stay
 --     in the history, and at most one outcome per create records a performed (or partial) removal;
 --   - one registry of idempotency keys: a key has exactly one owner, of one kind, for one run and one request digest;
@@ -186,6 +190,9 @@ CREATE TABLE "m4a_observations" (
     "no_late_writer" VARCHAR(16) NOT NULL,
     "ledger" VARCHAR(16) NOT NULL,
     "event_seq" INTEGER NOT NULL,
+    "slot" VARCHAR(16) NOT NULL,
+    "slot_seq" INTEGER NOT NULL,
+    "previous_slot_seq" INTEGER,
 
     CONSTRAINT "m4a_observations_pkey" PRIMARY KEY ("observation_id")
 );
@@ -223,10 +230,14 @@ CREATE TABLE "m4a_outcomes" (
     "dispatch_at" TIMESTAMPTZ(3) NOT NULL,
     "admitted_at" TIMESTAMPTZ(3),
     "admission_receiver_seq" INTEGER,
+    "terminal_envelope_hash" VARCHAR(64),
+    "terminal_effect" VARCHAR(8),
+    "terminal_replayed" BOOLEAN,
     "verified_by_observation_id" UUID,
     "confirmation_envelope_hash" VARCHAR(64),
     "confirmation_receiver_seq" INTEGER,
-    "confirmation_reported_at" TIMESTAMPTZ(3),
+    "confirmation_refusal" JSONB,
+    "confirmation_replayed" BOOLEAN,
     "removal_of_attempt_id" UUID,
     "guard" VARCHAR(8) NOT NULL,
     "release_kind" VARCHAR(10),
@@ -362,7 +373,13 @@ CREATE UNIQUE INDEX "m4a_attempts_run_key" ON "m4a_attempts"("attempt_id", "run_
 CREATE UNIQUE INDEX "m4a_dispatches_outcome_key" ON "m4a_dispatches"("attempt_id", "kind", "at");
 
 -- CreateIndex
+CREATE UNIQUE INDEX "m4a_requests_slot_key" ON "m4a_requests"("run_id", "slot");
+
+-- CreateIndex
 CREATE UNIQUE INDEX "m4a_observations_attempt_key" ON "m4a_observations"("observation_id", "attempt_id");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "m4a_observations_slot_seq_key" ON "m4a_observations"("target_epoch", "slot", "slot_seq");
 
 -- CreateIndex
 CREATE UNIQUE INDEX "m4a_evidence_resolution_key" ON "m4a_evidence"("evidence_id", "attempt_id", "observation_id");
@@ -479,7 +496,10 @@ ALTER TABLE "m4a_dispatches" ADD CONSTRAINT "m4a_dispatches_request_fkey" FOREIG
 ALTER TABLE "m4a_dispatches" ADD CONSTRAINT "m4a_dispatches_event_fkey" FOREIGN KEY ("run_id", "event_seq") REFERENCES "run_events"("run_id", "seq") ON DELETE RESTRICT ON UPDATE RESTRICT;
 
 -- AddForeignKey
-ALTER TABLE "m4a_observations" ADD CONSTRAINT "m4a_observations_run_id_fkey" FOREIGN KEY ("run_id") REFERENCES "m4a_requests"("run_id") ON DELETE RESTRICT ON UPDATE RESTRICT;
+ALTER TABLE "m4a_observations" ADD CONSTRAINT "m4a_observations_request_fkey" FOREIGN KEY ("run_id", "slot") REFERENCES "m4a_requests"("run_id", "slot") ON DELETE RESTRICT ON UPDATE RESTRICT;
+
+-- AddForeignKey
+ALTER TABLE "m4a_observations" ADD CONSTRAINT "m4a_observations_previous_fkey" FOREIGN KEY ("target_epoch", "slot", "previous_slot_seq") REFERENCES "m4a_observations"("target_epoch", "slot", "slot_seq") ON DELETE RESTRICT ON UPDATE RESTRICT;
 
 -- AddForeignKey
 ALTER TABLE "m4a_observations" ADD CONSTRAINT "m4a_observations_attempt_fkey" FOREIGN KEY ("attempt_id", "run_id") REFERENCES "m4a_attempts"("attempt_id", "run_id") ON DELETE RESTRICT ON UPDATE RESTRICT;
@@ -504,6 +524,9 @@ ALTER TABLE "m4a_outcomes" ADD CONSTRAINT "m4a_outcomes_observation_fkey" FOREIG
 
 -- AddForeignKey
 ALTER TABLE "m4a_outcomes" ADD CONSTRAINT "m4a_outcomes_confirmation_fkey" FOREIGN KEY ("attempt_id", "run_id", "confirmation_envelope_hash") REFERENCES "m4a_requests"("attempt_id", "run_id", "envelope_hash") ON DELETE RESTRICT ON UPDATE RESTRICT;
+
+-- AddForeignKey
+ALTER TABLE "m4a_outcomes" ADD CONSTRAINT "m4a_outcomes_terminal_fkey" FOREIGN KEY ("attempt_id", "run_id", "terminal_envelope_hash") REFERENCES "m4a_requests"("attempt_id", "run_id", "envelope_hash") ON DELETE RESTRICT ON UPDATE RESTRICT;
 
 -- AddForeignKey
 ALTER TABLE "m4a_outcomes" ADD CONSTRAINT "m4a_outcomes_removal_fkey" FOREIGN KEY ("attempt_id", "removal_of_attempt_id") REFERENCES "m4a_requests"("attempt_id", "rollback_of_attempt_id") ON DELETE RESTRICT ON UPDATE RESTRICT;
@@ -639,6 +662,12 @@ ALTER TABLE "m4a_observations" ADD CONSTRAINT "m4a_observations_check" CHECK (
     AND "access_revision" > 0
     AND "destination_revision" > 0
 );
+-- The observations of one physical slot, in any run, form a chain without gaps: the n-th names the (n-1)-th, so two
+-- writers that number at the same time meet at the unique (epoch, slot, number), and a later look always has a higher one.
+ALTER TABLE "m4a_observations" ADD CONSTRAINT "m4a_observations_slot_seq_check" CHECK (
+    ("slot_seq" = 1 AND "previous_slot_seq" IS NULL)
+    OR ("slot_seq" > 1 AND "previous_slot_seq" IS NOT NULL AND "previous_slot_seq" = "slot_seq" - 1)
+);
 ALTER TABLE "m4a_evidence" ADD CONSTRAINT "m4a_evidence_check" CHECK (
     "sender_accounted" AND "queued_delivery_accounted" AND "receiver_accounted" AND "no_effect_proven"
     AND "no_remaining_writer_proven" AND "slot_ownership_confirmed" AND "slot_revision_confirmed"
@@ -651,8 +680,10 @@ ALTER TABLE "m4a_outcomes" ADD CONSTRAINT "m4a_outcomes_outcome_check" CHECK (
     AND ("outcome" = 'lost') = ("uncertainty" IS NOT NULL)
     AND ("uncertainty" IS NULL OR "uncertainty" IN ('send', 'admission', 'effect', 'writer_termination'))
     AND ("outcome" = 'rollback_partial') = ("open_slot_absent" OR "open_unrelated_entries" OR "open_guard_retained")
-    AND ("outcome" IN ('succeeded', 'rolled_back') OR "failure" IS NOT DISTINCT FROM 'terminal_accounted')
-        = ("verified_by_observation_id" IS NOT NULL)
+    -- No answer of the current receiver port proves an accounted end of an admitted operation (ADR 0057, "What a
+    -- receiver answer proves"): the list of the contract names it, the table holds none.
+    AND "failure" IS DISTINCT FROM 'terminal_accounted'
+    AND ("outcome" IN ('succeeded', 'rolled_back')) = ("verified_by_observation_id" IS NOT NULL)
     AND ("outcome" IN ('rolled_back', 'rollback_partial')) = ("removal_of_attempt_id" IS NOT NULL)
 );
 -- Every outcome follows the claim or the abandonment of its send (the key above names it); only a claim can be followed
@@ -666,19 +697,85 @@ ALTER TABLE "m4a_outcomes" ADD CONSTRAINT "m4a_outcomes_send_check" CHECK (
     AND "resolved_at" >= "dispatch_at"
     AND ("admitted_at" IS NULL) = ("admission_receiver_seq" IS NULL)
     AND ("admission_receiver_seq" IS NULL OR "admission_receiver_seq" > 0)
-    AND ("admitted_at" IS NULL OR "dispatch_kind" = 'claimed')
-    AND ("outcome" NOT IN ('succeeded', 'rolled_back') OR "admitted_at" IS NOT NULL)
-    AND ("admitted_at" IS NULL OR ("outcome" <> 'lost' AND "failure" IS DISTINCT FROM 'cancelled_before_send'
-        AND "failure" IS DISTINCT FROM 'definite_rejection'))
+    -- The receiver's terminal answer for this very operation (its record of the admission) is what a success, a
+    -- rollback and a partial rollback stand on, and only they: a refused, cancelled or lost attempt has none.
+    AND ("outcome" IN ('succeeded', 'rolled_back', 'rollback_partial')) = ("admitted_at" IS NOT NULL)
 );
--- A failure after a claim names the receiver's confirmation of no effect, after the admission when there was one.
+-- The terminal answer is kept as its port gave it, bound as a refusal is: to this attempt (the key of the row), to the
+-- envelope of its request (a key to it) and to the effect of its direction, a create's for an apply and a remove's for a
+-- rollback. The admission of another operation, the create a remove undoes say, cannot stand for this one's.
+ALTER TABLE "m4a_outcomes" ADD CONSTRAINT "m4a_outcomes_terminal_check" CHECK (
+    (("admitted_at" IS NULL) = ("terminal_envelope_hash" IS NULL))
+    AND (("admitted_at" IS NULL) = ("terminal_effect" IS NULL))
+    AND (("admitted_at" IS NULL) = ("terminal_replayed" IS NULL))
+    AND ("terminal_effect" IS NULL
+        OR ("direction" = 'apply' AND "terminal_effect" = 'created')
+        OR ("direction" = 'rollback' AND "terminal_effect" = 'removed'))
+);
+-- A failure after a claim names the receiver's recorded refusal (the `refused` answer of its port, with its place in the
+-- receiver order: an unrecorded one confirms nothing). What it proves is that the attempt was not admitted, so it
+-- confirms a definite rejection and nothing else, and never comes with an admission (ADR 0057, "What a receiver answer
+-- proves"). The refusal is kept as the port gave it, with exactly its fields, as the contract's
+-- `M4aReceiverRefusalSchema` reads it: a cause of the receiver (never one of the sender's own), a code and a reason of
+-- the contract, stale reasons and checks from its closed lists, each named once, and the attempt as a canonical
+-- (lower-case) UUID (M4A_RECEIVER_REFUSAL_CAUSES, M4A_ERROR_CODES, M4A_ERROR_REASON_LIST, M4A_STALE_REASONS,
+-- M4A_POLICY_CHECKS; a test keeps them equal).
 ALTER TABLE "m4a_outcomes" ADD CONSTRAINT "m4a_outcomes_confirmation_check" CHECK (
     (("outcome" = 'failed' AND "dispatch_kind" = 'claimed') = ("confirmation_receiver_seq" IS NOT NULL))
+    AND ("confirmation_receiver_seq" IS NULL
+        OR ("failure" = 'definite_rejection' AND "admitted_at" IS NULL AND "admission_receiver_seq" IS NULL))
     AND (("confirmation_receiver_seq" IS NULL) = ("confirmation_envelope_hash" IS NULL))
-    AND (("confirmation_receiver_seq" IS NULL) = ("confirmation_reported_at" IS NULL))
+    AND (("confirmation_receiver_seq" IS NULL) = ("confirmation_refusal" IS NULL))
+    AND (("confirmation_receiver_seq" IS NULL) = ("confirmation_replayed" IS NULL))
+    AND ("confirmation_refusal" IS NULL OR (
+        jsonb_typeof("confirmation_refusal") = 'object'
+        AND "confirmation_refusal" ?& ARRAY['cause', 'code', 'reason', 'staleReasons', 'checks', 'attemptId']
+        AND ("confirmation_refusal" - ARRAY['cause', 'code', 'reason', 'staleReasons', 'checks', 'attemptId'])
+            = '{}'::jsonb
+        AND jsonb_typeof("confirmation_refusal" -> 'cause') = 'string'
+        AND ("confirmation_refusal" ->> 'cause') IN (
+            'disabled', 'request_invalid', 'other_installation', 'ledger_unusable', 'disarmed', 'helper_unverified',
+            'authority_unavailable', 'approval_consumed', 'slot_quarantined', 'source_unknown', 'source_unresolved',
+            'source_removed', 'access_not_current', 'policy')
+        AND jsonb_typeof("confirmation_refusal" -> 'code') = 'string'
+        AND ("confirmation_refusal" ->> 'code') IN (
+            'm4a_disabled', 'm4a_disarmed', 'm4a_unsupported_action', 'm4a_approval_stale', 'm4a_decision_conflict',
+            'm4a_idempotency_mismatch', 'm4a_slot_blocked', 'm4a_guard_held', 'm4a_commit_unknown',
+            'm4a_admission_refused', 'm4a_rollback_unavailable', 'm4a_resolution_refused')
+        AND (jsonb_typeof("confirmation_refusal" -> 'reason') = 'null'
+            OR (jsonb_typeof("confirmation_refusal" -> 'reason') = 'string'
+                AND ("confirmation_refusal" ->> 'reason') IN (
+                    'build_disabled', 'disarm_confirmed', 'disarm_unconfirmed', 'entry_present', 'entry_unexpected',
+                    'window_closed', 'approval_too_old', 'evidence_expired', 'authority_unavailable',
+                    'ledger_unavailable', 'epoch_unknown', 'generation_stale', 'source_not_succeeded',
+                    'already_rolled_back', 'source_unresolved', 'attempt_not_lost', 'already_resolved',
+                    'evidence_insufficient', 'evidence_stale')))
+        AND (jsonb_typeof("confirmation_refusal" -> 'attemptId') = 'null'
+            OR (jsonb_typeof("confirmation_refusal" -> 'attemptId') = 'string'
+                AND ("confirmation_refusal" ->> 'attemptId')
+                    ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'))
+        -- Each name once: no quoted name of the array comes back later in it (the names are of the closed lists,
+        -- lower-case letters and underscores, so a quote always starts or ends one).
+        AND ("confirmation_refusal" -> 'staleReasons')::text !~ '("[a-z_]+"), (.*, )?\1[],]'
+        AND ("confirmation_refusal" -> 'checks')::text !~ '("[a-z_]+"), (.*, )?\1[],]'
+        AND jsonb_typeof("confirmation_refusal" -> 'staleReasons') = 'array'
+        AND ("confirmation_refusal" -> 'staleReasons') <@ '[
+            "plan_changed", "envelope_changed", "target_epoch_changed", "admission_generation_changed",
+            "lab_set_changed", "host_pin_changed", "access_revision_changed", "destination_revision_changed",
+            "helper_digest_changed", "policy_version_changed", "approval_age_exceeded", "window_closed",
+            "evidence_expired"]'::jsonb
+        AND jsonb_typeof("confirmation_refusal" -> 'checks') = 'array'
+        AND ("confirmation_refusal" -> 'checks') <@ '[
+            "build_disabled", "mode_mismatch", "plan_invalid", "binding_invalid", "action_not_in_catalogue",
+            "risk_not_high", "inverse_missing", "post_check_missing", "exclusions_missing", "lab_set_changed",
+            "lab_member_missing", "lab_member_mismatch", "lab_identity_unverified", "lab_tag_missing",
+            "lab_scope_incomplete", "approval_required", "approval_missing", "approval_rejected",
+            "approval_for_other_plan", "approval_for_other_envelope", "approver_not_interactive_owner",
+            "step_up_missing", "self_approval_unconfirmed", "approval_revoked", "approval_not_yet_decided",
+            "revision_changed", "generation_stale", "clock_unbounded", "window_not_open", "window_closed",
+            "approval_too_old", "evidence_expired", "preimage_missing", "preimage_unknown", "entry_present",
+            "expected_entry_missing", "entry_not_owned", "guard_held", "guard_not_reserved", "guard_unknown"]'::jsonb))
     AND ("confirmation_receiver_seq" IS NULL OR "confirmation_receiver_seq" > 0)
-    AND ("confirmation_receiver_seq" IS NULL OR "admission_receiver_seq" IS NULL
-        OR "confirmation_receiver_seq" > "admission_receiver_seq")
 );
 ALTER TABLE "m4a_outcomes" ADD CONSTRAINT "m4a_outcomes_guard_check" CHECK (
     "guard" IN ('released', 'retained')
@@ -738,6 +835,11 @@ CREATE TRIGGER "m4a_guard_releases_no_truncate" BEFORE TRUNCATE ON "m4a_guard_re
 -- record (never through the search path, where a temporary table could stand in for it). An event written inside a
 -- subtransaction (a savepoint) is refused too: its xmin is not the top-level transaction (fail closed). The refusal is
 -- SQLSTATE 23000, distinct from the CHECKs (23514), the keys (23503, 23505) and the append-only walls (P0001).
+-- Known limit (open, ADR 0057 slice 3): the comparison is of 32-bit transaction IDs (`xmin` has no epoch), so an event
+-- written 2^32 transactions earlier with the same low bits, naming this very object, with this sequence number, would
+-- pass. The binding attests that this transaction wrote a success event for this object, not that the event is true (a
+-- writer with the runtime's INSERT on `audit_events` can write a fresh one anyway). A full `xid8` stamp would need a
+-- column and a trigger on the shared audit chain, which this migration does not change.
 CREATE FUNCTION "m4a_records_audit_bound"() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
@@ -747,7 +849,10 @@ DECLARE
 BEGIN
     CASE TG_TABLE_NAME
         WHEN 'm4a_requests' THEN expected_type := 'm4a_request'; expected_id := NEW.run_id::text;
-        WHEN 'm4a_decisions' THEN expected_type := 'm4a_decision'; expected_id := NEW.approval_id::text;
+        -- An approval and a rejection are objects of their own type: a decision cannot borrow the audit of the other.
+        WHEN 'm4a_decisions' THEN
+            expected_type := CASE NEW.decision WHEN 'approved' THEN 'm4a_approval' ELSE 'm4a_rejection' END;
+            expected_id := NEW.approval_id::text;
         WHEN 'm4a_revocations' THEN expected_type := 'm4a_revocation'; expected_id := NEW.approval_id::text;
         WHEN 'm4a_revocation_effects' THEN expected_type := 'm4a_revocation_effect'; expected_id := NEW.approval_id::text;
         WHEN 'm4a_attempts' THEN expected_type := 'm4a_attempt'; expected_id := NEW.attempt_id::text;

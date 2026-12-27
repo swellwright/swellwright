@@ -1,14 +1,17 @@
 // The M4a store in memory: the rules of `operations.ts` over maps. One write at a time (a queue), on a staged copy that
 // replaces the state only when the whole write went through, so a failure anywhere (the audit included) leaves nothing
 // behind, as a transaction would. The strict audit is part of the staged state too: a write that did not commit has
-// published no audit entry. Records go in and come out as deep copies, so a caller that changes an object it gave or
-// got changes nothing the store holds. It models the store; it is not durable, and a restart of the process forgets it.
+// published no audit entry. Records go in and come out as deep copies, and an input is copied when the store is called
+// (before the write waits its turn), so a caller that changes an object it gave or got changes nothing the store holds or
+// decides on. Time is the store's clock, read by the rules when the write runs. It models the store; it is not durable,
+// and a restart of the process forgets it.
 
 import { NotFoundError, StoreError } from '../store.js';
 import {
   M4aCommitUnknownError,
   type M4aAttemptRecord,
   type M4aAuditFact,
+  type M4aClock,
   type M4aDecisionRecord,
   type M4aDispatchAbandon,
   type M4aDispatchClaim,
@@ -33,6 +36,8 @@ import {
   type NewM4aRevocationEffect,
 } from './records.js';
 import {
+  m4aAssertId,
+  m4aSnapshot,
   recordDecision,
   recordEvidence,
   recordObservation,
@@ -61,6 +66,8 @@ export interface MemoryM4aStoreOptions {
    */
   readonly audit?: (fact: M4aAuditFact) => Promise<void> | void;
   readonly hooks?: M4aStoreHooks;
+  /** The store's trusted clock, in milliseconds; `Date.now` when absent. */
+  readonly clock?: M4aClock;
 }
 
 export interface MemoryRunEvent {
@@ -118,6 +125,10 @@ export async function guardedWrite<T>(
   return result;
 }
 
+/** The physical slot an observation looked at: the installation it saw and the slot of its run. */
+const physicalSlot = (s: State, o: M4aObservationRecord): string | undefined =>
+  s.requests.get(o.runId)?.slot;
+
 export class MemoryM4aStore implements M4aStore {
   private state: State = {
     runs: new Map(),
@@ -132,25 +143,38 @@ export class MemoryM4aStore implements M4aStore {
     audit: [],
   };
   private queue: Promise<unknown> = Promise.resolve();
+  private readonly clock: M4aClock;
 
-  constructor(private readonly options: MemoryM4aStoreOptions = {}) {}
+  constructor(private readonly options: MemoryM4aStoreOptions = {}) {
+    this.clock = options.clock ?? Date.now;
+  }
 
-  /** The run the records belong to, as planned; in the database it is a row of the run store. Nobody holds it yet. */
+  /**
+   * The run the records belong to, as planned; in the database it is a row of the run store. Nobody holds it yet. In
+   * turn with the writes: a write in flight works on its own copy and replaces the state when it commits, so a run added
+   * beside it would be lost.
+   */
   registerRun(
     runId: string,
     binding: { readonly workflowKey: string; readonly planHash: string },
-  ): void {
-    if (!this.state.runs.has(runId)) {
-      this.state.runs.set(runId, []);
-      this.state.rows.set(runId, {
-        workflowKey: binding.workflowKey,
-        planHash: binding.planHash,
-        state: 'awaiting_approval',
-        workerId: null,
-        leaseExpiresAt: null,
-        fence: 0,
-      });
-    }
+  ): Promise<void> {
+    const planned = { workflowKey: binding.workflowKey, planHash: binding.planHash };
+    return this.serial(() => {
+      if (!this.state.runs.has(runId)) {
+        this.state = {
+          ...this.state,
+          runs: new Map(this.state.runs).set(runId, []),
+          rows: new Map(this.state.rows).set(runId, {
+            ...planned,
+            state: 'awaiting_approval',
+            workerId: null,
+            leaseExpiresAt: null,
+            fence: 0,
+          }),
+        };
+      }
+      return Promise.resolve();
+    });
   }
 
   /** What the run store does to the row (a claim, a takeover, a finish), in turn with the writes. */
@@ -158,6 +182,7 @@ export class MemoryM4aStore implements M4aStore {
     runId: string,
     change: Partial<Pick<M4aRunRow, 'state' | 'workerId' | 'leaseExpiresAt' | 'fence'>>,
   ): Promise<void> {
+    const given = clone(change);
     return this.serial(() => {
       const row = this.state.rows.get(runId);
       if (row === undefined) {
@@ -165,7 +190,7 @@ export class MemoryM4aStore implements M4aStore {
       }
       this.state = {
         ...this.state,
-        rows: new Map(this.state.rows).set(runId, { ...row, ...change }),
+        rows: new Map(this.state.rows).set(runId, { ...row, ...given }),
       };
       return Promise.resolve();
     });
@@ -215,7 +240,12 @@ export class MemoryM4aStore implements M4aStore {
     };
     const read = <T>(value: T | undefined): Promise<T | null> =>
       Promise.resolve(value === undefined ? null : clone(value));
+    const ofSlot = (targetEpoch: number, slot: string): M4aObservationRecord[] =>
+      [...s.observations.values()].filter(
+        (o) => o.targetEpoch === targetEpoch && physicalSlot(s, o) === slot,
+      );
     return {
+      now: () => this.clock(),
       lockKey: () => Promise.resolve(),
       lockRun: (runId) =>
         s.runs.has(runId)
@@ -227,6 +257,8 @@ export class MemoryM4aStore implements M4aStore {
       request: (runId) => read(s.requests.get(runId)),
       requestByAttempt: (attemptId) =>
         read([...s.requests.values()].find((r) => r.attemptId === attemptId)),
+      requestByApproval: (approvalId) =>
+        read([...s.requests.values()].find((r) => r.approvalId === approvalId)),
       rollbacksOf: (source) =>
         Promise.resolve(
           clone(
@@ -248,22 +280,21 @@ export class MemoryM4aStore implements M4aStore {
               .sort((a, b) => a.eventSeq - b.eventSeq),
           ),
         ),
-      newerObservation: (observation) =>
+      lastSlotSeq: (targetEpoch, slot) =>
+        Promise.resolve(Math.max(0, ...ofSlot(targetEpoch, slot).map((o) => o.slotSeq))),
+      newerObservation: (observation, slot) =>
         Promise.resolve(
-          [...s.observations.values()].some(
+          ofSlot(observation.targetEpoch, slot).some(
             (o) =>
               o.observationId !== observation.observationId &&
-              ((o.runId === observation.runId &&
-                o.attemptId === observation.attemptId &&
-                o.eventSeq > observation.eventSeq) ||
-                (o.targetAlias === observation.targetAlias &&
-                  o.targetEpoch === observation.targetEpoch &&
-                  o.observedAt > observation.observedAt)),
+              (o.slotSeq > observation.slotSeq || o.observedAt >= observation.observedAt),
           ),
         ),
       evidence: (id) => read(s.evidence.get(id)),
       evidenceUsed: (id) =>
         Promise.resolve([...s.attempts.values()].some((a) => a.resolution?.evidenceId === id)),
+      resolutionTaken: (id) =>
+        Promise.resolve([...s.attempts.values()].some((a) => a.resolution?.resolutionId === id)),
       emit: (runId, at, type, data) => {
         const events = s.runs.get(runId);
         if (events === undefined) {
@@ -329,7 +360,10 @@ export class MemoryM4aStore implements M4aStore {
     };
   }
 
-  recordRequest(input: NewM4aRequest): Promise<M4aWrite<M4aRequestRecord>> {
+  // Every write copies its input here, when it is called, before it waits for its turn in the queue.
+
+  recordRequest(given: NewM4aRequest): Promise<M4aWrite<M4aRequestRecord>> {
+    const input = m4aSnapshot(given);
     return this.write(
       'recordRequest',
       { runId: input.plan.binding.runId, attemptId: input.plan.binding.attemptId },
@@ -337,46 +371,57 @@ export class MemoryM4aStore implements M4aStore {
     );
   }
 
-  recordDecision(input: NewM4aDecision): Promise<M4aWrite<M4aDecisionRecord>> {
+  recordDecision(given: NewM4aDecision): Promise<M4aWrite<M4aDecisionRecord>> {
+    const input = m4aSnapshot(given);
     return this.write('recordDecision', { runId: input.runId, attemptId: null }, (u) =>
       recordDecision(u, input),
     );
   }
 
-  requestRevocation(input: NewM4aRevocation): Promise<M4aWrite<M4aRevocationRecord>> {
+  requestRevocation(given: NewM4aRevocation): Promise<M4aWrite<M4aRevocationRecord>> {
+    const input = m4aSnapshot(given);
     return this.write('requestRevocation', { runId: input.runId, attemptId: null }, (u) =>
       requestRevocation(u, input),
     );
   }
 
-  recordRevocationEffect(input: NewM4aRevocationEffect): Promise<M4aWrite<M4aRevocationRecord>> {
+  recordRevocationEffect(given: NewM4aRevocationEffect): Promise<M4aWrite<M4aRevocationRecord>> {
+    const input = m4aSnapshot(given);
     return this.write('recordRevocationEffect', { runId: null, attemptId: null }, (u) =>
       recordRevocationEffect(u, input),
     );
   }
 
-  reserve(input: NewM4aReservation): Promise<M4aWrite<M4aAttemptRecord>> {
+  reserve(given: NewM4aReservation): Promise<M4aWrite<M4aAttemptRecord>> {
+    const input = m4aSnapshot(given);
     const attemptId = this.state.requests.get(input.runId)?.attemptId ?? null;
     return this.write('reserve', { runId: input.runId, attemptId }, (u) => reserve(u, input));
   }
 
   // A staged transition becomes `claimed` or `abandoned` only here, once `write` has replaced the state with the
   // staged one (its commit) and the answer is on its way.
-  async claimDispatch(input: M4aDispatchClaimRequest): Promise<M4aDispatchClaim> {
+  async claimDispatch(given: M4aDispatchClaimRequest): Promise<M4aDispatchClaim> {
+    const input = m4aSnapshot(given);
     const ids = { runId: input.runId, attemptId: input.attemptId };
     const stage = await this.write('claimDispatch', ids, (u) => stageDispatch(u, input, 'claimed'));
     return { kind: stage === 'staged' ? 'claimed' : stage };
   }
 
-  async abandonDispatch(input: M4aDispatchClaimRequest): Promise<M4aDispatchAbandon> {
+  async abandonDispatch(given: M4aDispatchClaimRequest): Promise<M4aDispatchAbandon> {
+    const input = m4aSnapshot(given);
     const ids = { runId: input.runId, attemptId: input.attemptId };
     const stage = await this.write('abandonDispatch', ids, (u) =>
       stageDispatch(u, input, 'abandoned'),
     );
+    if (stage === 'approval_unusable') {
+      // Never: giving a send up needs no usable approval.
+      throw new Error('An abandonment does not depend on the approval.');
+    }
     return { kind: stage === 'staged' ? 'abandoned' : stage };
   }
 
-  recordObservation(input: NewM4aObservation): Promise<M4aWrite<M4aObservationRecord>> {
+  recordObservation(given: NewM4aObservation): Promise<M4aWrite<M4aObservationRecord>> {
+    const input = m4aSnapshot(given);
     return this.write(
       'recordObservation',
       { runId: input.runId, attemptId: input.attemptId },
@@ -384,19 +429,22 @@ export class MemoryM4aStore implements M4aStore {
     );
   }
 
-  recordEvidence(input: NewM4aEvidence): Promise<M4aWrite<M4aEvidenceRecord>> {
+  recordEvidence(given: NewM4aEvidence): Promise<M4aWrite<M4aEvidenceRecord>> {
+    const input = m4aSnapshot(given);
     return this.write('recordEvidence', { runId: null, attemptId: input.attemptId }, (u) =>
       recordEvidence(u, input),
     );
   }
 
-  recordOutcome(input: NewM4aOutcome): Promise<M4aWrite<M4aAttemptRecord>> {
+  recordOutcome(given: NewM4aOutcome): Promise<M4aWrite<M4aAttemptRecord>> {
+    const input = m4aSnapshot(given);
     return this.write('recordOutcome', { runId: null, attemptId: input.attemptId }, (u) =>
       recordOutcome(u, input),
     );
   }
 
-  resolveNoEffect(input: NewM4aResolution): Promise<M4aWrite<M4aAttemptRecord>> {
+  resolveNoEffect(given: NewM4aResolution): Promise<M4aWrite<M4aAttemptRecord>> {
+    const input = m4aSnapshot(given);
     return this.write(
       'resolveNoEffect',
       { runId: input.runId, attemptId: input.request.attemptId },
@@ -404,41 +452,62 @@ export class MemoryM4aStore implements M4aStore {
     );
   }
 
+  // The reads take the canonical form of an identifier only, as the writes do.
+
+  private lookup<T>(id: string, what: string, get: () => T): Promise<T> {
+    try {
+      m4aAssertId(id, what);
+      return Promise.resolve(clone(get()));
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
   getRequest(runId: string): Promise<M4aRequestRecord | null> {
-    return Promise.resolve(clone(this.state.requests.get(runId) ?? null));
+    return this.lookup(runId, 'The run ID', () => this.state.requests.get(runId) ?? null);
   }
 
   findRequest(idempotencyKey: string): Promise<M4aRequestRecord | null> {
-    const owner = this.state.keys.get(idempotencyKey);
-    return Promise.resolve(
-      owner?.kind === 'request' ? clone(this.state.requests.get(owner.runId) ?? null) : null,
-    );
+    return this.lookup(idempotencyKey, 'The idempotency key', () => {
+      const owner = this.state.keys.get(idempotencyKey);
+      return owner?.kind === 'request' ? (this.state.requests.get(owner.runId) ?? null) : null;
+    });
   }
 
   getDecision(runId: string): Promise<M4aDecisionRecord | null> {
-    return Promise.resolve(clone(this.state.decisions.get(runId) ?? null));
+    return this.lookup(runId, 'The run ID', () => this.state.decisions.get(runId) ?? null);
   }
 
   getRevocation(approvalId: string): Promise<M4aRevocationRecord | null> {
-    return Promise.resolve(clone(this.state.revocations.get(approvalId) ?? null));
+    return this.lookup(
+      approvalId,
+      'The approval ID',
+      () => this.state.revocations.get(approvalId) ?? null,
+    );
   }
 
   getAttempt(attemptId: string): Promise<M4aAttemptRecord | null> {
-    return Promise.resolve(clone(this.state.attempts.get(attemptId) ?? null));
+    return this.lookup(
+      attemptId,
+      'The attempt ID',
+      () => this.state.attempts.get(attemptId) ?? null,
+    );
   }
 
   listObservations(runId: string): Promise<readonly M4aObservationRecord[]> {
-    return Promise.resolve(
-      clone(
-        [...this.state.observations.values()]
-          .filter((o) => o.runId === runId)
-          .sort((a, b) => a.eventSeq - b.eventSeq),
-      ),
+    return this.lookup(runId, 'The run ID', () =>
+      [...this.state.observations.values()]
+        .filter((o) => o.runId === runId)
+        .sort((a, b) => a.eventSeq - b.eventSeq),
     );
   }
 
   getEvidence(evidenceId: string): Promise<M4aEvidenceRecord | null> {
-    return Promise.resolve(clone(this.state.evidence.get(evidenceId) ?? null));
+    return this.lookup(
+      evidenceId,
+      'The evidence ID',
+      () => this.state.evidence.get(evidenceId) ?? null,
+    );
   }
 
   slotHead(targetEpoch: number, slot: string): Promise<M4aSlotHead | null> {

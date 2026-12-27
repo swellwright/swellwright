@@ -82,7 +82,8 @@ const Uuid = z.uuid();
  * authority) or from the record of the store (`...EventSeq`, the number of the event in the run), never from a timestamp,
  * and equal timestamps order nothing.
  */
-const Instant = z.iso.datetime();
+// Not finer than a millisecond: the store keeps instants in milliseconds, so the port refuses what the store would refuse.
+const Instant = z.iso.datetime().regex(/^[^.]*(\.\d{1,3})?Z$/);
 const Revision = DestinationRevisionSchema;
 const PositiveInt = z.number().int().min(1).max(2_147_483_647);
 const Seq = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -695,12 +696,16 @@ export const M4aAdmissionSchema = z
   .meta({
     id: 'M4aAdmission',
     description:
-      "The receiver's record that it admitted the one bounded operation (ADR 0057, late dispatch). A send that was merely possible is not an admission, and a successful result needs one.",
+      "The receiver's record that it admitted the one bounded operation (ADR 0057, late dispatch), from its terminal answer for this attempt, envelope and effect. A send that was merely possible is not an admission, and a result that ran (a success, a rollback, a partial rollback) needs one.",
   });
 export type M4aAdmission = z.infer<typeof M4aAdmissionSchema>;
 
-/** The results that need the receiver's admission: the operation happened, so the receiver let it. */
-const ADMITTED_OUTCOMES: readonly M4aOutcome[] = ['succeeded', 'rolled_back'];
+/**
+ * The results that stand on the receiver's terminal answer for this very operation, its record of the admission (ADR
+ * 0057, "What a receiver answer proves"): the operation ran, so the receiver let it. A partial rollback is one of them:
+ * a remove with no such answer may never have run, and is `lost`.
+ */
+const ADMITTED_OUTCOMES: readonly M4aOutcome[] = ['succeeded', 'rolled_back', 'rollback_partial'];
 /** The outcomes that can only follow a send that was possible. */
 const SEND_OUTCOMES: readonly M4aOutcome[] = [
   'succeeded',
@@ -727,7 +732,7 @@ export const M4aAttemptViewSchema = z
       .max(M4A_UNVERIFIED.length)
       .describe('Not empty exactly when the outcome is `rollback_partial`.'),
     verifiedByObservationId: Uuid.nullable().describe(
-      'The fresh observation that verified a `succeeded` or `rolled_back` outcome.',
+      'The fresh observation that verified a `succeeded` or `rolled_back` outcome, or that showed no effect for a `terminal_accounted` failure.',
     ),
     guard: M4aGuardSchema,
     reservedAt: Instant,
@@ -735,7 +740,7 @@ export const M4aAttemptViewSchema = z
       'When a send first became possible; null if it never did.',
     ),
     admission: M4aAdmissionSchema.nullable().describe(
-      'The receiver record of the admission; null when none is known, which is always the case for an uncertain outcome.',
+      'The receiver record of the admission, from its terminal answer for this attempt, envelope and effect: set for `succeeded`, `rolled_back` and `rollback_partial`, and null for a refused, cancelled, lost or unresolved attempt.',
     ),
     resolvedAt: Instant.nullable(),
   })
@@ -796,7 +801,20 @@ export const M4aAttemptViewSchema = z
       issue('admission', 'Nothing was admitted that could not be sent.');
     }
     if (outcome !== null && ADMITTED_OUTCOMES.includes(outcome) && attempt.admission === null) {
-      issue('admission', 'A successful result needs the receiver record of the admission.');
+      issue(
+        'admission',
+        'A result that ran needs the receiver record of its admission, from its terminal answer.',
+      );
+    }
+    // A refused, cancelled, lost or unresolved attempt was not admitted as far as anyone knows: a refusal proves that it
+    // was not, and an uncertain outcome has no answer to show. (An accounted end, which the current port cannot prove,
+    // would stand on a terminal answer too.)
+    if (
+      attempt.admission !== null &&
+      !(outcome !== null && ADMITTED_OUTCOMES.includes(outcome)) &&
+      attempt.failure !== 'terminal_accounted'
+    ) {
+      issue('admission', 'Only a result that ran shows an admission.');
     }
     // The guard is released with, or after, the outcome; a later release is a separate record, and the view only dates it.
     if (
@@ -832,9 +850,11 @@ export const M4aAttemptViewSchema = z
         'This outcome needs the fresh observation that verified it.',
       );
     }
+    // A failure accounted for at its end names the observation that showed no effect (the store needs one for it).
     if (
       outcome !== 'succeeded' &&
       outcome !== 'rolled_back' &&
+      attempt.failure !== 'terminal_accounted' &&
       attempt.verifiedByObservationId !== null
     ) {
       issue('verifiedByObservationId', 'Only a verified outcome names an observation.');
@@ -1690,3 +1710,120 @@ export const M4aErrorSchema = z
     description: 'The `ApiError` envelope with an M4a code and its closed details.',
   });
 export type M4aError = z.infer<typeof M4aErrorSchema>;
+
+// ---------------------------------------------------------------------------------------------------------------
+// The closed lists of a refusal (ADR 0057, "Receiver contract"). They live here, with the error codes they come with,
+// because a refusal is more than the receiver's answer: the store keeps it as the confirmation of no effect, so the
+// policy, the receiver port and the store must check one and the same list.
+
+/** Every check the admission policy of M4a makes, by name, so a test, an audit entry or a refusal can say which refused. */
+export const M4A_POLICY_CHECKS = [
+  'build_disabled',
+  'mode_mismatch',
+  'plan_invalid',
+  'binding_invalid',
+  'action_not_in_catalogue',
+  'risk_not_high',
+  'inverse_missing',
+  'post_check_missing',
+  'exclusions_missing',
+  'lab_set_changed',
+  'lab_member_missing',
+  'lab_member_mismatch',
+  'lab_identity_unverified',
+  'lab_tag_missing',
+  'lab_scope_incomplete',
+  'approval_required',
+  'approval_missing',
+  'approval_rejected',
+  'approval_for_other_plan',
+  'approval_for_other_envelope',
+  'approver_not_interactive_owner',
+  'step_up_missing',
+  'self_approval_unconfirmed',
+  'approval_revoked',
+  'approval_not_yet_decided',
+  'revision_changed',
+  'generation_stale',
+  'clock_unbounded',
+  'window_not_open',
+  'window_closed',
+  'approval_too_old',
+  'evidence_expired',
+  'preimage_missing',
+  'preimage_unknown',
+  'entry_present',
+  'expected_entry_missing',
+  'entry_not_owned',
+  'guard_held',
+  'guard_not_reserved',
+  'guard_unknown',
+] as const;
+
+/** The causes for which the receiver refuses an attempt (or, for an observation, a look). */
+export const M4A_RECEIVER_REFUSAL_CAUSES = [
+  'disabled',
+  'request_invalid',
+  'other_installation',
+  'ledger_unusable',
+  'disarmed',
+  'helper_unverified',
+  'authority_unavailable',
+  'approval_consumed',
+  'slot_quarantined',
+  'source_unknown',
+  'source_unresolved',
+  'source_removed',
+  'access_not_current',
+  'policy',
+] as const;
+
+/** The causes that are the sender's: a sender's refusal is never the receiver's word about a claimed attempt. */
+export const M4A_SENDER_REFUSAL_CAUSES = [
+  'not_reserved',
+  'binding_mismatch',
+  'sender_policy',
+] as const;
+
+/** Every cause of a refusal: the receiver's first, then the sender's. */
+export const M4A_REFUSAL_CAUSES = [
+  ...M4A_RECEIVER_REFUSAL_CAUSES,
+  ...M4A_SENDER_REFUSAL_CAUSES,
+] as const;
+
+/** An identifier in its one canonical form: a UUID in lower case, as the store and the database keep it. */
+const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+const distinct = (items: readonly unknown[]): boolean => new Set(items).size === items.length;
+
+const refusalOf = <const C extends readonly [string, ...string[]]>(causes: C) =>
+  z.strictObject({
+    cause: z.enum(causes),
+    /** The error of the contract a client is shown for it, with the reason its code may carry. */
+    code: M4aErrorCodeSchema,
+    reason: M4aErrorReasonSchema.nullable(),
+    staleReasons: z
+      .array(M4aStaleReasonSchema)
+      .max(M4A_STALE_REASONS.length)
+      .refine(distinct, 'Each stale reason is named once.'),
+    /** For a refusal of the policy, the checks that refused, each named once. */
+    checks: z
+      .array(z.enum(M4A_POLICY_CHECKS))
+      .max(M4A_POLICY_CHECKS.length)
+      .refine(distinct, 'Each check is named once.'),
+    /** The attempt to look up, for a code that names one (an unresolved attempt that holds the slot). */
+    attemptId: z.string().regex(CANONICAL_UUID, 'Use the canonical lower-case UUID.').nullable(),
+  });
+
+/**
+ * A refusal, by the side that refused: every field a number, a flag, an identifier or a member of a closed list. The one
+ * schema of the policy, the receiver port, the steps and the store (ADR 0057, "What a receiver answer proves").
+ */
+export const M4aRefusalSchema = refusalOf(M4A_REFUSAL_CAUSES);
+export type M4aRefusal = z.infer<typeof M4aRefusalSchema>;
+
+/**
+ * A refusal the receiver gives for an attempt: one of its own causes, never the sender's. Only such a refusal, recorded
+ * in the receiver order, proves that the attempt was not admitted.
+ */
+export const M4aReceiverRefusalSchema = refusalOf(M4A_RECEIVER_REFUSAL_CAUSES);
+export type M4aReceiverRefusal = z.infer<typeof M4aReceiverRefusalSchema>;

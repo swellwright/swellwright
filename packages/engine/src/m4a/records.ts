@@ -10,24 +10,32 @@
 // The guard is released only by an outcome that may release it, or by that resolution, in the same transaction and with
 // strict audit. A retry, a takeover, a cancel, a restart or a time never releases it: there is no operation that could.
 //
-// Times are milliseconds on the clock of the control plane, given by the caller like everywhere in the engine, except the
-// two that the receiver stamps on its own clock (`admission.admittedAt`, `effect.effectiveAt`): those are kept and shown,
-// and never compared with a time of the control plane. The receiver order (`receiverSeq`) and the number of the event in
-// the run (`eventSeq`) order across the two sides.
+// Times are milliseconds on the clock of the control plane. A store is given that clock (`M4aClock`, the port the engine
+// takes a clock through) and reads it itself, inside each write after its locks are held: every decision on time (a lease,
+// an approval's deadline, the freshness of an observation) and every time a record keeps is that reading, never a time
+// the caller took before the write waited for its locks. The caller gives only what it observed: when an observation was
+// made (`observedAt`), and the two times the receiver stamps on its own clock (`terminal.admission.admittedAt`, given as
+// its port gives it, and `effect.effectiveAt`), which are kept and shown and never compared with a time of the control
+// plane. The receiver order
+// (`receiverSeq`) and the number of the event in the run (`eventSeq`) order across the two sides.
 
-import type {
-  CreateM4aRunRequest,
-  M4aAction,
-  M4aDecisionRequest,
-  M4aDirection,
-  M4aErrorCode,
-  M4aErrorDetails,
-  M4aFailureKind,
-  M4aOutcome,
-  M4aPlan,
-  M4aUncertainty,
-  M4aUnverified,
-  RequestM4aRollbackRequest,
+import {
+  M4A_SENDER_REFUSAL_CAUSES,
+  type CreateM4aRunRequest,
+  type M4A_POLICY_CHECKS,
+  type M4A_RECEIVER_REFUSAL_CAUSES,
+  type M4aDecisionRequest,
+  type M4aDirection,
+  type M4aErrorCode,
+  type M4aErrorDetails,
+  type M4aErrorReason,
+  type M4aFailureKind,
+  type M4aOutcome,
+  type M4aPlan,
+  type M4aStaleReason,
+  type M4aUncertainty,
+  type M4aUnverified,
+  type RequestM4aRollbackRequest,
 } from '@swellwright/contracts';
 
 import type { JsonValue } from '../plan.js';
@@ -104,6 +112,41 @@ export interface M4aAdmissionRecord {
   readonly receiverSeq: number;
 }
 
+/** The effect a terminal answer of the receiver names: the create's, or the remove's. */
+export const M4A_TERMINAL_EFFECT_FOR_DIRECTION = {
+  apply: 'created',
+  rollback: 'removed',
+} as const satisfies Record<M4aDirection, string>;
+export type M4aTerminalEffect =
+  (typeof M4A_TERMINAL_EFFECT_FOR_DIRECTION)[keyof typeof M4A_TERMINAL_EFFECT_FOR_DIRECTION];
+
+/**
+ * The receiver's answer that it admitted and ran a claimed attempt: exactly the `terminal` answer of the receiver port
+ * (the steps' `M4aDispatchResult`), as it came, with nothing added. It names the attempt, the envelope and the effect it
+ * is the final record of, and the receiver's record of the admission (its own clock, as an instant in UTC with `Z` to the
+ * millisecond, and its place in the receiver order). The store takes it only for this attempt, the envelope of its
+ * request and the effect of its direction (ADR 0057, "What a receiver answer proves"); the admission of another
+ * operation, even of the create a remove undoes, proves nothing about this one.
+ */
+export interface M4aTerminalAnswer {
+  readonly kind: 'terminal';
+  readonly attemptId: string;
+  readonly envelopeHash: string;
+  readonly effect: M4aTerminalEffect;
+  readonly admission: { readonly admittedAt: string; readonly receiverSeq: number };
+  readonly replayed: boolean;
+}
+
+/** A terminal answer the store accepted and keeps: bound to its attempt, with the admission time read as an instant. */
+export interface M4aRecordedTerminal {
+  readonly kind: 'terminal';
+  readonly attemptId: string;
+  readonly envelopeHash: string;
+  readonly effect: M4aTerminalEffect;
+  readonly admission: M4aAdmissionRecord;
+  readonly replayed: boolean;
+}
+
 export interface M4aOutcomeRecord {
   readonly outcome: M4aOutcome;
   readonly failure: M4aFailureKind | null;
@@ -111,10 +154,17 @@ export interface M4aOutcomeRecord {
   /** In the order of `M4A_UNVERIFIED`. */
   readonly unverified: readonly M4aUnverified[];
   readonly dispatchedAt: number | null;
-  readonly admission: M4aAdmissionRecord | null;
+  /**
+   * The receiver's terminal answer for this attempt, its envelope and the effect of its direction, with its record of the
+   * admission; set exactly for `succeeded`, `rolled_back` and `rollback_partial`.
+   */
+  readonly terminal: M4aRecordedTerminal | null;
   readonly verifiedByObservationId: string | null;
-  /** The receiver's word that a claimed attempt ended without effect; set exactly for a failure after a claim. */
-  readonly confirmation: M4aFailureConfirmation | null;
+  /**
+   * The receiver's recorded refusal of a claimed attempt, as its port gave it (its `receiverSeq` is never null here); set
+   * exactly for a failure after a claim.
+   */
+  readonly confirmation: M4aRecordedRefusal | null;
   readonly guard: 'released' | 'retained';
   readonly resolvedAt: number;
   readonly eventSeq: number;
@@ -145,7 +195,7 @@ export interface M4aReleaseRecord {
  */
 export interface M4aDispatchRecord {
   readonly kind: 'claimed' | 'abandoned';
-  /** The control plane's clock. */
+  /** When the store made the transition, on its own clock (not the caller's `at`). */
   readonly at: number;
   /** The fence of the executor's claim on the run that made the transition (ADR 0048). */
   readonly fence: number;
@@ -198,6 +248,12 @@ export interface M4aObservationRecord {
   readonly noLateWriter: 'proven' | 'not_proven';
   readonly ledger: 'consistent' | 'missing' | 'restored' | 'inconsistent' | 'unreadable';
   readonly eventSeq: number;
+  /**
+   * The place of the observation among every observation of its physical slot `(targetEpoch, slot of its run)`, in any
+   * run and of any attempt or none, from 1 and without gaps: assigned by the store under the lock of the slot, so a
+   * later look at the slot always has a higher number, whatever the clocks say. What a newer one refutes is decided by it.
+   */
+  readonly slotSeq: number;
 }
 
 export interface M4aEvidenceRecord {
@@ -223,7 +279,12 @@ export interface M4aWrite<T> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// What a caller gives.
+// What a caller gives. No input carries a time of the control plane: the store reads its own clock after its locks.
+// Every input is copied when the store is called, so what the caller changes afterwards, while the write waits, is not
+// what the store decides on or records.
+
+/** The clock of the control plane, in milliseconds (the same port as the engine's worker clock). */
+export type M4aClock = () => number;
 
 export interface NewM4aRequest {
   /** The client's request: a create, or a rollback that names the attempt to undo. */
@@ -232,7 +293,6 @@ export interface NewM4aRequest {
   readonly plan: M4aPlan;
   readonly approvalId: string;
   readonly requestedBy: M4aActorRef | null;
-  readonly now: number;
 }
 
 export interface NewM4aDecision {
@@ -241,34 +301,32 @@ export interface NewM4aDecision {
   readonly actor: M4aActorRef;
   /** Whether a fresh step-up was verified on the session; an approval needs one. */
   readonly stepUp: boolean;
-  readonly now: number;
 }
 
 export interface NewM4aRevocation {
   readonly runId: string;
   readonly request: Extract<M4aDecisionRequest, { decision: 'revoke' }>;
   readonly actor: M4aActorRef;
-  readonly now: number;
 }
 
 export interface NewM4aRevocationEffect {
   readonly approvalId: string;
   readonly receiverSeq: number;
+  /** The receiver's clock. */
   readonly effectiveAt: number;
-  readonly now: number;
 }
 
 export interface NewM4aReservation {
   readonly runId: string;
   readonly actor: M4aActorRef | null;
-  readonly now: number;
 }
 
 /**
  * What an executor gives to claim or abandon the send of an attempt. The identifiers are lower-case canonical UUIDs, the
  * envelope hash 64 lower-case hex digits, the fence that of its claim on the run, and `at` an instant in UTC with `Z`
- * (at most milliseconds) on the clock of the control plane. Anything else is refused (`InvalidDataError`) before anything
- * is read or written.
+ * (at most milliseconds): when the executor made the call. Anything else is refused (`InvalidDataError`) before anything
+ * is read or written. `at` is checked for its form and nothing else: the lease, the approval's deadline and the time the
+ * transition records are the store's own clock, read after the locks (the call may have waited for them past either).
  */
 export interface M4aDispatchClaimRequest {
   readonly runId: string;
@@ -284,16 +342,24 @@ export interface M4aDispatchClaimRequest {
  *   - `claimed`: this call made the transition from reserved to dispatched; the caller sends exactly once. Of any number
  *     of calls for one attempt, concurrent or later, exactly one ever gets it.
  *   - `not_owner`: the attempt was reserved for this run, but the transition was made already (claimed or abandoned), or
- *     the run is not held now by an executor of the attempt's direction with this fence and a lease that runs at `at`,
- *     or the envelope or the holder of the guard is not this one. Nothing was written; the caller neither sends nor
- *     records an outcome.
+ *     the run is not held now (on the store's clock) by an executor of the attempt's direction with this fence and a
+ *     lease that still runs, or the envelope or the holder of the guard is not this one. Nothing was written; the caller
+ *     neither sends nor records an outcome: the attempt may be another executor's.
+ *   - `approval_unusable`: everything above is this caller's (the attempt is still reserved, for this run, envelope,
+ *     fence and guard), but the approval can no longer be used now, on the store's clock: its deadline passed or a
+ *     revocation took effect. Nothing was written and nothing may be sent. The attempt was never sent, so its owner may
+ *     close it, and only through `abandonDispatch` (which needs no usable approval); an outcome follows only an
+ *     `abandoned` answer, never this one.
  *   - `not_reserved`: the store has, now, no reservation of this attempt for this run. It is not a tombstone and proves
  *     nothing about a send (the IDs may be wrong, or a reservation may still be unknown): treat it as unknown. Only an
  *     `abandoned` answer proves that nothing was or will be sent.
  * A call that throws has an unknown result: nothing is sent, and a later call can claim only if this one did not commit.
  */
 export type M4aDispatchClaim =
-  { readonly kind: 'claimed' } | { readonly kind: 'not_owner' } | { readonly kind: 'not_reserved' };
+  | { readonly kind: 'claimed' }
+  | { readonly kind: 'not_owner' }
+  | { readonly kind: 'approval_unusable' }
+  | { readonly kind: 'not_reserved' };
 
 /**
  * The answer of `abandonDispatch`, under the same rules: `abandoned` means this call ended the attempt's chance to be
@@ -305,7 +371,8 @@ export type M4aDispatchAbandon =
   | { readonly kind: 'not_owner' }
   | { readonly kind: 'not_reserved' };
 
-export type NewM4aObservation = Omit<M4aObservationRecord, 'eventSeq'> & { readonly now: number };
+/** An observation as it was made; `observedAt` is when it was asked for, never after the store records it. */
+export type NewM4aObservation = Omit<M4aObservationRecord, 'eventSeq' | 'slotSeq'>;
 
 /**
  * What the evidence of no effect accounts for: exactly these seven items, each `true` (ADR 0057). Any other key, a
@@ -327,25 +394,49 @@ export interface NewM4aEvidence {
   readonly observationId: string;
   /** Every item must hold for the record to exist: an absent marker alone is not evidence. */
   readonly accounted: M4aEvidenceAccounted;
-  readonly now: number;
 }
 
 /**
- * The receiver's terminal answer for a claimed attempt that failed: it names this attempt, the envelope of its request
- * and the action of its direction, and says the action left no effect. A failure after a claim releases the guard only
- * with it (and `terminal_accounted` also only with a current observation that shows no effect); without it the attempt
- * is `lost` and the guard stays held.
+ * Why the receiver refused, as its port says it: the contract's `M4aReceiverRefusalSchema`, the one schema of the
+ * receiver port, the steps and the store (a cause of the receiver, closed lists, each check and stale reason once, a
+ * canonical attempt ID).
+ */
+export interface M4aReceiverRefusal {
+  readonly cause: (typeof M4A_RECEIVER_REFUSAL_CAUSES)[number];
+  readonly code: M4aErrorCode;
+  readonly reason: M4aErrorReason | null;
+  readonly staleReasons: readonly M4aStaleReason[];
+  readonly checks: readonly (typeof M4A_POLICY_CHECKS)[number][];
+  readonly attemptId: string | null;
+}
+
+/**
+ * The receiver's answer that a claimed attempt was refused: exactly the `refused` answer of the receiver port (the
+ * steps' `M4aDispatchResult`), as it came, with nothing added (no time, no order the receiver did not give). It names
+ * this attempt and the envelope of its request. The store takes it as the confirmation of no effect only when the
+ * receiver recorded the refusal (`receiverSeq` is its place in the receiver order): an unrecorded one (`null`) confirms
+ * nothing to the store, so the attempt is `lost` and its guard stays held. The store stamps when it recorded the outcome
+ * (`resolvedAt`) on its own clock. What a recorded refusal proves is that the attempt was not admitted (ADR 0057, "What
+ * a receiver answer proves"): it confirms a `definite_rejection` after a claim and nothing else, never next to an
+ * admission.
  */
 export interface M4aFailureConfirmation {
+  readonly kind: 'refused';
   readonly attemptId: string;
   readonly envelopeHash: string;
-  readonly action: M4aAction;
-  readonly effect: 'none';
-  /** The place of the answer in the receiver order: after the admission, when there was one. */
-  readonly receiverSeq: number;
-  /** The receiver's clock. */
-  readonly reportedAt: number;
+  readonly refusal: M4aReceiverRefusal;
+  readonly replayed: boolean;
+  readonly receiverSeq: number | null;
 }
+
+/** A confirmation the store accepted and keeps: the receiver recorded it, at this place of its order. */
+export type M4aRecordedRefusal = M4aFailureConfirmation & { readonly receiverSeq: number };
+
+/**
+ * The causes that are the sender's, not the receiver's (the contract's list, the last three of `M4A_REFUSAL_CAUSES`): a
+ * sender's refusal is never the receiver's word about a claimed attempt.
+ */
+export { M4A_SENDER_REFUSAL_CAUSES };
 
 export interface NewM4aOutcome {
   readonly attemptId: string;
@@ -354,23 +445,32 @@ export interface NewM4aOutcome {
   readonly uncertainty: M4aUncertainty | null;
   readonly unverified: readonly M4aUnverified[];
   /**
-   * The current observation that shows the outcome: required for `succeeded`, `rolled_back` and a `terminal_accounted`
-   * failure after a claim; `rollback_partial` needs a current proof among the attempt's observations instead.
+   * The current observation that shows the outcome: required for `succeeded` and `rolled_back`; `rollback_partial` needs
+   * a current proof among the attempt's observations instead. No other outcome names one.
    */
   readonly verifiedByObservationId: string | null;
-  readonly admission: M4aAdmissionRecord | null;
-  /** Exactly for a `failed` outcome after a claim (`definite_rejection` or `terminal_accounted`). */
+  /**
+   * The receiver's `terminal` answer, exactly as its port gave it: its word that this very operation was admitted, ran
+   * and its writer ended. Exactly for `succeeded`, `rolled_back` and `rollback_partial`, and only for this attempt, the
+   * envelope of its request and the effect of its direction (the store checks that binding, as the steps do); any other
+   * answer leaves the attempt lost.
+   */
+  readonly terminal: M4aTerminalAnswer | null;
+  /**
+   * The receiver's recorded refusal, exactly for a `definite_rejection` after a claim (its `receiverSeq` is not null): the
+   * proof that the attempt was not admitted. `terminal_accounted` has no answer of the current port that proves it, so
+   * the store records none (the caller records `lost`, and the guard stays held).
+   */
   readonly confirmation: M4aFailureConfirmation | null;
-  readonly now: number;
 }
 
 export interface NewM4aResolution {
   readonly runId: string;
   readonly request: Extract<M4aDecisionRequest, { decision: 'resolve_no_effect' }>;
+  /** Of this resolution and no other: a second resolution under it is refused. */
   readonly resolutionId: string;
   readonly actor: M4aActorRef;
   readonly stepUp: boolean;
-  readonly now: number;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -395,12 +495,14 @@ export type M4aAuditKind = (typeof M4A_AUDIT_KINDS)[number];
  */
 /**
  * The object the audit event of a record names: the database accepts a record only with an audit event of exactly this
- * object type and ID, with the outcome `success`, written by the same transaction (a trigger of the migration).
+ * object type and ID, with the outcome `success`, written by the same transaction (a trigger of the migration). An
+ * approval and a rejection are objects of their own type, so a decision cannot be bound to the audit of the other kind;
+ * which audit action each becomes is the API's to name (ADR 0057, Delivery), and must say the same kind.
  */
 export const M4A_AUDIT_OBJECT_TYPES = {
   request: 'm4a_request',
-  approve: 'm4a_decision',
-  reject: 'm4a_decision',
+  approve: 'm4a_approval',
+  reject: 'm4a_rejection',
   revoke: 'm4a_revocation',
   revocation_effective: 'm4a_revocation_effect',
   reserve: 'm4a_attempt',
@@ -438,7 +540,8 @@ export type M4aEventType =
  * The store of the M4a records. Every write is one transaction that takes the lock of the run (and of the slot, where the
  * guard is concerned) before it reads, and either writes everything it says (the records, the run event, the strict
  * audit) or nothing. A repeat of a write with the same content returns the record (`replayed`); the same idempotency key
- * with other content is refused. Nothing in it updates or deletes a record.
+ * with other content is refused. Nothing in it updates or deletes a record. A read takes an identifier in its lower-case
+ * canonical form only, as a write does; another spelling is refused (`InvalidDataError`), never folded.
  */
 export interface M4aStore {
   recordRequest(input: NewM4aRequest): Promise<M4aWrite<M4aRequestRecord>>;

@@ -1455,12 +1455,14 @@ model M4aRequest {
   observations     M4aObservation[]
   dispatches       M4aDispatch[]
   confirmations    M4aOutcome[]     @relation("M4aOutcomeConfirmation")
+  terminals        M4aOutcome[]     @relation("M4aOutcomeTerminal")
   removals         M4aOutcome[]     @relation("M4aOutcomeRemoval")
 
   @@unique([runId, attemptId, targetEpoch, slot], map: "m4a_requests_source_key")
   @@unique([attemptId, runId, approvalId, direction, targetEpoch, slot], map: "m4a_requests_attempt_key")
   @@unique([attemptId, rollbackOfAttemptId], map: "m4a_requests_rollback_key")
   @@unique([attemptId, runId, envelopeHash], map: "m4a_requests_envelope_key")
+  @@unique([runId, slot], map: "m4a_requests_slot_key")
   @@unique([approvalId, runId, planHash, envelopeHash, notAfter, evidenceExpiresAt], map: "m4a_requests_decision_key")
   @@map("m4a_requests")
 }
@@ -1627,14 +1629,22 @@ model M4aObservation {
   noLateWriter        String   @map("no_late_writer") @db.VarChar(16)
   ledger              String   @db.VarChar(16)
   eventSeq            Int      @map("event_seq")
+  /// The physical slot looked at (the slot of the run), and the place of this look among all looks at it, in any run,
+  /// from 1 and without gaps: a later look has a higher number, whatever the clocks say.
+  slot                String   @db.VarChar(16)
+  slotSeq             Int      @map("slot_seq")
+  previousSlotSeq     Int?     @map("previous_slot_seq")
 
-  request  M4aRequest    @relation(fields: [runId], references: [runId], onDelete: Restrict, onUpdate: Restrict)
-  attempt  M4aAttempt?   @relation(fields: [attemptId, runId], references: [attemptId, runId], onDelete: Restrict, onUpdate: Restrict, map: "m4a_observations_attempt_fkey")
-  event    RunEvent      @relation(fields: [runId, eventSeq], references: [runId, seq], onDelete: Restrict, onUpdate: Restrict, map: "m4a_observations_event_fkey")
+  request  M4aRequest       @relation(fields: [runId, slot], references: [runId, slot], onDelete: Restrict, onUpdate: Restrict, map: "m4a_observations_request_fkey")
+  attempt  M4aAttempt?      @relation(fields: [attemptId, runId], references: [attemptId, runId], onDelete: Restrict, onUpdate: Restrict, map: "m4a_observations_attempt_fkey")
+  event    RunEvent         @relation(fields: [runId, eventSeq], references: [runId, seq], onDelete: Restrict, onUpdate: Restrict, map: "m4a_observations_event_fkey")
+  previous M4aObservation?  @relation("M4aObservationChain", fields: [targetEpoch, slot, previousSlotSeq], references: [targetEpoch, slot, slotSeq], onDelete: Restrict, onUpdate: Restrict, map: "m4a_observations_previous_fkey")
+  next     M4aObservation[] @relation("M4aObservationChain")
   evidence M4aEvidence[]
   verifies M4aOutcome[]
 
   @@unique([observationId, attemptId], map: "m4a_observations_attempt_key")
+  @@unique([targetEpoch, slot, slotSeq], map: "m4a_observations_slot_seq_key")
   @@map("m4a_observations")
 }
 
@@ -1677,15 +1687,23 @@ model M4aOutcome {
   /// The transition of the send that this outcome follows: `claimed` or `abandoned`, and its time.
   dispatchKind            String    @map("dispatch_kind") @db.VarChar(10)
   dispatchAt              DateTime  @map("dispatch_at") @db.Timestamptz(3)
-  /// The receiver's clock: shown, never compared with a time of the control plane.
+  /// The receiver's terminal answer for this operation, exactly for `succeeded`, `rolled_back` and `rollback_partial`,
+  /// as its port gave it: its record of the admission (the receiver's clock: shown, never compared with a time of the
+  /// control plane), the envelope it answered for (a key to the request of this attempt), the effect it names (the one
+  /// of the attempt's direction, checked by the migration) and whether it was a replay.
   admittedAt              DateTime? @map("admitted_at") @db.Timestamptz(3)
   admissionReceiverSeq    Int?      @map("admission_receiver_seq")
+  terminalEnvelopeHash    String?   @map("terminal_envelope_hash") @db.VarChar(64)
+  terminalEffect          String?   @map("terminal_effect") @db.VarChar(8)
+  terminalReplayed        Boolean?  @map("terminal_replayed")
   verifiedByObservationId String?   @map("verified_by_observation_id") @db.Uuid
-  /// The receiver's confirmation of no effect, exactly for a failure after a claim: the envelope it answered for, its
-  /// place in the receiver order (after the admission) and its clock.
+  /// The receiver's recorded refusal, exactly for a `definite_rejection` after a claim and never with an admission, as
+  /// its port gave it: the envelope it answered for, its place in the receiver order, the refusal (the contract's
+  /// `M4aReceiverRefusalSchema`, checked by the migration) and whether it was a replay.
   confirmationEnvelopeHash String?   @map("confirmation_envelope_hash") @db.VarChar(64)
   confirmationReceiverSeq  Int?      @map("confirmation_receiver_seq")
-  confirmationReportedAt   DateTime? @map("confirmation_reported_at") @db.Timestamptz(3)
+  confirmationRefusal      Json?     @map("confirmation_refusal")
+  confirmationReplayed     Boolean?  @map("confirmation_replayed")
   /// The create that a `rolled_back` or `rollback_partial` outcome removed: at most one such outcome per create.
   removalOfAttemptId       String?   @unique @map("removal_of_attempt_id") @db.Uuid
   /// `released` or `retained`.
@@ -1699,6 +1717,7 @@ model M4aOutcome {
   attempt         M4aAttempt        @relation(fields: [attemptId, runId, direction], references: [attemptId, runId, direction], onDelete: Restrict, onUpdate: Restrict, map: "m4a_outcomes_attempt_fkey")
   dispatch        M4aDispatch       @relation(fields: [attemptId, dispatchKind, dispatchAt], references: [attemptId, kind, at], onDelete: Restrict, onUpdate: Restrict, map: "m4a_outcomes_dispatch_fkey")
   confirmation    M4aRequest?       @relation("M4aOutcomeConfirmation", fields: [attemptId, runId, confirmationEnvelopeHash], references: [attemptId, runId, envelopeHash], onDelete: Restrict, onUpdate: Restrict, map: "m4a_outcomes_confirmation_fkey")
+  terminal        M4aRequest?       @relation("M4aOutcomeTerminal", fields: [attemptId, runId, terminalEnvelopeHash], references: [attemptId, runId, envelopeHash], onDelete: Restrict, onUpdate: Restrict, map: "m4a_outcomes_terminal_fkey")
   removal         M4aRequest?       @relation("M4aOutcomeRemoval", fields: [attemptId, removalOfAttemptId], references: [attemptId, rollbackOfAttemptId], onDelete: Restrict, onUpdate: Restrict, map: "m4a_outcomes_removal_fkey")
   verifiedBy      M4aObservation?   @relation(fields: [verifiedByObservationId, attemptId], references: [observationId, attemptId], onDelete: Restrict, onUpdate: Restrict, map: "m4a_outcomes_observation_fkey")
   release         M4aGuardRelease?  @relation("M4aOutcomeRelease", fields: [attemptId, releaseKind], references: [attemptId, kind], onDelete: Restrict, onUpdate: Restrict, map: "m4a_outcomes_release_fkey")

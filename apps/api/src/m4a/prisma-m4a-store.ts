@@ -11,8 +11,9 @@
 // rows, because READ COMMITTED takes a new snapshot for every statement. A failure whose outcome cannot be told is
 // `M4aCommitUnknownError`; the caller looks the record up by the ID it already holds (the attempt ID of the plan).
 //
-// `prismaM4aUnit(tx, audit)` gives the same rules inside a transaction a caller already has (one that also moves the
-// run), without a nested transaction; the caller then owns the isolation, the durability settings and the commit. Over
+// `prismaM4aUnit(tx, audit, clock)` gives the same rules inside a transaction a caller already has (one that also moves
+// the run), without a nested transaction; the caller then owns the isolation, the durability settings and the commit,
+// and must copy its inputs before its own first await (the store's methods do it for theirs). Over
 // such a unit the engine's `m4aStageDispatch` answers only `staged`: `claimed` and `abandoned` come from this store's
 // own `claimDispatch`/`abandonDispatch` after their own commit, because a claim that has not committed authorizes nothing.
 //
@@ -22,7 +23,9 @@
 
 import {
   NotFoundError,
+  StateConflictError,
   StoreError,
+  m4aAssertId,
   m4aGuardedWrite,
   m4aRecordDecision,
   m4aRecordEvidence,
@@ -33,9 +36,11 @@ import {
   m4aRequestRevocation,
   m4aReserve,
   m4aResolveNoEffect,
+  m4aSnapshot,
   m4aStageDispatch,
   type M4aAttemptRecord,
   type M4aAuditFact,
+  type M4aClock,
   type M4aDecisionRecord,
   type M4aDispatchAbandon,
   type M4aDispatchClaim,
@@ -44,6 +49,9 @@ import {
   type M4aKeyOwner,
   type M4aObservationRecord,
   type M4aOutcomeRecord,
+  type M4aReceiverRefusal,
+  type M4aRecordedRefusal,
+  type M4aRecordedTerminal,
   type M4aRequestRecord,
   type M4aRevocationRecord,
   type M4aRunRow,
@@ -63,9 +71,9 @@ import {
   type NewM4aRevocationEffect,
 } from '@swellwright/engine';
 import {
-  M4A_ACTION_FOR_DIRECTION,
   M4A_UNVERIFIED,
   M4aPlanSchema,
+  M4aReceiverRefusalSchema,
   type M4aUnverified,
 } from '@swellwright/contracts';
 import { Prisma, type PrismaClient } from '@swellwright/db';
@@ -217,7 +225,22 @@ function toObservation(row: ObservationRow): M4aObservationRecord {
     noLateWriter: row.noLateWriter as M4aObservationRecord['noLateWriter'],
     ledger: row.ledger as M4aObservationRecord['ledger'],
     eventSeq: row.eventSeq,
+    slotSeq: row.slotSeq,
   };
+}
+
+/**
+ * The refusal kept for a confirmation, read back as the CHECK of the table holds it: exactly its fields, a cause of the
+ * receiver, a code and a reason of the contract, and stale reasons and checks from the closed lists. Anything else is
+ * not a record this store wrote.
+ */
+function toRefusal(value: Prisma.JsonValue, attemptId: string): M4aReceiverRefusal {
+  // The contract's one schema of a receiver's refusal, as the engine and the steps read it.
+  const parsed = M4aReceiverRefusalSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new StoreError(`The confirmation of the M4a attempt ${attemptId} is not a refusal.`);
+  }
+  return parsed.data;
 }
 
 function toAttempt(row: AttemptRow): M4aAttemptRecord {
@@ -235,19 +258,39 @@ function toAttempt(row: AttemptRow): M4aAttemptRecord {
             (item === 'guard_retained' && outcome.openGuardRetained),
         );
   const direction = row.direction === 'rollback' ? 'rollback' : 'apply';
-  const confirmation =
+  const confirmation: M4aRecordedRefusal | null =
     outcome === undefined ||
     outcome.confirmationEnvelopeHash === null ||
     outcome.confirmationReceiverSeq === null ||
-    outcome.confirmationReportedAt === null
+    outcome.confirmationRefusal === null ||
+    outcome.confirmationReplayed === null
       ? null
       : {
+          kind: 'refused',
           attemptId: row.attemptId,
           envelopeHash: outcome.confirmationEnvelopeHash,
-          action: M4A_ACTION_FOR_DIRECTION[direction],
-          effect: 'none' as const,
+          refusal: toRefusal(outcome.confirmationRefusal, row.attemptId),
+          replayed: outcome.confirmationReplayed,
           receiverSeq: outcome.confirmationReceiverSeq,
-          reportedAt: ms(outcome.confirmationReportedAt),
+        };
+  const terminal: M4aRecordedTerminal | null =
+    outcome === undefined ||
+    outcome.admittedAt === null ||
+    outcome.admissionReceiverSeq === null ||
+    outcome.terminalEnvelopeHash === null ||
+    outcome.terminalReplayed === null ||
+    (outcome.terminalEffect !== 'created' && outcome.terminalEffect !== 'removed')
+      ? null
+      : {
+          kind: 'terminal',
+          attemptId: row.attemptId,
+          envelopeHash: outcome.terminalEnvelopeHash,
+          effect: outcome.terminalEffect,
+          admission: {
+            admittedAt: ms(outcome.admittedAt),
+            receiverSeq: outcome.admissionReceiverSeq,
+          },
+          replayed: outcome.terminalReplayed,
         };
   const outcomeRecord: M4aOutcomeRecord | null =
     outcome === undefined
@@ -258,10 +301,7 @@ function toAttempt(row: AttemptRow): M4aAttemptRecord {
           uncertainty: outcome.uncertainty as M4aOutcomeRecord['uncertainty'],
           unverified,
           dispatchedAt: outcome.dispatchKind === 'claimed' ? ms(outcome.dispatchAt) : null,
-          admission:
-            outcome.admittedAt === null || outcome.admissionReceiverSeq === null
-              ? null
-              : { admittedAt: ms(outcome.admittedAt), receiverSeq: outcome.admissionReceiverSeq },
+          terminal,
           verifiedByObservationId: outcome.verifiedByObservationId,
           confirmation,
           guard: outcome.guard === 'released' ? 'released' : 'retained',
@@ -382,9 +422,13 @@ function dispatchOf(attempt: M4aAttemptRecord): NonNullable<M4aAttemptRecord['di
   return attempt.dispatch;
 }
 
-/** The rules of the M4a store inside a transaction the caller holds. */
-export function prismaM4aUnit(tx: Tx, audit: PrismaM4aAuditor): M4aUnit {
+/**
+ * The rules of the M4a store inside a transaction the caller holds. `clock` is the control plane's trusted clock: the
+ * rules read it after their locks, and every time they decide on or record is that reading.
+ */
+export function prismaM4aUnit(tx: Tx, audit: PrismaM4aAuditor, clock: M4aClock): M4aUnit {
   return {
+    now: () => clock(),
     async lockKey(key) {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(${M4A_KEY_LOCK_NAMESPACE}::int, hashtext(${key}))`;
     },
@@ -453,6 +497,10 @@ export function prismaM4aUnit(tx: Tx, audit: PrismaM4aAuditor): M4aUnit {
       const row = await tx.m4aRequest.findUnique({ where: { attemptId } });
       return row === null ? null : toRequest(row);
     },
+    async requestByApproval(approvalId) {
+      const row = await tx.m4aRequest.findUnique({ where: { approvalId } });
+      return row === null ? null : toRequest(row);
+    },
     async rollbacksOf(sourceAttemptId) {
       const rows = await tx.m4aRequest.findMany({
         where: { rollbackOfAttemptId: sourceAttemptId },
@@ -478,26 +526,37 @@ export function prismaM4aUnit(tx: Tx, audit: PrismaM4aAuditor): M4aUnit {
       });
       return rows.map(toObservation);
     },
-    async newerObservation(observation) {
+    async lastSlotSeq(targetEpoch, slot) {
+      const last = await tx.m4aObservation.aggregate({
+        where: { targetEpoch, slot },
+        _max: { slotSeq: true },
+      });
+      return last._max.slotSeq ?? 0;
+    },
+    async newerObservation(observation, slot) {
+      // Any other look at the physical slot recorded after it (its place, numbered under the slot lock) or made no
+      // earlier than it (a late record of an older look does not become the latest one).
       const newer = await tx.m4aObservation.findFirst({
         where: {
+          targetEpoch: observation.targetEpoch,
+          slot,
           observationId: { not: observation.observationId },
           OR: [
-            {
-              runId: observation.runId,
-              attemptId: observation.attemptId,
-              eventSeq: { gt: observation.eventSeq },
-            },
-            {
-              targetAlias: observation.targetAlias,
-              targetEpoch: observation.targetEpoch,
-              observedAt: { gt: at(observation.observedAt) },
-            },
+            { slotSeq: { gt: observation.slotSeq } },
+            { observedAt: { gte: at(observation.observedAt) } },
           ],
         },
         select: { observationId: true },
       });
       return newer !== null;
+    },
+    async resolutionTaken(resolutionId) {
+      return (
+        (await tx.m4aResolution.findUnique({
+          where: { resolutionId },
+          select: { attemptId: true },
+        })) !== null
+      );
     },
     async evidence(evidenceId) {
       const row = await tx.m4aEvidence.findUnique({ where: { evidenceId } });
@@ -651,7 +710,7 @@ export function prismaM4aUnit(tx: Tx, audit: PrismaM4aAuditor): M4aUnit {
         },
       });
     },
-    async insertObservation(record) {
+    async insertObservation(record, slot) {
       await tx.m4aObservation.create({
         data: {
           observationId: record.observationId,
@@ -669,6 +728,9 @@ export function prismaM4aUnit(tx: Tx, audit: PrismaM4aAuditor): M4aUnit {
           noLateWriter: record.noLateWriter,
           ledger: record.ledger,
           eventSeq: record.eventSeq,
+          slot,
+          slotSeq: record.slotSeq,
+          previousSlotSeq: record.slotSeq > 1 ? record.slotSeq - 1 : null,
         },
       });
     },
@@ -706,13 +768,28 @@ export function prismaM4aUnit(tx: Tx, audit: PrismaM4aAuditor): M4aUnit {
           openGuardRetained: outcome.unverified.includes('guard_retained'),
           dispatchKind: dispatchOf(attempt).kind,
           dispatchAt: at(dispatchOf(attempt).at),
-          admittedAt: outcome.admission === null ? null : at(outcome.admission.admittedAt),
-          admissionReceiverSeq: outcome.admission?.receiverSeq ?? null,
+          // The receiver's terminal answer, bound to this attempt (its key), the envelope of its request (a key to it)
+          // and the effect of its direction (a CHECK of the migration).
+          admittedAt: outcome.terminal === null ? null : at(outcome.terminal.admission.admittedAt),
+          admissionReceiverSeq: outcome.terminal?.admission.receiverSeq ?? null,
+          terminalEnvelopeHash: outcome.terminal?.envelopeHash ?? null,
+          terminalEffect: outcome.terminal?.effect ?? null,
+          terminalReplayed: outcome.terminal?.replayed ?? null,
           verifiedByObservationId: outcome.verifiedByObservationId,
           confirmationEnvelopeHash: outcome.confirmation?.envelopeHash ?? null,
           confirmationReceiverSeq: outcome.confirmation?.receiverSeq ?? null,
-          confirmationReportedAt:
-            outcome.confirmation === null ? null : at(outcome.confirmation.reportedAt),
+          confirmationRefusal:
+            outcome.confirmation === null
+              ? Prisma.DbNull
+              : {
+                  cause: outcome.confirmation.refusal.cause,
+                  code: outcome.confirmation.refusal.code,
+                  reason: outcome.confirmation.refusal.reason,
+                  staleReasons: [...outcome.confirmation.refusal.staleReasons],
+                  checks: [...outcome.confirmation.refusal.checks],
+                  attemptId: outcome.confirmation.refusal.attemptId,
+                },
+          confirmationReplayed: outcome.confirmation?.replayed ?? null,
           // The create that a performed (or partly performed) removal removed: at most one per create.
           removalOfAttemptId:
             outcome.outcome === 'rolled_back' || outcome.outcome === 'rollback_partial'
@@ -784,11 +861,20 @@ const TRANSACTION = {
   isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
 } as const;
 
+/** A unique key refused a row: the write did not commit (its statement failed inside the transaction). */
+const isUniqueViolation = (error: unknown): boolean =>
+  error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
+
 export class PrismaM4aStore implements M4aStore {
+  /**
+   * `clock` is the control plane's trusted clock (the engine's worker clock port), read by the rules inside each write
+   * after its locks: no time a caller took before the write waited is decided on or recorded.
+   */
   constructor(
     private readonly client: PrismaClient,
     private readonly audit: PrismaM4aAuditor,
     private readonly hooks: M4aStoreHooks = {},
+    private readonly clock: M4aClock = Date.now,
   ) {}
 
   /**
@@ -814,7 +900,19 @@ export class PrismaM4aStore implements M4aStore {
         this.client.$transaction(async (tx) => {
           await this.assertDurable(tx);
           await tx.$executeRaw`SET LOCAL synchronous_commit TO on`;
-          const result = await body(prismaM4aUnit(tx, this.audit));
+          let result: T;
+          try {
+            result = await body(prismaM4aUnit(tx, this.audit, this.clock));
+          } catch (error) {
+            // Two writers that checked at the same time meet at a unique key (an approval or a resolution ID used by
+            // another run): the statement failed, so this transaction rolls back and nothing was written.
+            if (isUniqueViolation(error)) {
+              throw new StateConflictError(
+                `The ${operation} conflicts with a record written meanwhile: nothing was written.`,
+              );
+            }
+            throw error;
+          }
           await this.hooks.beforeCommit?.(operation);
           return result;
         }, TRANSACTION),
@@ -822,7 +920,10 @@ export class PrismaM4aStore implements M4aStore {
     );
   }
 
-  recordRequest(input: NewM4aRequest): Promise<M4aWrite<M4aRequestRecord>> {
+  // Every write copies its input here, when it is called, before its transaction waits for a connection or a lock.
+
+  recordRequest(given: NewM4aRequest): Promise<M4aWrite<M4aRequestRecord>> {
+    const input = m4aSnapshot(given);
     return this.write(
       'recordRequest',
       { runId: input.plan.binding.runId, attemptId: input.plan.binding.attemptId },
@@ -830,25 +931,30 @@ export class PrismaM4aStore implements M4aStore {
     );
   }
 
-  recordDecision(input: NewM4aDecision): Promise<M4aWrite<M4aDecisionRecord>> {
+  recordDecision(given: NewM4aDecision): Promise<M4aWrite<M4aDecisionRecord>> {
+    const input = m4aSnapshot(given);
     return this.write('recordDecision', { runId: input.runId, attemptId: null }, (u) =>
       m4aRecordDecision(u, input),
     );
   }
 
-  requestRevocation(input: NewM4aRevocation): Promise<M4aWrite<M4aRevocationRecord>> {
+  requestRevocation(given: NewM4aRevocation): Promise<M4aWrite<M4aRevocationRecord>> {
+    const input = m4aSnapshot(given);
     return this.write('requestRevocation', { runId: input.runId, attemptId: null }, (u) =>
       m4aRequestRevocation(u, input),
     );
   }
 
-  recordRevocationEffect(input: NewM4aRevocationEffect): Promise<M4aWrite<M4aRevocationRecord>> {
+  recordRevocationEffect(given: NewM4aRevocationEffect): Promise<M4aWrite<M4aRevocationRecord>> {
+    const input = m4aSnapshot(given);
     return this.write('recordRevocationEffect', { runId: null, attemptId: null }, (u) =>
       m4aRecordRevocationEffect(u, input),
     );
   }
 
-  async reserve(input: NewM4aReservation): Promise<M4aWrite<M4aAttemptRecord>> {
+  async reserve(given: NewM4aReservation): Promise<M4aWrite<M4aAttemptRecord>> {
+    const input = m4aSnapshot(given);
+    m4aAssertId(input.runId, 'The run ID');
     // The attempt ID was chosen with the plan, before anything could be sent: an unknown answer names it for the lookup.
     const planned = await this.client.m4aRequest.findUnique({
       where: { runId: input.runId },
@@ -863,7 +969,8 @@ export class PrismaM4aStore implements M4aStore {
 
   // A claim or an abandonment is its own transaction, which has committed when `write` resolves; only then does the
   // staged transition become `claimed` or `abandoned` (an answer lost after the commit is `M4aCommitUnknownError`).
-  async claimDispatch(input: M4aDispatchClaimRequest): Promise<M4aDispatchClaim> {
+  async claimDispatch(given: M4aDispatchClaimRequest): Promise<M4aDispatchClaim> {
+    const input = m4aSnapshot(given);
     const ids = { runId: input.runId, attemptId: input.attemptId };
     const stage = await this.write('claimDispatch', ids, (u) =>
       m4aStageDispatch(u, input, 'claimed'),
@@ -871,15 +978,21 @@ export class PrismaM4aStore implements M4aStore {
     return { kind: stage === 'staged' ? 'claimed' : stage };
   }
 
-  async abandonDispatch(input: M4aDispatchClaimRequest): Promise<M4aDispatchAbandon> {
+  async abandonDispatch(given: M4aDispatchClaimRequest): Promise<M4aDispatchAbandon> {
+    const input = m4aSnapshot(given);
     const ids = { runId: input.runId, attemptId: input.attemptId };
     const stage = await this.write('abandonDispatch', ids, (u) =>
       m4aStageDispatch(u, input, 'abandoned'),
     );
+    if (stage === 'approval_unusable') {
+      // Never: giving a send up needs no usable approval.
+      throw new StoreError('An abandonment does not depend on the approval.');
+    }
     return { kind: stage === 'staged' ? 'abandoned' : stage };
   }
 
-  recordObservation(input: NewM4aObservation): Promise<M4aWrite<M4aObservationRecord>> {
+  recordObservation(given: NewM4aObservation): Promise<M4aWrite<M4aObservationRecord>> {
+    const input = m4aSnapshot(given);
     return this.write(
       'recordObservation',
       { runId: input.runId, attemptId: input.attemptId },
@@ -887,19 +1000,22 @@ export class PrismaM4aStore implements M4aStore {
     );
   }
 
-  recordEvidence(input: NewM4aEvidence): Promise<M4aWrite<M4aEvidenceRecord>> {
+  recordEvidence(given: NewM4aEvidence): Promise<M4aWrite<M4aEvidenceRecord>> {
+    const input = m4aSnapshot(given);
     return this.write('recordEvidence', { runId: null, attemptId: input.attemptId }, (u) =>
       m4aRecordEvidence(u, input),
     );
   }
 
-  recordOutcome(input: NewM4aOutcome): Promise<M4aWrite<M4aAttemptRecord>> {
+  recordOutcome(given: NewM4aOutcome): Promise<M4aWrite<M4aAttemptRecord>> {
+    const input = m4aSnapshot(given);
     return this.write('recordOutcome', { runId: null, attemptId: input.attemptId }, (u) =>
       m4aRecordOutcome(u, input),
     );
   }
 
-  resolveNoEffect(input: NewM4aResolution): Promise<M4aWrite<M4aAttemptRecord>> {
+  resolveNoEffect(given: NewM4aResolution): Promise<M4aWrite<M4aAttemptRecord>> {
+    const input = m4aSnapshot(given);
     return this.write(
       'resolveNoEffect',
       { runId: input.runId, attemptId: input.request.attemptId },
@@ -907,30 +1023,39 @@ export class PrismaM4aStore implements M4aStore {
     );
   }
 
+  // The reads take the canonical form of an identifier only, as the writes do: PostgreSQL compares UUIDs without case,
+  // so another spelling would find the record and fold the identity.
+
   async getRequest(runId: string): Promise<M4aRequestRecord | null> {
+    m4aAssertId(runId, 'The run ID');
     const row = await this.client.m4aRequest.findUnique({ where: { runId } });
     return row === null ? null : toRequest(row);
   }
 
   async findRequest(idempotencyKey: string): Promise<M4aRequestRecord | null> {
+    m4aAssertId(idempotencyKey, 'The idempotency key');
     const row = await this.client.m4aRequest.findUnique({ where: { idempotencyKey } });
     return row === null ? null : toRequest(row);
   }
 
   async getDecision(runId: string): Promise<M4aDecisionRecord | null> {
+    m4aAssertId(runId, 'The run ID');
     const row = await this.client.m4aDecision.findUnique({ where: { runId } });
     return row === null ? null : toDecision(row);
   }
 
-  getRevocation(approvalId: string): Promise<M4aRevocationRecord | null> {
+  async getRevocation(approvalId: string): Promise<M4aRevocationRecord | null> {
+    m4aAssertId(approvalId, 'The approval ID');
     return readRevocation(this.client, approvalId);
   }
 
-  getAttempt(attemptId: string): Promise<M4aAttemptRecord | null> {
+  async getAttempt(attemptId: string): Promise<M4aAttemptRecord | null> {
+    m4aAssertId(attemptId, 'The attempt ID');
     return readAttempt(this.client, attemptId);
   }
 
   async listObservations(runId: string): Promise<readonly M4aObservationRecord[]> {
+    m4aAssertId(runId, 'The run ID');
     const rows = await this.client.m4aObservation.findMany({
       where: { runId },
       orderBy: { eventSeq: 'asc' },
@@ -939,6 +1064,7 @@ export class PrismaM4aStore implements M4aStore {
   }
 
   async getEvidence(evidenceId: string): Promise<M4aEvidenceRecord | null> {
+    m4aAssertId(evidenceId, 'The evidence ID');
     const row = await this.client.m4aEvidence.findUnique({ where: { evidenceId } });
     return row === null ? null : toEvidence(row);
   }

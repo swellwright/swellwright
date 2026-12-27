@@ -10,6 +10,7 @@ import { describe, it } from 'node:test';
 import {
   M4A_ACTION_FOR_DIRECTION,
   M4A_WORKFLOW_KEYS,
+  M4aAttemptViewSchema,
   type M4aDirection,
   type M4aPlan,
 } from '@swellwright/contracts';
@@ -19,13 +20,18 @@ import {
   M4aCommitUnknownError,
   M4aRefusedError,
   type M4aActorRef,
+  type M4aAttemptRecord,
+  type M4aClock,
   type M4aDispatchClaimRequest,
   type M4aFailureConfirmation,
   type M4aStore,
+  type M4aTerminalAnswer,
+  type M4aTerminalEffect,
   type NewM4aObservation,
   type NewM4aOutcome,
 } from '../m4a/records.js';
 import { InvalidDataError, NotFoundError, StateConflictError } from '../store.js';
+import { FakeClock } from './fixtures.js';
 
 /** What the run row was planned for: the versioned workflow key and the plan hash (ADR 0057). */
 export interface M4aRunBinding {
@@ -60,9 +66,154 @@ export interface M4aStoreTestOptions {
   /** Asked before every strict audit entry: true makes the auditor fail. */
   readonly failAudit?: () => boolean;
   readonly hooks?: M4aStoreHooks;
+  /** The store's trusted clock: the store must read it, and nothing else, for every time it decides on or keeps. */
+  readonly clock: M4aClock;
 }
 
 export type MakeM4aStore = (options: M4aStoreTestOptions) => Promise<M4aStoreUnderTest>;
+
+/**
+ * An input of a write with, for the convenience of a test, the time the store's clock shows when the write is called
+ * (`now`). The store never sees `now`: the wrapper sets the clock to it and passes the rest.
+ */
+export type M4aTimed<I> = I & { readonly now?: number };
+
+type M4aWriteName =
+  | 'recordRequest'
+  | 'recordDecision'
+  | 'requestRevocation'
+  | 'recordRevocationEffect'
+  | 'reserve'
+  | 'claimDispatch'
+  | 'abandonDispatch'
+  | 'recordObservation'
+  | 'recordEvidence'
+  | 'recordOutcome'
+  | 'resolveNoEffect';
+
+/** A store whose writes take `M4aTimed` inputs (see `m4aTimedStore`). */
+export type M4aTimedStore = Omit<M4aStore, M4aWriteName> & {
+  readonly [K in M4aWriteName]: (
+    input: M4aTimed<Parameters<M4aStore[K]>[0]>,
+  ) => ReturnType<M4aStore[K]>;
+};
+
+/**
+ * The store with writes that set the test clock first: to `now` when the input has it, otherwise, for a claim or an
+ * abandonment, to the executor's `at` (in these tests the executor calls at the instant the store's clock shows). A
+ * test that moves the clock while a write waits uses the store itself (`raw`) and the clock directly.
+ */
+export function m4aTimedStore(store: M4aStore, clock: FakeClock): M4aTimedStore {
+  const strip = <I extends object>(input: M4aTimed<I>, fallback?: number): I => {
+    if (input.now !== undefined) {
+      clock.time = input.now;
+    } else if (fallback !== undefined && Number.isSafeInteger(fallback)) {
+      clock.time = fallback;
+    }
+    return untimed(input);
+  };
+  return {
+    recordRequest: (input) => store.recordRequest(strip(input)),
+    recordDecision: (input) => store.recordDecision(strip(input)),
+    requestRevocation: (input) => store.requestRevocation(strip(input)),
+    recordRevocationEffect: (input) => store.recordRevocationEffect(strip(input)),
+    reserve: (input) => store.reserve(strip(input)),
+    claimDispatch: (input) => store.claimDispatch(strip(input, Date.parse(input.at))),
+    abandonDispatch: (input) => store.abandonDispatch(strip(input, Date.parse(input.at))),
+    recordObservation: (input) => store.recordObservation(strip(input)),
+    recordEvidence: (input) => store.recordEvidence(strip(input)),
+    recordOutcome: (input) => store.recordOutcome(strip(input)),
+    resolveNoEffect: (input) => store.resolveNoEffect(strip(input)),
+    getRequest: (runId) => store.getRequest(runId),
+    findRequest: (key) => store.findRequest(key),
+    getDecision: (runId) => store.getDecision(runId),
+    getRevocation: (approvalId) => store.getRevocation(approvalId),
+    getAttempt: (attemptId) => store.getAttempt(attemptId),
+    listObservations: (runId) => store.listObservations(runId),
+    getEvidence: (evidenceId) => store.getEvidence(evidenceId),
+    slotHead: (targetEpoch, slot) => store.slotHead(targetEpoch, slot),
+  };
+}
+
+/** What a test of the suite works with: the store with timed writes, the store itself, and its clock. */
+export interface M4aSuiteStore extends Omit<M4aStoreUnderTest, 'store' | 'reopen'> {
+  readonly store: M4aTimedStore;
+  readonly raw: M4aStore;
+  readonly clock: FakeClock;
+  readonly reopen?: () => Promise<M4aTimedStore>;
+}
+
+/** The input without the test's `now`, for a call of the store itself. */
+function untimed<I extends object>(input: M4aTimed<I>): I {
+  const rest: Record<string, unknown> = { ...input };
+  Reflect.deleteProperty(rest, 'now');
+  return rest as I;
+}
+
+/**
+ * Holds the next write of an operation before its commit, with its locks held, until it is released: whatever needs one
+ * of those locks waits meanwhile (in memory, every write waits its turn).
+ */
+function writeGate(): {
+  readonly hooks: M4aStoreHooks;
+  readonly hold: (operation: string) => {
+    readonly reached: Promise<void>;
+    readonly release: () => void;
+  };
+} {
+  let armed: string | null = null;
+  let reach: () => void = () => undefined;
+  let released: Promise<void> = Promise.resolve();
+  return {
+    hooks: {
+      beforeCommit: async (operation) => {
+        if (operation === armed) {
+          armed = null;
+          reach();
+          await released;
+        }
+      },
+    },
+    hold: (operation) => {
+      armed = operation;
+      let release: () => void = () => undefined;
+      released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const reached = new Promise<void>((resolve) => {
+        reach = resolve;
+      });
+      return {
+        reached,
+        release: () => {
+          release();
+        },
+      };
+    },
+  };
+}
+
+const tick = (): Promise<void> =>
+  new Promise((resolve) => {
+    setImmediate(resolve);
+  });
+
+/** Makes a store for a test with a clock of its own, at the first time of the synthetic plans. */
+export async function m4aSuiteStore(
+  make: MakeM4aStore,
+  options: Omit<M4aStoreTestOptions, 'clock'> = {},
+): Promise<M4aSuiteStore> {
+  const clock = new FakeClock(T0);
+  const t = await make({ ...options, clock: clock.now });
+  const reopen = t.reopen;
+  return {
+    ...t,
+    store: m4aTimedStore(t.store, clock),
+    raw: t.store,
+    clock,
+    ...(reopen === undefined ? {} : { reopen: async () => m4aTimedStore(await reopen(), clock) }),
+  };
+}
 
 const T0 = Date.parse('2026-12-26T10:00:00.000Z');
 const MIN = 60_000;
@@ -158,10 +309,10 @@ export function m4aPlan(
 
 async function withStore(
   make: MakeM4aStore,
-  options: M4aStoreTestOptions,
-  body: (t: M4aStoreUnderTest) => Promise<void>,
+  options: Omit<M4aStoreTestOptions, 'clock'>,
+  body: (t: M4aSuiteStore) => Promise<void>,
 ): Promise<void> {
-  const t = await make(options);
+  const t = await m4aSuiteStore(make, options);
   try {
     await body(t);
   } finally {
@@ -182,7 +333,7 @@ const refusedWith =
 
 /** A run with its request. */
 async function requested(
-  t: M4aStoreUnderTest,
+  t: M4aSuiteStore,
   n: number,
   direction: M4aDirection = 'apply',
   source: string | null = null,
@@ -205,7 +356,7 @@ async function requested(
 
 /** A run with its request and an approval, decided at `at`. */
 async function approved(
-  t: M4aStoreUnderTest,
+  t: M4aSuiteStore,
   n: number,
   at = T0 + 2 * MIN,
   direction: M4aDirection = 'apply',
@@ -233,8 +384,8 @@ function seen(
   n: number,
   serial: number,
   at: number,
-  extra: Partial<NewM4aObservation> = {},
-): NewM4aObservation {
+  extra: Partial<M4aTimed<NewM4aObservation>> = {},
+): M4aTimed<NewM4aObservation> {
   const ids = m4aIds(n);
   return {
     observationId: m4aTestId(n * 0x100 + 0x40 + serial),
@@ -257,7 +408,7 @@ function seen(
 }
 
 /** An approved apply, reserved, dispatched and verified as succeeded. */
-async function succeeded(t: M4aStoreUnderTest, n: number) {
+async function succeeded(t: M4aSuiteStore, n: number) {
   const { ids } = await approved(t, n);
   await t.store.reserve({ runId: ids.run, actor: OWNER, now: T0 + 3 * MIN });
   await claim(t, n, T0 + 3 * MIN + 1);
@@ -270,14 +421,14 @@ async function succeeded(t: M4aStoreUnderTest, n: number) {
     unverified: [],
     verifiedByObservationId: observation.record.observationId,
     confirmation: null,
-    admission: { admittedAt: T0 + 3 * MIN + 2, receiverSeq: 10 + n },
+    terminal: m4aTerminalOf(n, 'created', T0 + 3 * MIN + 2, 10 + n),
     now: T0 + 5 * MIN,
   });
   return ids;
 }
 
 /** An approved apply, reserved, dispatched and lost. */
-async function lost(t: M4aStoreUnderTest, n: number, targetEpoch = 3) {
+async function lost(t: M4aSuiteStore, n: number, targetEpoch = 3) {
   const { ids } = await approved(t, n, T0 + 2 * MIN, 'apply', null, targetEpoch);
   await t.store.reserve({ runId: ids.run, actor: OWNER, now: T0 + 3 * MIN });
   await claim(t, n, T0 + 3 * MIN + 1);
@@ -289,13 +440,37 @@ async function lost(t: M4aStoreUnderTest, n: number, targetEpoch = 3) {
     unverified: [],
     verifiedByObservationId: null,
     confirmation: null,
-    admission: null,
+    terminal: null,
     now: T0 + 4 * MIN,
   });
   return { ids, attempt: write.record };
 }
 
 const instant = (ms: number): string => new Date(ms).toISOString();
+
+/**
+ * The `terminal` answer of the receiver port for the n-th run's attempt, as it comes (steps' `M4aDispatchResult`): its
+ * attempt and envelope, the effect of the direction given, and the receiver's admission at `admittedAt` and `receiverSeq`.
+ */
+export function m4aTerminalOf(
+  n: number,
+  effect: M4aTerminalEffect,
+  admittedAt: number,
+  receiverSeq: number,
+  extra: Partial<Record<keyof M4aTerminalAnswer, unknown>> = {},
+): M4aTerminalAnswer {
+  const ids = m4aIds(n);
+  return {
+    kind: 'terminal',
+    attemptId: ids.attempt,
+    envelopeHash: ids.envelopeHash,
+    effect,
+    admission: { admittedAt: instant(admittedAt), receiverSeq },
+    replayed: false,
+    ...extra,
+  } as M4aTerminalAnswer;
+}
+const terminalOf = m4aTerminalOf;
 
 /** The claim request of the executor of the n-th run, with the fence 0 of a run nobody has claimed again. */
 export function m4aClaimOf(
@@ -317,7 +492,7 @@ const claimOf = m4aClaimOf;
 
 /** The executor of this direction takes the n-th run (fence 0), then claims the send. */
 async function claim(
-  t: M4aStoreUnderTest,
+  t: M4aSuiteStore,
   n: number,
   at: number,
   direction: M4aDirection = 'apply',
@@ -327,13 +502,52 @@ async function claim(
 }
 
 async function abandon(
-  t: M4aStoreUnderTest,
+  t: M4aSuiteStore,
   n: number,
   at: number,
   direction: M4aDirection = 'apply',
 ): Promise<void> {
   await t.setRun(m4aIds(n).run, m4aHeld(direction));
   assert.deepEqual(await t.store.abandonDispatch(claimOf(n, at)), { kind: 'abandoned' });
+}
+
+/** The attempt as the contract's view shows it (`M4aAttemptViewSchema`), built from a record of the store. */
+export function m4aAttemptView(attempt: M4aAttemptRecord): Record<string, unknown> {
+  const iso = (ms: number): string => new Date(ms).toISOString();
+  const outcome = attempt.outcome;
+  return {
+    id: attempt.attemptId,
+    direction: attempt.direction,
+    action: M4A_ACTION_FOR_DIRECTION[attempt.direction],
+    approvalId: attempt.approvalId,
+    rollbackOfAttemptId: attempt.rollbackOfAttemptId,
+    phase:
+      outcome !== null
+        ? 'resolved'
+        : attempt.dispatch?.kind === 'claimed'
+          ? 'dispatched'
+          : 'reserved',
+    outcome: outcome?.outcome ?? null,
+    failure: outcome?.failure ?? null,
+    uncertainty: outcome?.uncertainty ?? null,
+    unverified: outcome?.unverified ?? [],
+    verifiedByObservationId: outcome?.verifiedByObservationId ?? null,
+    guard: {
+      state: attempt.release === null ? 'held' : 'released',
+      since: iso(attempt.reservedAt),
+      releasedAt: attempt.release === null ? null : iso(attempt.release.releasedAt),
+    },
+    reservedAt: iso(attempt.reservedAt),
+    dispatchedAt: attempt.dispatch?.kind === 'claimed' ? iso(attempt.dispatch.at) : null,
+    admission:
+      outcome?.terminal == null
+        ? null
+        : {
+            admittedAt: iso(outcome.terminal.admission.admittedAt),
+            receiverSeq: outcome.terminal.admission.receiverSeq,
+          },
+    resolvedAt: outcome === null ? null : iso(outcome.resolvedAt),
+  };
 }
 
 const EVIDENCE = {
@@ -590,7 +804,7 @@ export function runM4aStoreContract(
           unverified: [],
           verifiedByObservationId: null,
           confirmation: null,
-          admission: null,
+          terminal: null,
           now: T0 + 4 * MIN,
         });
         assert.equal(failed.record.outcome?.guard, 'released');
@@ -617,7 +831,7 @@ export function runM4aStoreContract(
               unverified: [],
               verifiedByObservationId: null,
               confirmation: null,
-              admission: null,
+              terminal: null,
               now: T0 + 6 * MIN,
               ...retry,
             }),
@@ -661,7 +875,7 @@ export function runM4aStoreContract(
             unverified: [],
             verifiedByObservationId: null,
             confirmation: null,
-            admission: null,
+            terminal: null,
             now: T0 + 4 * MIN,
           }),
           StateConflictError,
@@ -679,7 +893,8 @@ export function runM4aStoreContract(
         const foreign = await t.store.recordObservation(
           seen(1, 2, T0 + 9 * MIN, { slot: 'present_foreign', ownerAttemptId: null }),
         );
-        const fresh = await t.store.recordObservation(seen(1, 3, T0 + 9 * MIN));
+        // Strictly after the foreign look: a look of the same millisecond would leave both unordered, so neither proves.
+        const fresh = await t.store.recordObservation(seen(1, 3, T0 + 9 * MIN + 1));
         const succeed = (observation: string, admission: boolean) =>
           t.store.recordOutcome({
             attemptId: ids.attempt,
@@ -689,18 +904,74 @@ export function runM4aStoreContract(
             unverified: [],
             verifiedByObservationId: observation,
             confirmation: null,
-            admission: admission ? { admittedAt: T0, receiverSeq: 5 } : null,
+            terminal: admission ? terminalOf(1, 'created', T0, 5) : null,
             now: T0 + 10 * MIN,
           });
         await assert.rejects(succeed(fresh.record.observationId, false), InvalidDataError);
         // Older than 300 seconds when it is used.
         await assert.rejects(succeed(old.record.observationId, true), InvalidDataError);
         await assert.rejects(succeed(foreign.record.observationId, true), InvalidDataError);
+        // The terminal answer counts only for this attempt, its envelope and the effect of its direction, read exactly as
+        // the port gives it: another attempt's, envelope's or effect's answer, or one of another form, proves nothing.
+        for (const bad of [
+          { attemptId: m4aIds(2).attempt },
+          { envelopeHash: hash(9) },
+          { effect: 'removed' },
+          { kind: 'refused' },
+          { replayed: 'no' },
+          { note: 'extra' },
+          { attemptId: ids.attempt.toUpperCase() },
+          { admission: { admittedAt: T0, receiverSeq: 5 } },
+          { admission: { admittedAt: '2026-12-26T10:00:00+00:00', receiverSeq: 5 } },
+          { admission: { admittedAt: '2026-12-26T10:00:00.123456Z', receiverSeq: 5 } },
+          { admission: { admittedAt: instant(T0), receiverSeq: 0 } },
+          { admission: { admittedAt: instant(T0), receiverSeq: 5, note: 'extra' } },
+        ]) {
+          await assert.rejects(
+            t.store.recordOutcome({
+              attemptId: ids.attempt,
+              outcome: 'succeeded',
+              failure: null,
+              uncertainty: null,
+              unverified: [],
+              verifiedByObservationId: fresh.record.observationId,
+              confirmation: null,
+              terminal: terminalOf(1, 'created', T0, 5, bad),
+              now: T0 + 10 * MIN,
+            }),
+            InvalidDataError,
+            JSON.stringify(bad),
+          );
+        }
+        assert.equal((await t.store.getAttempt(ids.attempt))?.outcome, null);
         const done = await succeed(fresh.record.observationId, true);
         assert.equal(done.record.outcome?.outcome, 'succeeded');
         assert.equal(done.record.outcome.guard, 'released');
-        assert.deepEqual(done.record.outcome.admission, { admittedAt: T0, receiverSeq: 5 });
+        assert.deepEqual(done.record.outcome.terminal, {
+          ...terminalOf(1, 'created', T0, 5),
+          admission: { admittedAt: T0, receiverSeq: 5 },
+        });
         assert.equal((await succeed(fresh.record.observationId, true)).replayed, true);
+        // A repeat with another terminal answer is not the same outcome; the one recorded stays.
+        await assert.rejects(
+          t.store.recordOutcome({
+            attemptId: ids.attempt,
+            outcome: 'succeeded',
+            failure: null,
+            uncertainty: null,
+            unverified: [],
+            verifiedByObservationId: fresh.record.observationId,
+            confirmation: null,
+            terminal: terminalOf(1, 'created', T0, 6),
+            now: T0 + 10 * MIN,
+          }),
+          StateConflictError,
+        );
+        const reread = (await t.reopen?.()) ?? t.store;
+        assert.deepEqual(
+          (await reread.getAttempt(ids.attempt))?.outcome?.terminal,
+          done.record.outcome.terminal,
+        );
       });
     });
 
@@ -740,7 +1011,9 @@ export function runM4aStoreContract(
         const rollback = await approved(t, 2, T0 + 6 * MIN, 'rollback', source.attempt);
         await t.store.reserve({ runId: rollback.ids.run, actor: OWNER, now: T0 + 7 * MIN });
         await claim(t, 2, T0 + 7 * MIN, 'rollback');
-        const partial = (now: number) =>
+        // The receiver's terminal answer to this remove: its record of the admission.
+        const admitted = terminalOf(2, 'removed', T0 + 7 * MIN + 2, 40);
+        const partial = (now: number, terminal: M4aTerminalAnswer | null = admitted) =>
           t.store.recordOutcome({
             attemptId: rollback.ids.attempt,
             outcome: 'rollback_partial',
@@ -749,7 +1022,7 @@ export function runM4aStoreContract(
             unverified: ['guard_retained', 'unrelated_entries_unchanged'],
             verifiedByObservationId: null,
             confirmation: null,
-            admission: null,
+            terminal,
             now,
           });
         await assert.rejects(partial(T0 + 8 * MIN), InvalidDataError);
@@ -760,6 +1033,18 @@ export function runM4aStoreContract(
             ownerAttemptId: null,
             unrelatedEntries: 'unknown',
           }),
+        );
+        // A partial end is a terminal execution of this very remove: without the receiver's terminal answer (its
+        // admission) a fresh observation alone does not make one.
+        await assert.rejects(partial(T0 + 9 * MIN, null), InvalidDataError);
+        // Nor does the terminal answer of the create it undoes, or one that names the create's effect.
+        await assert.rejects(
+          partial(T0 + 9 * MIN, terminalOf(1, 'created', T0 + 3 * MIN + 2, 11)),
+          InvalidDataError,
+        );
+        await assert.rejects(
+          partial(T0 + 9 * MIN, terminalOf(2, 'created', T0 + 7 * MIN + 2, 40)),
+          InvalidDataError,
         );
         const write = await partial(T0 + 9 * MIN);
         assert.deepEqual(write.record.outcome?.unverified, [
@@ -775,8 +1060,9 @@ export function runM4aStoreContract(
       await withStore(make, {}, async (t) => {
         const { ids } = await lost(t, 1);
         const at = T0 + 10 * MIN;
+        // A look a millisecond before the proof (looks of one millisecond cannot be ordered, so each refutes the other).
         const absentOnly = await t.store.recordObservation(
-          seen(1, 1, at, {
+          seen(1, 1, at - 1, {
             purpose: 'reconcile',
             slot: 'absent',
             ownerAttemptId: null,
@@ -901,7 +1187,7 @@ export function runM4aStoreContract(
             unverified: [],
             verifiedByObservationId: m4aTestId(0x141),
             confirmation: null,
-            admission: { admittedAt: T0, receiverSeq: 8 },
+            terminal: terminalOf(1, 'created', T0, 8),
             now: T0 + 6 * MIN,
           }),
           StateConflictError,
@@ -1010,7 +1296,7 @@ export function runM4aStoreContract(
               unverified: [],
               verifiedByObservationId: null,
               confirmation: null,
-              admission: null,
+              terminal: null,
               now: T0 + 4 * MIN,
             }),
             M4aCommitUnknownError,
@@ -1030,12 +1316,7 @@ export function runM4aStoreContract(
   // be sent), compared and set in one write.
   describe(`the dispatch claim of the M4a store (${label})`, { skip }, () => {
     /** The n-th run approved and reserved, held by its executor with fence 0, the send not yet claimed. */
-    const reserved = async (
-      t: M4aStoreUnderTest,
-      n: number,
-      now = T0 + 3 * MIN,
-      targetEpoch = 3,
-    ) => {
+    const reserved = async (t: M4aSuiteStore, n: number, now = T0 + 3 * MIN, targetEpoch = 3) => {
       const { ids } = await approved(t, n, T0 + 2 * MIN, 'apply', null, targetEpoch);
       await t.store.reserve({ runId: ids.run, actor: OWNER, now });
       await t.setRun(ids.run, m4aHeld('apply'));
@@ -1169,7 +1450,7 @@ export function runM4aStoreContract(
             unverified: [],
             verifiedByObservationId: null,
             confirmation: null,
-            admission: null,
+            terminal: null,
             now,
             ...over,
           });
@@ -1258,7 +1539,7 @@ export function runM4aStoreContract(
           unverified: [],
           verifiedByObservationId: null,
           confirmation: null,
-          admission: null,
+          terminal: null,
           now: T0 + 4 * MIN,
         });
         const b = await reserved(t, 2, T0 + 5 * MIN);
@@ -1284,7 +1565,7 @@ export function runM4aStoreContract(
 
     for (const operation of ['claimDispatch', 'abandonDispatch'] as const) {
       const done = operation === 'claimDispatch' ? 'claimed' : 'abandoned';
-      const call = (t: M4aStoreUnderTest, at: number) =>
+      const call = (t: M4aSuiteStore, at: number) =>
         operation === 'claimDispatch'
           ? t.store.claimDispatch(claimOf(1, at))
           : t.store.abandonDispatch(claimOf(1, at));
@@ -1356,6 +1637,48 @@ export function runM4aStoreContract(
       });
     }
 
+    it('tells the owner of a reserved attempt that its approval ended, and leaves a claimed attempt untouched', async () => {
+      await withStore(make, {}, async (t) => {
+        // A revocation in effect ends the approval as its deadline does: the owner is told, and closes the attempt.
+        const a = await approved(t, 1);
+        await t.store.reserve({ runId: a.ids.run, actor: OWNER, now: T0 + 3 * MIN });
+        await t.setRun(a.ids.run, m4aHeld());
+        await t.store.requestRevocation({
+          runId: a.ids.run,
+          request: {
+            decision: 'revoke',
+            idempotencyKey: m4aTestId(0x3b1),
+            approvalId: a.ids.approval,
+          },
+          actor: OWNER,
+          now: T0 + 3 * MIN,
+        });
+        await t.store.recordRevocationEffect({
+          approvalId: a.ids.approval,
+          receiverSeq: 7,
+          effectiveAt: T0,
+          now: T0 + 3 * MIN,
+        });
+        assert.deepEqual(await t.store.claimDispatch(claimOf(1, T0 + 4 * MIN)), {
+          kind: 'approval_unusable',
+        });
+        assert.equal((await t.store.getAttempt(a.ids.attempt))?.dispatch, null);
+        assert.deepEqual(await t.store.abandonDispatch(claimOf(1, T0 + 4 * MIN)), {
+          kind: 'abandoned',
+        });
+        // A competitor that claimed in time: past the deadline its attempt is not this caller's to close.
+        const b = await approved(t, 2, T0 + 2 * MIN, 'apply', null, 4);
+        const until = b.decision.validUntil ?? 0;
+        await t.store.reserve({ runId: b.ids.run, actor: OWNER, now: T0 + 3 * MIN });
+        await claim(t, 2, T0 + 3 * MIN + 1);
+        assert.deepEqual(await t.store.claimDispatch(claimOf(2, until + 1)), { kind: 'not_owner' });
+        assert.deepEqual(await t.store.abandonDispatch(claimOf(2, until + 1)), {
+          kind: 'not_owner',
+        });
+        assert.equal((await t.store.getAttempt(b.ids.attempt))?.dispatch?.kind, 'claimed');
+      });
+    });
+
     it('accepts only lower-case canonical UUIDs, a 64-digit envelope hash, a fence and a UTC instant with Z', async () => {
       await withStore(make, {}, async (t) => {
         const ids = await reserved(t, 1);
@@ -1390,30 +1713,46 @@ export function runM4aStoreContract(
   // What a record proves, and nothing more: the proofs ADR 0057 asks for, read exactly, and a history that a caller cannot
   // bend by changing what it holds.
   describe(`the proofs of the M4a store (${label})`, { skip }, () => {
-    const outcomeOf = (attemptId: string, over: Partial<NewM4aOutcome>): NewM4aOutcome => ({
+    const outcomeOf = (
+      attemptId: string,
+      over: Partial<M4aTimed<NewM4aOutcome>>,
+    ): M4aTimed<NewM4aOutcome> => ({
       attemptId,
       outcome: 'failed',
       failure: null,
       uncertainty: null,
       unverified: [],
       verifiedByObservationId: null,
-      admission: null,
+      terminal: null,
       confirmation: null,
       now: T0 + 5 * MIN,
       ...over,
     });
-    const confirmationOf = (n: number, extra: object = {}): M4aFailureConfirmation => ({
+    // The `refused` answer of the receiver port, as it comes (steps' `M4aDispatchResult`).
+    const confirmationOf = (
+      n: number,
+      extra: object = {},
+      refusal: object = {},
+    ): M4aFailureConfirmation => ({
+      kind: 'refused',
       attemptId: m4aIds(n).attempt,
       envelopeHash: m4aIds(n).envelopeHash,
-      action: M4A_ACTION_FOR_DIRECTION.apply,
-      effect: 'none',
+      refusal: {
+        cause: 'approval_consumed',
+        code: 'm4a_admission_refused',
+        reason: null,
+        staleReasons: [],
+        checks: [],
+        attemptId: null,
+        ...refusal,
+      },
+      replayed: false,
       receiverSeq: 20,
-      reportedAt: T0 + 4 * MIN,
       ...extra,
     });
     const absentProof = (n: number, serial: number, at: number) =>
       seen(n, serial, at, { purpose: 'reconcile', slot: 'absent', ownerAttemptId: null });
-    const resolveWith = (t: M4aStoreUnderTest, n: number, evidenceId: string, now: number) =>
+    const resolveWith = (t: M4aSuiteStore, n: number, evidenceId: string, now: number) =>
       t.store.resolveNoEffect({
         runId: m4aIds(n).run,
         request: {
@@ -1427,7 +1766,7 @@ export function runM4aStoreContract(
         stepUp: true,
         now,
       });
-    const evidenceOn = (t: M4aStoreUnderTest, n: number, observationId: string, now: number) =>
+    const evidenceOn = (t: M4aSuiteStore, n: number, observationId: string, now: number) =>
       t.store.recordEvidence({
         evidenceId: m4aTestId(n * 0x100 + 0xe1),
         attemptId: m4aIds(n).attempt,
@@ -1487,62 +1826,99 @@ export function runM4aStoreContract(
         for (const failure of ['definite_rejection', 'terminal_accounted'] as const) {
           await assert.rejects(fail({ failure }), InvalidDataError, failure);
         }
-        // A confirmation of another attempt, envelope or action, of an effect, out of the receiver order, or with more.
-        for (const bad of [
-          { attemptId: m4aTestId(0xbad) },
-          { envelopeHash: hash(9) },
-          { action: M4A_ACTION_FOR_DIRECTION.rollback },
-          { effect: 'unknown' },
-          { receiverSeq: 0 },
-          { receiverSeq: 1.5 },
-          { reportedAt: -1 },
-          { note: 'extra' },
-        ]) {
+        // A confirmation of another attempt or envelope, another kind of answer, one the receiver did not record (no
+        // place in its order), out of the receiver order, with more or other fields, or a refusal that is the sender's
+        // or not from the closed lists.
+        for (const [bad, refusal] of [
+          [{ attemptId: m4aTestId(0xbad) }, {}],
+          [{ envelopeHash: hash(9) }, {}],
+          [{ kind: 'terminal' }, {}],
+          [{ receiverSeq: null }, {}],
+          [{ receiverSeq: 0 }, {}],
+          [{ receiverSeq: 1.5 }, {}],
+          [{ replayed: 'no' }, {}],
+          [{ note: 'extra' }, {}],
+          [{ reportedAt: T0 }, {}],
+          [{}, { cause: 'sender_policy' }],
+          [{}, { cause: 'not_reserved' }],
+          [{}, { cause: 'Free text' }],
+          [{}, { code: 'm4a_unknown' }],
+          [{}, { reason: 'because' }],
+          [{}, { staleReasons: ['later'] }],
+          [{}, { checks: ['Free text'] }],
+          // Well-formed names that are not on the closed lists, and a check named twice.
+          [{}, { cause: 'receiver_mood' }],
+          [{}, { checks: ['not_a_check'] }],
+          [{}, { checks: ['window_closed', 'window_closed'] }],
+          [{}, { attemptId: 'A' }],
+          [{}, { note: 'extra' }],
+        ] as const) {
           await assert.rejects(
-            fail({ failure: 'definite_rejection', confirmation: confirmationOf(1, bad) }),
+            fail({ failure: 'definite_rejection', confirmation: confirmationOf(1, bad, refusal) }),
             InvalidDataError,
-            JSON.stringify(bad),
+            JSON.stringify([bad, refusal]),
           );
         }
-        // An accounted end needs, besides, a current observation that shows no effect, and a confirmation after the
-        // admission.
-        await assert.rejects(
-          fail({ failure: 'terminal_accounted', confirmation: confirmationOf(1) }),
-          InvalidDataError,
-        );
-        const present = await t.store.recordObservation(seen(1, 1, T0 + 4 * MIN));
-        await assert.rejects(
-          fail({
-            failure: 'terminal_accounted',
-            confirmation: confirmationOf(1),
-            verifiedByObservationId: present.record.observationId,
-          }),
-          InvalidDataError,
-        );
+        // What a recorded refusal proves (ADR 0057, "What a receiver answer proves"): the attempt was not admitted. It
+        // confirms a definite rejection and nothing else: never an accounted end or a partial one, and never next to an
+        // admission, whatever observation comes with it.
         const absent = await t.store.recordObservation(
-          seen(1, 2, T0 + 4 * MIN + 1, { slot: 'absent', ownerAttemptId: null }),
+          seen(1, 1, T0 + 4 * MIN, { slot: 'absent', ownerAttemptId: null }),
         );
-        const admission = { admittedAt: T0 + 3 * MIN + 2, receiverSeq: 20 };
-        await assert.rejects(
-          fail({
-            failure: 'terminal_accounted',
-            confirmation: confirmationOf(1),
-            verifiedByObservationId: absent.record.observationId,
-            admission,
-          }),
-          InvalidDataError,
-          'a confirmation that does not follow the admission',
-        );
+        const terminal = terminalOf(1, 'created', T0 + 3 * MIN + 2, 20);
+        for (const [label, over] of [
+          [
+            'an accounted end on a refusal',
+            { failure: 'terminal_accounted', confirmation: confirmationOf(1) },
+          ],
+          [
+            'an accounted end on a refusal, with an observation of no effect',
+            {
+              failure: 'terminal_accounted',
+              confirmation: confirmationOf(1),
+              verifiedByObservationId: absent.record.observationId,
+            },
+          ],
+          [
+            'an accounted end on a refusal and an admission',
+            {
+              failure: 'terminal_accounted',
+              confirmation: confirmationOf(1, { receiverSeq: 21 }),
+              verifiedByObservationId: absent.record.observationId,
+              terminal,
+            },
+          ],
+          [
+            'an accounted end on an admission alone',
+            {
+              failure: 'terminal_accounted',
+              verifiedByObservationId: absent.record.observationId,
+              terminal,
+            },
+          ],
+          [
+            'a rejection on a refusal and an admission',
+            {
+              failure: 'definite_rejection',
+              confirmation: confirmationOf(1, { receiverSeq: 21 }),
+              terminal,
+            },
+          ],
+        ] as const) {
+          await assert.rejects(fail(over), InvalidDataError, label);
+        }
         assert.equal((await t.store.getAttempt(ids.attempt))?.outcome, null);
         assert.equal((await t.store.slotHead(3, 'lab-marker'))?.released, false);
         const input = {
-          failure: 'terminal_accounted',
+          failure: 'definite_rejection',
           confirmation: confirmationOf(1, { receiverSeq: 21 }),
-          verifiedByObservationId: absent.record.observationId,
-          admission,
         } as const;
         const done = await fail(input);
+        // What the store holds is what the API may show: the view of the contract takes it as it is.
+        const view = M4aAttemptViewSchema.safeParse(m4aAttemptView(done.record));
+        assert.ok(view.success, JSON.stringify(view.error?.issues));
         assert.equal(done.record.outcome?.guard, 'released');
+        assert.equal(done.record.outcome.terminal, null);
         assert.deepEqual(done.record.outcome.confirmation, confirmationOf(1, { receiverSeq: 21 }));
         assert.equal((await fail(input)).replayed, true);
         const reopened = (await t.reopen?.()) ?? t.store;
@@ -1618,12 +1994,12 @@ export function runM4aStoreContract(
     });
 
     it('verifies only by an observation made after the claim, in the run’s order and strictly by the clock', async () => {
-      const succeed = (t: M4aStoreUnderTest, observationId: string, now: number) =>
+      const succeed = (t: M4aSuiteStore, observationId: string, now: number) =>
         t.store.recordOutcome(
           outcomeOf(m4aIds(1).attempt, {
             outcome: 'succeeded',
             verifiedByObservationId: observationId,
-            admission: { admittedAt: now - 2, receiverSeq: 5 },
+            terminal: terminalOf(1, 'created', now - 2, 5),
             now,
           }),
         );
@@ -1821,7 +2197,7 @@ export function runM4aStoreContract(
           outcomeOf(third.ids.attempt, {
             outcome: 'rolled_back',
             verifiedByObservationId: gone.record.observationId,
-            admission: { admittedAt: T0 + 12 * MIN + 2, receiverSeq: 30 },
+            terminal: terminalOf(5, 'removed', T0 + 12 * MIN + 2, 30),
             now: T0 + 14 * MIN,
           }),
         );
@@ -1830,6 +2206,456 @@ export function runM4aStoreContract(
           requested(t, 6, 'rollback', source.attempt),
           refusedWith('m4a_rollback_unavailable', 'already_rolled_back'),
         );
+      });
+    });
+    it('lets a new rollback follow a remove the receiver refused, which is no partial removal', async () => {
+      await withStore(make, {}, async (t) => {
+        const source = await succeeded(t, 1);
+        const rollback = await approved(t, 2, T0 + 6 * MIN, 'rollback', source.attempt);
+        await t.store.reserve({ runId: rollback.ids.run, actor: OWNER, now: T0 + 7 * MIN });
+        await claim(t, 2, T0 + 7 * MIN + 1, 'rollback');
+        // The receiver refused the remove and recorded it; a fresh look shows the marker of the create still there.
+        const kept = await t.store.recordObservation(
+          seen(2, 1, T0 + 8 * MIN, {
+            purpose: 'verify_rollback',
+            slot: 'present_owned',
+            ownerAttemptId: source.attempt,
+          }),
+        );
+        assert.equal(kept.record.noLateWriter, 'proven');
+        // An adapter that mixes up the answers hands on the create's terminal answer (its confirmation) for this remove,
+        // or the remove's own with the create's effect or another envelope: none is this operation's terminal answer, so
+        // nothing is recorded, the guard stays held and the removal of the create stays open.
+        for (const [label, terminal] of [
+          ['the create’s answer', terminalOf(1, 'created', T0 + 3 * MIN + 2, 11)],
+          ['the create’s answer, as a removal', terminalOf(1, 'removed', T0 + 3 * MIN + 2, 11)],
+          ['the create’s effect', terminalOf(2, 'created', T0 + 7 * MIN + 2, 30)],
+          [
+            'another envelope',
+            terminalOf(2, 'removed', T0 + 7 * MIN + 2, 30, { envelopeHash: hash(9) }),
+          ],
+        ] as const) {
+          for (const [outcome, unverified] of [
+            ['rollback_partial', ['slot_absent']],
+            ['rolled_back', []],
+          ] as const) {
+            await assert.rejects(
+              t.store.recordOutcome(
+                outcomeOf(rollback.ids.attempt, {
+                  outcome,
+                  unverified,
+                  verifiedByObservationId:
+                    outcome === 'rolled_back' ? kept.record.observationId : null,
+                  terminal,
+                  now: T0 + 9 * MIN,
+                }),
+              ),
+              InvalidDataError,
+              `${label}, ${outcome}`,
+            );
+          }
+        }
+        assert.equal((await t.store.getAttempt(rollback.ids.attempt))?.outcome, null);
+        assert.equal((await t.store.slotHead(3, 'lab-marker'))?.released, false);
+        // A refusal proves the remove was not admitted: it is no partial removal, with or without the refusal named.
+        for (const confirmation of [null, confirmationOf(2)]) {
+          await assert.rejects(
+            t.store.recordOutcome(
+              outcomeOf(rollback.ids.attempt, {
+                outcome: 'rollback_partial',
+                unverified: ['slot_absent'],
+                confirmation,
+                now: T0 + 9 * MIN,
+              }),
+            ),
+            InvalidDataError,
+          );
+        }
+        const rejected = await t.store.recordOutcome(
+          outcomeOf(rollback.ids.attempt, {
+            failure: 'definite_rejection',
+            confirmation: confirmationOf(2),
+            now: T0 + 9 * MIN,
+          }),
+        );
+        assert.equal(rejected.record.outcome?.guard, 'released');
+        // The marker is still the create's: a new rollback may ask for it, and takes the slot.
+        const next = await approved(t, 3, T0 + 10 * MIN, 'rollback', source.attempt);
+        const reserved = await t.store.reserve({
+          runId: next.ids.run,
+          actor: OWNER,
+          now: T0 + 11 * MIN,
+        });
+        assert.equal(reserved.record.rollbackOfAttemptId, source.attempt);
+      });
+    });
+  });
+  // What a later look at the slot, an input changed while a write waits, a closed run and the uniqueness of the IDs mean.
+  describe(`the order and the inputs of the M4a store (${label})`, { skip }, () => {
+    const proofOf = (n: number, serial: number, at: number) =>
+      seen(n, serial, at, { purpose: 'reconcile', slot: 'absent', ownerAttemptId: null });
+    const evidenceFor = (t: M4aSuiteStore, n: number, observationId: string, now: number) =>
+      t.store.recordEvidence({
+        evidenceId: m4aTestId(n * 0x100 + 0xe1),
+        attemptId: m4aIds(n).attempt,
+        observationId,
+        accounted: EVIDENCE,
+        now,
+      });
+    const resolutionOf = (n: number, evidenceId: string, now: number, resolution = 0xf2) => ({
+      runId: m4aIds(n).run,
+      request: {
+        decision: 'resolve_no_effect' as const,
+        idempotencyKey: m4aTestId(n * 0x100 + 0xf1),
+        attemptId: m4aIds(n).attempt,
+        evidenceId,
+      },
+      resolutionId: m4aTestId(n * 0x100 + resolution),
+      actor: OWNER,
+      stepUp: true,
+      now,
+    });
+
+    it('refutes a proof by any later observation of the same physical slot, of the same millisecond too', async () => {
+      const at = T0 + 10 * MIN;
+      // A look at the slot for another run, with no attempt, made in the same millisecond as the proof.
+      await withStore(make, {}, async (t) => {
+        const { ids } = await lost(t, 1);
+        const proof = await t.store.recordObservation(proofOf(1, 1, at));
+        const evidence = await evidenceFor(t, 1, proof.record.observationId, at);
+        await requested(t, 2);
+        await t.store.recordObservation(
+          seen(2, 1, at, {
+            attemptId: null,
+            purpose: 'inspect',
+            slot: 'present_foreign',
+            ownerAttemptId: null,
+          }),
+        );
+        await assert.rejects(
+          t.store.resolveNoEffect(resolutionOf(1, evidence.record.evidenceId, at + 1)),
+          refusedWith('m4a_resolution_refused', 'evidence_stale'),
+        );
+        assert.equal((await t.store.getAttempt(ids.attempt))?.release, null);
+      });
+      // A lost remove whose proof shows the marker kept, and then the create's own run sees the slot empty.
+      await withStore(make, {}, async (t) => {
+        const source = await succeeded(t, 1);
+        const rollback = await approved(t, 2, T0 + 6 * MIN, 'rollback', source.attempt);
+        await t.store.reserve({ runId: rollback.ids.run, actor: OWNER, now: T0 + 7 * MIN });
+        await claim(t, 2, T0 + 7 * MIN + 1, 'rollback');
+        await t.store.recordOutcome({
+          attemptId: rollback.ids.attempt,
+          outcome: 'lost',
+          failure: null,
+          uncertainty: 'admission',
+          unverified: [],
+          verifiedByObservationId: null,
+          confirmation: null,
+          terminal: null,
+          now: T0 + 8 * MIN,
+        });
+        const kept = await t.store.recordObservation(
+          seen(2, 1, at, { purpose: 'reconcile', ownerAttemptId: source.attempt }),
+        );
+        const evidence = await evidenceFor(t, 2, kept.record.observationId, at);
+        await t.store.recordObservation(
+          seen(1, 9, at, {
+            purpose: 'reconcile',
+            attemptId: source.attempt,
+            slot: 'absent',
+            ownerAttemptId: null,
+          }),
+        );
+        await assert.rejects(
+          t.store.resolveNoEffect(resolutionOf(2, evidence.record.evidenceId, at + 1)),
+          refusedWith('m4a_resolution_refused', 'evidence_stale'),
+        );
+        assert.equal((await t.store.getAttempt(rollback.ids.attempt))?.release, null);
+      });
+    });
+
+    it('takes no look at the slot that arrived late for a fresh one: a later look recorded first refutes it', async () => {
+      const at = T0 + 10 * MIN;
+      await withStore(make, {}, async (t) => {
+        const { ids } = await lost(t, 1);
+        await requested(t, 2);
+        // Run 2 looks at the slot at `at + 5` and sees a foreign marker; its record arrives first.
+        await t.store.recordObservation(
+          seen(2, 1, at + 5, {
+            attemptId: null,
+            purpose: 'inspect',
+            slot: 'present_foreign',
+            ownerAttemptId: null,
+          }),
+        );
+        // The proof of run 1, made earlier (`at`), arrives after it: it is last in receipt order, not the latest look.
+        const proof = await t.store.recordObservation({ ...proofOf(1, 1, at), now: at + 6 });
+        const evidence = await evidenceFor(t, 1, proof.record.observationId, at + 7);
+        await assert.rejects(
+          t.store.resolveNoEffect(resolutionOf(1, evidence.record.evidenceId, at + 8)),
+          refusedWith('m4a_resolution_refused', 'evidence_stale'),
+        );
+        assert.equal((await t.store.getAttempt(ids.attempt))?.release, null);
+      });
+      // A look of the same millisecond recorded first: the two cannot be ordered, so the proof is not the latest.
+      await withStore(make, {}, async (t) => {
+        const { ids } = await lost(t, 1);
+        await requested(t, 2);
+        await t.store.recordObservation(
+          seen(2, 1, at, {
+            attemptId: null,
+            purpose: 'inspect',
+            slot: 'present_foreign',
+            ownerAttemptId: null,
+          }),
+        );
+        const proof = await t.store.recordObservation({ ...proofOf(1, 1, at), now: at + 1 });
+        const evidence = await evidenceFor(t, 1, proof.record.observationId, at + 2);
+        await assert.rejects(
+          t.store.resolveNoEffect(resolutionOf(1, evidence.record.evidenceId, at + 3)),
+          refusedWith('m4a_resolution_refused', 'evidence_stale'),
+        );
+        assert.equal((await t.store.getAttempt(ids.attempt))?.release, null);
+      });
+    });
+
+    it('decides at its clock after waiting for the slot, not at the time the write was called', async () => {
+      const inspect = (at: number) =>
+        untimed(
+          seen(2, 1, at, {
+            attemptId: null,
+            purpose: 'inspect',
+            slot: 'absent',
+            ownerAttemptId: null,
+          }),
+        );
+      // A claim called just before the approval's deadline that gets the slot at the deadline sends nothing; giving the
+      // send up at the same instant needs no usable approval.
+      for (const kind of ['claimed', 'abandoned'] as const) {
+        const gate = writeGate();
+        await withStore(make, { hooks: gate.hooks }, async (t) => {
+          const { ids, decision } = await approved(t, 1);
+          const until = decision.validUntil ?? 0;
+          await t.store.reserve({ runId: ids.run, actor: OWNER, now: T0 + 3 * MIN });
+          await t.setRun(ids.run, m4aHeld());
+          await requested(t, 2);
+          t.clock.time = until - 2;
+          const held = gate.hold('recordObservation');
+          const looking = t.raw.recordObservation(inspect(until - 2));
+          await held.reached;
+          t.clock.time = until - 1;
+          const request = claimOf(1, until - 1);
+          const dispatching =
+            kind === 'claimed' ? t.raw.claimDispatch(request) : t.raw.abandonDispatch(request);
+          await tick();
+          t.clock.time = until;
+          held.release();
+          await looking;
+          const answer = await dispatching;
+          const dispatch = (await t.store.getAttempt(ids.attempt))?.dispatch ?? null;
+          if (kind === 'claimed') {
+            // The caller owns the attempt, and the approval ended at the store's clock: not `not_owner`, so that it
+            // closes the attempt it never sent, and only through a committed abandonment.
+            assert.deepEqual(answer, { kind: 'approval_unusable' });
+            assert.equal(dispatch, null);
+            assert.deepEqual(await t.store.abandonDispatch(claimOf(1, until)), {
+              kind: 'abandoned',
+            });
+            // Once the attempt is closed (or claimed by another), a late claim is `not_owner`: nothing to close.
+            assert.deepEqual(await t.store.claimDispatch(claimOf(1, until + 1)), {
+              kind: 'not_owner',
+            });
+          } else {
+            assert.deepEqual(answer, { kind: 'abandoned' });
+            assert.equal(dispatch?.at, until);
+          }
+        });
+      }
+      // A reservation called before the deadline that gets the slot at it is refused, and reserves nothing.
+      {
+        const gate = writeGate();
+        await withStore(make, { hooks: gate.hooks }, async (t) => {
+          const { ids, decision } = await approved(t, 1);
+          const until = decision.validUntil ?? 0;
+          await requested(t, 2);
+          t.clock.time = until - 2;
+          const held = gate.hold('recordObservation');
+          const looking = t.raw.recordObservation(inspect(until - 2));
+          await held.reached;
+          t.clock.time = until - 1;
+          const reserving = t.raw.reserve({ runId: ids.run, actor: OWNER });
+          await tick();
+          t.clock.time = until;
+          held.release();
+          await looking;
+          await assert.rejects(reserving, refusedWith('m4a_approval_stale'));
+          assert.equal(await t.store.getAttempt(ids.attempt), null);
+          assert.equal(await t.store.slotHead(3, 'lab-marker'), null);
+        });
+      }
+      // An outcome called while its verifying look is 300 s old at most that gets the slot past that is refused.
+      {
+        const gate = writeGate();
+        await withStore(make, { hooks: gate.hooks }, async (t) => {
+          const { ids } = await approved(t, 1);
+          await t.store.reserve({ runId: ids.run, actor: OWNER, now: T0 + 3 * MIN });
+          await claim(t, 1, T0 + 3 * MIN + 1);
+          const look = await t.store.recordObservation(seen(1, 1, T0 + 4 * MIN));
+          const oldest = T0 + 4 * MIN + 300_000;
+          t.clock.time = oldest - 1;
+          // A write that holds the run and the slot and adds no look of its own.
+          const held = gate.hold('recordEvidence');
+          const accounting = t.raw.recordEvidence({
+            evidenceId: m4aTestId(0x1e1),
+            attemptId: ids.attempt,
+            observationId: look.record.observationId,
+            accounted: EVIDENCE,
+          });
+          await held.reached;
+          const recording = t.raw.recordOutcome({
+            attemptId: ids.attempt,
+            outcome: 'succeeded',
+            failure: null,
+            uncertainty: null,
+            unverified: [],
+            verifiedByObservationId: look.record.observationId,
+            confirmation: null,
+            terminal: terminalOf(1, 'created', T0 + 3 * MIN + 2, 11),
+          });
+          await tick();
+          t.clock.time = oldest + 1;
+          held.release();
+          await accounting;
+          await assert.rejects(recording, InvalidDataError);
+          assert.equal((await t.store.getAttempt(ids.attempt))?.outcome, null);
+        });
+      }
+    });
+
+    it('keeps the inputs it was called with, whatever the caller changes while the write waits', async () => {
+      await withStore(make, {}, async (t) => {
+        const { ids } = await approved(t, 1);
+        await t.store.reserve({ runId: ids.run, actor: OWNER, now: T0 + 3 * MIN });
+        await claim(t, 1, T0 + 3 * MIN + 1);
+        const foreign = await t.store.recordObservation(
+          seen(1, 1, T0 + 4 * MIN, { slot: 'present_foreign', ownerAttemptId: null }),
+        );
+        // An observation input changed after the call: the store records what it was called with. (The store itself,
+        // not the timed wrapper: the wrapper's own copy would hide a store that keeps the caller's object.)
+        const look = untimed(seen(1, 2, T0 + 4 * MIN + 1));
+        t.clock.time = T0 + 4 * MIN + 1;
+        const looking = t.raw.recordObservation(look);
+        (look as unknown as Record<string, unknown>)['slot'] = 'absent';
+        (look as unknown as Record<string, unknown>)['ownerAttemptId'] = null;
+        const fresh = await looking;
+        assert.equal(fresh.record.slot, 'present_owned');
+        // An outcome whose verifying observation is changed after the call (to one that does not show the success).
+        const input = {
+          attemptId: ids.attempt,
+          outcome: 'succeeded' as const,
+          failure: null,
+          uncertainty: null,
+          unverified: [],
+          verifiedByObservationId: fresh.record.observationId,
+          confirmation: null,
+          terminal: terminalOf(1, 'created', T0 + 3 * MIN + 2, 5),
+        };
+        t.clock.time = T0 + 5 * MIN;
+        const recording = t.raw.recordOutcome(input);
+        (input as unknown as Record<string, unknown>)['verifiedByObservationId'] =
+          foreign.record.observationId;
+        // And its terminal answer, to another attempt's: the store bound the one it was called with.
+        (input.terminal as unknown as Record<string, unknown>)['attemptId'] = m4aIds(2).attempt;
+        const done = await recording;
+        assert.equal(done.record.outcome?.verifiedByObservationId, fresh.record.observationId);
+        assert.equal(done.record.outcome.terminal?.attemptId, ids.attempt);
+        assert.equal(
+          (await t.store.getAttempt(ids.attempt))?.outcome?.verifiedByObservationId,
+          fresh.record.observationId,
+        );
+      });
+      await withStore(make, {}, async (t) => {
+        const { ids } = await lost(t, 1);
+        const at = T0 + 10 * MIN;
+        const proof = await t.store.recordObservation(proofOf(1, 1, at));
+        const evidence = await evidenceFor(t, 1, proof.record.observationId, at);
+        const resolution = untimed(resolutionOf(1, evidence.record.evidenceId, at + 1));
+        t.clock.time = at + 1;
+        const resolving = t.raw.resolveNoEffect(resolution);
+        (resolution.request as unknown as Record<string, unknown>)['evidenceId'] = m4aTestId(0xbad);
+        const done = await resolving;
+        assert.equal(done.record.resolution?.evidenceId, evidence.record.evidenceId);
+        assert.equal(done.record.attemptId, ids.attempt);
+      });
+    });
+
+    it('closes a run that ended before its attempt was reserved: a new rollback may follow, and it never reserves', async () => {
+      await withStore(make, {}, async (t) => {
+        const source = await succeeded(t, 1);
+        // A rollback requested and then cancelled before anybody decided on it: the run is final.
+        const { ids: cancelled } = await requested(t, 2, 'rollback', source.attempt);
+        await t.setRun(cancelled.run, { state: 'cancelled', workerId: null, leaseExpiresAt: null });
+        const next = await approved(t, 3, T0 + 6 * MIN, 'rollback', source.attempt);
+        assert.equal((await t.store.getRequest(next.ids.run))?.rollbackOfAttemptId, source.attempt);
+        // An apply approved and then cancelled before its reservation never takes the slot afterwards.
+        const apply = await approved(t, 4, T0 + 2 * MIN, 'apply', null, 6);
+        await t.setRun(apply.ids.run, { state: 'cancelled', workerId: null, leaseExpiresAt: null });
+        await assert.rejects(
+          t.store.reserve({ runId: apply.ids.run, actor: OWNER, now: T0 + 3 * MIN }),
+          refusedWith('m4a_decision_conflict'),
+        );
+        assert.equal(await t.store.getAttempt(apply.ids.attempt), null);
+        assert.equal(await t.store.slotHead(6, 'lab-marker'), null);
+      });
+    });
+
+    it('keeps an approval ID and a resolution ID to one record each, and refuses another spelling of an ID on a read', async () => {
+      await withStore(make, {}, async (t) => {
+        const first = await requested(t, 1);
+        const other = m4aIds(2);
+        await t.createRun(other.run, m4aRunBinding(2));
+        await assert.rejects(
+          t.store.recordRequest({
+            request: { idempotencyKey: other.key },
+            plan: m4aPlan(2),
+            approvalId: first.ids.approval,
+            requestedBy: OPERATOR,
+            now: T0,
+          }),
+          StateConflictError,
+        );
+        assert.equal(await t.store.getRequest(other.run), null);
+        // Two lost attempts on two installations, resolved under one resolution ID: the second is refused.
+        const a = await lost(t, 3, 5);
+        const b = await lost(t, 4, 6);
+        const at = T0 + 10 * MIN;
+        const proofA = await t.store.recordObservation({ ...proofOf(3, 1, at), targetEpoch: 5 });
+        const proofB = await t.store.recordObservation({ ...proofOf(4, 1, at), targetEpoch: 6 });
+        const evidenceA = await evidenceFor(t, 3, proofA.record.observationId, at);
+        const evidenceB = await evidenceFor(t, 4, proofB.record.observationId, at);
+        await t.store.resolveNoEffect(resolutionOf(3, evidenceA.record.evidenceId, at + 1, 0xf2));
+        await assert.rejects(
+          t.store.resolveNoEffect({
+            ...resolutionOf(4, evidenceB.record.evidenceId, at + 1, 0xf2),
+            resolutionId: m4aTestId(3 * 0x100 + 0xf2),
+          }),
+          StateConflictError,
+        );
+        assert.equal((await t.store.getAttempt(b.ids.attempt))?.release, null);
+        // Reads take the canonical form only, as writes do.
+        const upper = first.ids.run.toUpperCase();
+        for (const read of [
+          () => t.store.getRequest(upper),
+          () => t.store.findRequest(first.ids.key.toUpperCase()),
+          () => t.store.getDecision(upper),
+          () => t.store.getRevocation(first.ids.approval.toUpperCase()),
+          () => t.store.getAttempt(a.ids.attempt.toUpperCase()),
+          () => t.store.listObservations(upper),
+          () => t.store.getEvidence(evidenceA.record.evidenceId.toUpperCase()),
+        ]) {
+          await assert.rejects(read(), InvalidDataError);
+        }
       });
     });
   });

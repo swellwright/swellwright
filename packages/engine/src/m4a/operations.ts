@@ -10,6 +10,11 @@
 //
 // Every identifier is a lower-case canonical UUID, refused otherwise before it is digested, locked or looked up: the
 // database compares UUIDs without case, the locks and the digests do not.
+//
+// Time is the store's trusted clock (`M4aUnit.now`), read once per operation after every lock it takes: a write may wait
+// for a lock past a lease, an approval's deadline or the freshness of an observation, so nothing the caller read before
+// it decides on time, and every time a record keeps is that reading. Every operation copies its input before its first
+// await: what it checks is what it writes, whatever the caller does to its object meanwhile.
 
 import {
   CreateM4aRunRequestSchema,
@@ -21,6 +26,7 @@ import {
   M4aDecisionRequestSchema,
   M4aObservationViewSchema,
   M4aPlanSchema,
+  M4aReceiverRefusalSchema,
   RequestM4aRollbackRequestSchema,
   type CreateM4aRunRequest,
   type M4aDecisionRequest,
@@ -35,6 +41,8 @@ import { canonicalJson, sha256Hex } from '../plan.js';
 import { InvalidDataError, NotFoundError, StateConflictError } from '../store.js';
 import {
   M4A_AUDIT_OBJECT_TYPES,
+  M4A_SENDER_REFUSAL_CAUSES,
+  M4A_TERMINAL_EFFECT_FOR_DIRECTION,
   M4aRefusedError,
   type M4aActorRef,
   type M4aAttemptRecord,
@@ -46,9 +54,11 @@ import {
   type M4aEventType,
   type M4aEvidenceAccounted,
   type M4aEvidenceRecord,
-  type M4aFailureConfirmation,
   type M4aObservationRecord,
+  type M4aRecordedRefusal,
+  type M4aRecordedTerminal,
   type M4aOutcomeRecord,
+  type M4aReceiverRefusal,
   type M4aReleaseRecord,
   type M4aRequestRecord,
   type M4aResolutionRecord,
@@ -87,6 +97,11 @@ export interface M4aRunRow {
 
 /** What a store gives the rules: reads after the locks, and writes that stand or fall together. */
 export interface M4aUnit {
+  /**
+   * The store's trusted clock, in milliseconds. The rules read it after every lock of the operation is held, and decide
+   * on time and stamp their records with that reading only.
+   */
+  now(): number;
   /** Serialise everything that uses one idempotency key (across runs and kinds of request). */
   lockKey(key: string): Promise<void>;
   /** The lock of the run, the same one the run store takes; fails with `NotFoundError` when there is no such run. */
@@ -101,6 +116,7 @@ export interface M4aUnit {
   keyOwner(key: string): Promise<M4aKeyOwner | null>;
   request(runId: string): Promise<M4aRequestRecord | null>;
   requestByAttempt(attemptId: string): Promise<M4aRequestRecord | null>;
+  requestByApproval(approvalId: string): Promise<M4aRequestRecord | null>;
   /** Every rollback request that undoes this attempt, oldest first (in the order of their audit events). */
   rollbacksOf(sourceAttemptId: string): Promise<readonly M4aRequestRecord[]>;
   decision(runId: string): Promise<M4aDecisionRecord | null>;
@@ -111,13 +127,23 @@ export interface M4aUnit {
   /** The observations of an attempt, in the order of their run events. */
   observationsOf(attemptId: string): Promise<readonly M4aObservationRecord[]>;
   /**
-   * Whether something newer was seen than this observation: a later observation of its attempt (by run event), or an
-   * observation of the same target and installation made later (by the control plane's clock), in any run.
+   * The highest `slotSeq` of the physical slot `(targetEpoch, slot)`, 0 when it was never observed. Read under
+   * `lockSlot`, so the next observation of the slot takes the next number.
    */
-  newerObservation(observation: M4aObservationRecord): Promise<boolean>;
+  lastSlotSeq(targetEpoch: number, slot: string): Promise<number>;
+  /**
+   * Whether this observation may not be the latest look at the physical slot `(observation.targetEpoch, slot)`: another
+   * observation of it, in any run, of any attempt or none, that was recorded after it (a higher `slotSeq`) or that was
+   * made no earlier than it (`observedAt` at or after its own, whatever order the records arrived in). Either one
+   * refutes it: receipt order alone never turns a look that arrived late into the latest one, and a look of the same
+   * millisecond cannot be ordered at all.
+   */
+  newerObservation(observation: M4aObservationRecord, slot: string): Promise<boolean>;
   evidence(evidenceId: string): Promise<M4aEvidenceRecord | null>;
   /** Whether a resolution already rests on this evidence. */
   evidenceUsed(evidenceId: string): Promise<boolean>;
+  /** Whether a resolution with this ID exists. */
+  resolutionTaken(resolutionId: string): Promise<boolean>;
 
   /** Appends the next event of the run and answers with its number. */
   emit(runId: string, at: number, type: M4aEventType, data: M4aEventData): Promise<number>;
@@ -140,7 +166,8 @@ export interface M4aUnit {
     request: M4aRequestRecord,
     dispatch: M4aDispatchRecord,
   ): Promise<void>;
-  insertObservation(record: M4aObservationRecord): Promise<void>;
+  /** The observation of the physical slot `(record.targetEpoch, slot)`, at its place `record.slotSeq` among its looks. */
+  insertObservation(record: M4aObservationRecord, slot: string): Promise<void>;
   insertEvidence(record: M4aEvidenceRecord): Promise<void>;
   /** The outcome and, when it releases the guard, the release: one write. */
   insertOutcome(
@@ -161,10 +188,26 @@ const EVIDENCE_MAX_AGE_MS = M4A_EVIDENCE_MAX_AGE_SECONDS * 1000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 /** The state in which an executor of each direction holds its run (ADR 0048, `LEASED_RUN_STATES`). */
 const EXECUTING_STATE = { apply: 'running', rollback: 'rolling_back' } as const;
+/** The final states of a run (ADR 0048): a run in one of them never moves again, so it never reserves either. */
+const FINAL_RUN_STATES: ReadonlySet<string> = new Set([
+  'succeeded',
+  'failed',
+  'cancelled',
+  'rolled_back',
+  'rollback_partial',
+]);
 
 const invalid = (message: string): never => {
   throw new InvalidDataError(message);
 };
+
+/**
+ * A deep copy of what the caller gave, taken before the first await of an operation (and by a store when it is called,
+ * before it queues the write): the object the caller holds can change while the write waits; the copy cannot.
+ */
+export function m4aSnapshot<T>(value: T): T {
+  return structuredClone(value);
+}
 
 function assertTime(value: number, what: string): void {
   if (!Number.isSafeInteger(value) || value < 0) {
@@ -172,11 +215,23 @@ function assertTime(value: number, what: string): void {
   }
 }
 
+/** The store's clock, read after the locks: a time it can decide on and keep. */
+function clock(u: M4aUnit): number {
+  const now = u.now();
+  assertTime(now, 'The clock of the store');
+  return now;
+}
+
 /** A lower-case canonical UUID, the only form the store accepts (no upper case, no braces). */
 function assertId(value: unknown, what: string): asserts value is string {
   if (typeof value !== 'string' || !UUID.test(value)) {
     invalid(`${what} is not a lower-case canonical UUID.`);
   }
+}
+
+/** For the reads of a store: the same canonical form as for its writes, refused otherwise (`InvalidDataError`). */
+export function m4aAssertId(value: unknown, what: string): asserts value is string {
+  assertId(value, what);
 }
 
 function assertOptionalId(value: string | null, what: string): void {
@@ -292,6 +347,13 @@ async function rollbackStanding(
     }
     return 'ended';
   }
+  // No attempt, and the run is final (cancelled or failed before anything was reserved): it never reserves (see
+  // `reserve`), so it can never remove the marker. A final state is never left, so reading it without the run's lock
+  // is safe; a state that is not final yet keeps the rollback open.
+  const row = await u.run(rollback.runId);
+  if (row !== null && FINAL_RUN_STATES.has(row.state)) {
+    return 'ended';
+  }
   const decision = await u.decision(rollback.runId);
   if (decision === null) {
     return 'open';
@@ -308,9 +370,9 @@ async function rollbackStanding(
 
 export async function recordRequest(
   u: M4aUnit,
-  input: NewM4aRequest,
+  given: NewM4aRequest,
 ): Promise<M4aWrite<M4aRequestRecord>> {
-  assertTime(input.now, 'now');
+  const input = m4aSnapshot(given);
   assertId(input.approvalId, 'The approval ID');
   assertActor(input.requestedBy, 'The ID of the person who asked');
   const plan = parse<M4aPlan>(M4aPlanSchema, input.plan, 'The plan');
@@ -360,11 +422,17 @@ export async function recordRequest(
   if ((await u.requestByAttempt(plan.binding.attemptId)) !== null) {
     throw new StateConflictError('The attempt ID is used by another run.');
   }
+  if ((await u.requestByApproval(input.approvalId)) !== null) {
+    throw new StateConflictError('The approval ID is used by another run.');
+  }
   let rollbackOfRunId: string | null = null;
   if (source !== null) {
     // Two rollbacks of one create are requested by different runs with different keys: the slot is what they share, so
     // the second waits here and then sees the first (run, then key, then slot, as everywhere).
     await u.lockSlot(plan.binding.targetEpoch, plan.binding.slot);
+  }
+  const now = clock(u);
+  if (source !== null) {
     const of = await u.requestByAttempt(source);
     const attempt = of === null ? null : await u.attempt(source);
     if (of?.direction !== 'apply' || attempt === null) {
@@ -386,7 +454,7 @@ export async function recordRequest(
     // still perform it; one that was rejected, revoked, lapsed unreserved or ended without effect leaves the marker,
     // and ADR 0057 continues with a new run.
     for (const earlier of await u.rollbacksOf(source)) {
-      const standing = await rollbackStanding(u, earlier, input.now);
+      const standing = await rollbackStanding(u, earlier, now);
       if (standing === 'performed') {
         throw new M4aRefusedError('m4a_rollback_unavailable', { reason: 'already_rolled_back' });
       }
@@ -435,7 +503,7 @@ export async function recordRequest(
     targetEpoch: plan.binding.targetEpoch,
     slot: plan.binding.slot,
     requestedBy: input.requestedBy,
-    requestedAt: input.now,
+    requestedAt: now,
     auditSeq,
   };
   await u.insertKey(request.idempotencyKey, { kind: 'request', digest, runId });
@@ -448,9 +516,9 @@ export async function recordRequest(
 
 export async function recordDecision(
   u: M4aUnit,
-  input: NewM4aDecision,
+  given: NewM4aDecision,
 ): Promise<M4aWrite<M4aDecisionRecord>> {
-  assertTime(input.now, 'now');
+  const input = m4aSnapshot(given);
   assertId(input.runId, 'The run ID');
   assertActor(input.actor, 'The ID of the person who decides');
   const request = parse<M4aDecisionRequest>(
@@ -476,7 +544,8 @@ export async function recordDecision(
   if ((await u.decision(input.runId)) !== null) {
     throw new M4aRefusedError('m4a_decision_conflict', { runId: input.runId });
   }
-  if (input.now < run.requestedAt) {
+  const now = clock(u);
+  if (now < run.requestedAt) {
     invalid('A request is decided after it was made.');
   }
   const approve = request.decision === 'approve';
@@ -498,20 +567,20 @@ export async function recordDecision(
     if (self && request.confirmSelfApproval !== true) {
       invalid('Approving one’s own request is a deliberate choice: confirm it.');
     }
-    if (input.now >= notAfter) {
+    if (now >= notAfter) {
       stale.push('window_closed');
     }
-    if (input.now >= evidenceExpiresAt) {
+    if (now >= evidenceExpiresAt) {
       stale.push('evidence_expired');
     }
-    validUntil = Math.min(input.now + APPROVAL_MAX_AGE_MS, notAfter, evidenceExpiresAt);
+    validUntil = Math.min(now + APPROVAL_MAX_AGE_MS, notAfter, evidenceExpiresAt);
   }
   if (stale.length > 0) {
     throw new M4aRefusedError('m4a_approval_stale', { staleReasons: stale, runId: input.runId });
   }
   const eventSeq = approve
-    ? await u.emit(input.runId, input.now, 'run.approve', { step_up: input.stepUp })
-    : await u.emit(input.runId, input.now, 'run.reject', {});
+    ? await u.emit(input.runId, now, 'run.approve', { step_up: input.stepUp })
+    : await u.emit(input.runId, now, 'run.reject', {});
   const selfApproval = sameActor(run.requestedBy, input.actor);
   const auditSeq = await u.audit(
     fact(approve ? 'approve' : 'reject', run.approvalId, {
@@ -539,7 +608,7 @@ export async function recordDecision(
     decidedBy: input.actor,
     selfApproval,
     stepUp: input.stepUp,
-    decidedAt: input.now,
+    decidedAt: now,
     validUntil,
     eventSeq,
     auditSeq,
@@ -551,9 +620,9 @@ export async function recordDecision(
 
 export async function requestRevocation(
   u: M4aUnit,
-  input: NewM4aRevocation,
+  given: NewM4aRevocation,
 ): Promise<M4aWrite<M4aRevocationRecord>> {
-  assertTime(input.now, 'now');
+  const input = m4aSnapshot(given);
   assertId(input.runId, 'The run ID');
   assertActor(input.actor, 'The ID of the person who revokes');
   const request = parse<M4aDecisionRequest>(
@@ -584,10 +653,11 @@ export async function requestRevocation(
   if (decision.decision !== 'approved' || (await u.revocation(request.approvalId)) !== null) {
     throw new M4aRefusedError('m4a_decision_conflict', { runId: input.runId });
   }
-  if (input.now < decision.decidedAt) {
+  const now = clock(u);
+  if (now < decision.decidedAt) {
     invalid('An approval is revoked after it was granted.');
   }
-  const eventSeq = await u.emit(input.runId, input.now, 'm4a.approval.revocation', {
+  const eventSeq = await u.emit(input.runId, now, 'm4a.approval.revocation', {
     state: 'pending',
   });
   const auditSeq = await u.audit(
@@ -605,7 +675,7 @@ export async function requestRevocation(
     idempotencyKey: request.idempotencyKey,
     requestDigest: digest,
     requestedBy: input.actor,
-    requestedAt: input.now,
+    requestedAt: now,
     eventSeq,
     auditSeq,
     effect: null,
@@ -617,9 +687,9 @@ export async function requestRevocation(
 
 export async function recordRevocationEffect(
   u: M4aUnit,
-  input: NewM4aRevocationEffect,
+  given: NewM4aRevocationEffect,
 ): Promise<M4aWrite<M4aRevocationRecord>> {
-  assertTime(input.now, 'now');
+  const input = m4aSnapshot(given);
   assertTime(input.effectiveAt, 'The receiver time');
   assertSeq(input.receiverSeq, 'The receiver sequence number');
   assertId(input.approvalId, 'The approval ID');
@@ -643,19 +713,20 @@ export async function recordRevocationEffect(
       'The revocation took effect already, at another place in the receiver order.',
     );
   }
-  if (input.now < revocation.requestedAt) {
+  const now = clock(u);
+  if (now < revocation.requestedAt) {
     invalid('A revocation takes effect after it was asked for.');
   }
   const request = await requireRequest(u, revocation.runId);
   const attempt = await u.attempt(request.attemptId);
-  const admitted = attempt?.outcome?.admission ?? null;
+  const admitted = attempt?.outcome?.terminal?.admission ?? null;
   if (admitted !== null && input.receiverSeq <= admitted.receiverSeq) {
     // The receiver says the revocation came first, and also that it admitted the operation: one of the two is wrong.
     throw new StateConflictError(
       'The receiver order puts this revocation before an admission it recorded.',
     );
   }
-  const eventSeq = await u.emit(revocation.runId, input.now, 'm4a.approval.revocation', {
+  const eventSeq = await u.emit(revocation.runId, now, 'm4a.approval.revocation', {
     state: 'effective',
   });
   const auditSeq = await u.audit(
@@ -670,7 +741,7 @@ export async function recordRevocationEffect(
   const effect: M4aRevocationEffectRecord = {
     receiverSeq: input.receiverSeq,
     effectiveAt: input.effectiveAt,
-    recordedAt: input.now,
+    recordedAt: now,
     eventSeq,
     auditSeq,
   };
@@ -706,9 +777,9 @@ function lapsed(
 
 export async function reserve(
   u: M4aUnit,
-  input: NewM4aReservation,
+  given: NewM4aReservation,
 ): Promise<M4aWrite<M4aAttemptRecord>> {
-  assertTime(input.now, 'now');
+  const input = m4aSnapshot(given);
   assertId(input.runId, 'The run ID');
   assertActor(input.actor, 'The ID of the person who reserves');
   await u.lockRun(input.runId);
@@ -729,14 +800,20 @@ export async function reserve(
   if (revocation !== null && revocation.effect !== null) {
     throw new M4aRefusedError('m4a_decision_conflict', { runId: input.runId });
   }
-  if (input.now < decision.decidedAt) {
+  // A run that ended before its attempt was reserved (a cancel, a failure) stays closed: nothing reserves for it.
+  const row = await u.run(input.runId);
+  if (row === null || FINAL_RUN_STATES.has(row.state)) {
+    throw new M4aRefusedError('m4a_decision_conflict', { runId: input.runId });
+  }
+  await u.lockSlot(request.targetEpoch, request.slot);
+  const now = clock(u);
+  if (now < decision.decidedAt) {
     invalid('An approval is reserved after it was granted.');
   }
-  const stale = lapsed(decision, request, input.now);
+  const stale = lapsed(decision, request, now);
   if (stale.length > 0) {
     throw new M4aRefusedError('m4a_approval_stale', { staleReasons: stale, runId: input.runId });
   }
-  await u.lockSlot(request.targetEpoch, request.slot);
   if (request.rollbackOfAttemptId !== null) {
     // Under the slot lock that every rollback request of this create takes: a newer request was let in only because
     // this one could no longer be used, and a removal performed by another one is final.
@@ -758,7 +835,7 @@ export async function reserve(
     throw new M4aRefusedError('m4a_guard_held', { attemptId: head.attemptId, runId: input.runId });
   }
   const generation = head === null ? 1 : head.generation + 1;
-  const eventSeq = await u.emit(input.runId, input.now, 'm4a.attempt.reserved', { guard: 'held' });
+  const eventSeq = await u.emit(input.runId, now, 'm4a.attempt.reserved', { guard: 'held' });
   const auditSeq = await u.audit(
     fact('reserve', request.attemptId, {
       runId: input.runId,
@@ -784,7 +861,7 @@ export async function reserve(
     targetEpoch: request.targetEpoch,
     slot: request.slot,
     generation,
-    reservedAt: input.now,
+    reservedAt: now,
     reservedBy: input.actor,
     eventSeq,
     auditSeq,
@@ -829,7 +906,11 @@ export function m4aInstantMs(value: unknown, what: string): number {
   return time;
 }
 
-function parseDispatchRequest(input: M4aDispatchClaimRequest): number {
+/**
+ * The form of a dispatch request. `at` is the caller's own time of the call: it must be an instant, and nothing is
+ * decided on it (the call may have waited for the locks since).
+ */
+function parseDispatchRequest(input: M4aDispatchClaimRequest): void {
   assertId(input.runId, 'The run ID');
   assertId(input.attemptId, 'The attempt ID');
   if (typeof input.envelopeHash !== 'string' || !HASH.test(input.envelopeHash)) {
@@ -838,15 +919,17 @@ function parseDispatchRequest(input: M4aDispatchClaimRequest): number {
   if (!Number.isSafeInteger(input.fence) || input.fence < 0 || input.fence > 2_147_483_647) {
     invalid('The fence is not a fence of a run.');
   }
-  return m4aInstantMs(input.at, 'The time of the dispatch');
+  m4aInstantMs(input.at, 'The time of the dispatch');
 }
 
 /**
  * The one transition of a reserved attempt: to `claimed` or to `abandoned`, once, for ever. Everything it decides on is
  * read inside the write, under the lock of the run (which the run store takes for every change of its holder, state,
- * lease and fence), then of the slot: the reservation of this attempt for this run, no earlier transition, the run held
- * now by an executor of the attempt's direction with this fence and a lease that runs at `at`, the envelope, and the
- * attempt as the holder of the slot's guard. A refusal writes nothing.
+ * lease and fence), then of the slot, and judged at the store's clock read after both: the reservation of this attempt
+ * for this run, no earlier transition, the run held now by an executor of the attempt's direction with this fence and a
+ * lease that still runs, the envelope, the attempt as the holder of the slot's guard, and for a claim an approval that
+ * can still be used (its deadline not reached, no revocation in effect). A refusal writes nothing. The transition
+ * records the store's clock, not the caller's `at`.
  *
  * It answers `staged`, never `claimed` or `abandoned`: the row is written into `u` and has not committed, so it
  * authorizes nothing and proves nothing. Only the store's `claimDispatch` and `abandonDispatch` turn `staged` into
@@ -855,10 +938,11 @@ function parseDispatchRequest(input: M4aDispatchClaimRequest): number {
  */
 export async function stageDispatch(
   u: M4aUnit,
-  input: M4aDispatchClaimRequest,
+  given: M4aDispatchClaimRequest,
   kind: M4aDispatchRecord['kind'],
 ): Promise<M4aDispatchStage> {
-  const at = parseDispatchRequest(input);
+  const input = m4aSnapshot(given);
+  parseDispatchRequest(input);
   try {
     await u.lockRun(input.runId);
   } catch (error) {
@@ -872,18 +956,20 @@ export async function stageDispatch(
     return 'not_reserved';
   }
   await u.lockSlot(seen.targetEpoch, seen.slot);
+  const now = clock(u);
   const attempt = await requireAttempt(u, input.attemptId);
   if (attempt.dispatch !== null || attempt.outcome !== null || attempt.release !== null) {
     return 'not_owner';
   }
-  // An equal fence alone does not say the run is still held: a finish keeps the fence and clears the holder.
+  // An equal fence alone does not say the run is still held: a finish keeps the fence and clears the holder. The lease
+  // must run at the store's clock now, after the locks, not at the time the executor asked.
   const run = await u.run(input.runId);
   if (
     run?.fence !== input.fence ||
     run.workerId === null ||
     run.state !== EXECUTING_STATE[attempt.direction] ||
     run.leaseExpiresAt === null ||
-    run.leaseExpiresAt <= at
+    run.leaseExpiresAt <= now
   ) {
     return 'not_owner';
   }
@@ -898,26 +984,41 @@ export async function stageDispatch(
   if (head?.attemptId !== attempt.attemptId || head.released) {
     return 'not_owner';
   }
-  if (at < attempt.reservedAt) {
+  if (kind === 'claimed') {
+    // A send may start only while the approval can still be used: before its deadline and with no revocation in
+    // effect. Every check above says the attempt is this caller's, so it is told why (and not `not_owner`): it never
+    // sent the attempt, and may close it through an abandonment, which needs no usable approval.
+    const decision = await u.decision(attempt.runId);
+    const until = decision?.decision === 'approved' ? decision.validUntil : null;
+    if (
+      until === null ||
+      now >= until ||
+      (await u.revocation(attempt.approvalId))?.effect != null
+    ) {
+      return 'approval_unusable';
+    }
+  }
+  if (now < attempt.reservedAt) {
     invalid('A send cannot become possible, or be given up, before the reservation.');
   }
   const eventSeq =
-    kind === 'claimed' ? await u.emit(attempt.runId, at, 'm4a.attempt.dispatched', {}) : null;
-  await u.insertDispatch(attempt, request, { kind, at, fence: input.fence, eventSeq });
+    kind === 'claimed' ? await u.emit(attempt.runId, now, 'm4a.attempt.dispatched', {}) : null;
+  await u.insertDispatch(attempt, request, { kind, at: now, fence: input.fence, eventSeq });
   return 'staged';
 }
 
 /**
  * What `stageDispatch` did inside a write that has not committed yet: `staged` (the row is in the write, nothing is
- * authorized or proven by it) or a refusal that wrote nothing.
+ * authorized or proven by it) or a refusal that wrote nothing (`approval_unusable` only for a claim, see
+ * `M4aDispatchClaim`).
  */
-export type M4aDispatchStage = 'staged' | 'not_owner' | 'not_reserved';
+export type M4aDispatchStage = 'staged' | 'not_owner' | 'approval_unusable' | 'not_reserved';
 
 export async function recordObservation(
   u: M4aUnit,
-  input: NewM4aObservation,
+  given: NewM4aObservation,
 ): Promise<M4aWrite<M4aObservationRecord>> {
-  assertTime(input.now, 'now');
+  const input = m4aSnapshot(given);
   assertTime(input.observedAt, 'The time of the observation');
   assertId(input.observationId, 'The observation ID');
   assertId(input.runId, 'The run ID');
@@ -942,15 +1043,14 @@ export async function recordObservation(
     },
     'The observation',
   );
-  if (input.observedAt > input.now) {
-    invalid('An observation is recorded after it was made.');
-  }
   await u.lockRun(input.runId);
   const request = await requireRequest(u, input.runId);
-  // The slot too: whatever decides on the currency of an observation holds this lock, so none appears meanwhile.
+  // The slot too: whatever decides on the currency of an observation holds this lock, so none appears meanwhile, and
+  // the place of this one among the observations of the physical slot is taken under it.
   await u.lockSlot(input.targetEpoch, request.slot);
+  const now = clock(u);
   const existing = await u.observation(input.observationId);
-  const fields: Omit<M4aObservationRecord, 'eventSeq'> = {
+  const fields: Omit<M4aObservationRecord, 'eventSeq' | 'slotSeq'> = {
     observationId: input.observationId,
     runId: input.runId,
     attemptId: input.attemptId,
@@ -967,10 +1067,16 @@ export async function recordObservation(
     ledger: input.ledger,
   };
   if (existing !== null) {
-    if (canonicalJson({ ...existing, eventSeq: 0 }) === canonicalJson({ ...fields, eventSeq: 0 })) {
+    if (
+      canonicalJson({ ...existing, eventSeq: 0, slotSeq: 0 }) ===
+      canonicalJson({ ...fields, eventSeq: 0, slotSeq: 0 })
+    ) {
       return { record: existing, replayed: true };
     }
     throw new StateConflictError('The observation ID is used for another observation.');
+  }
+  if (input.observedAt > now) {
+    invalid('An observation is recorded after it was made.');
   }
   if (input.attemptId !== null) {
     const attempt = await u.attempt(input.attemptId);
@@ -978,14 +1084,15 @@ export async function recordObservation(
       invalid('The observation names an attempt of another run.');
     }
   }
-  const eventSeq = await u.emit(input.runId, input.now, 'm4a.observation.recorded', {
+  const slotSeq = (await u.lastSlotSeq(input.targetEpoch, request.slot)) + 1;
+  const eventSeq = await u.emit(input.runId, now, 'm4a.observation.recorded', {
     purpose: input.purpose,
     slot: input.slot,
     no_late_writer: input.noLateWriter,
     ledger: input.ledger,
   });
-  const record: M4aObservationRecord = { ...fields, eventSeq };
-  await u.insertObservation(record);
+  const record: M4aObservationRecord = { ...fields, eventSeq, slotSeq };
+  await u.insertObservation(record, request.slot);
   return { record, replayed: false };
 }
 
@@ -1032,13 +1139,14 @@ function parseAccounted(value: unknown): M4aEvidenceAccounted {
 
 export async function recordEvidence(
   u: M4aUnit,
-  input: NewM4aEvidence,
+  given: NewM4aEvidence,
 ): Promise<M4aWrite<M4aEvidenceRecord>> {
-  assertTime(input.now, 'now');
+  const input = m4aSnapshot(given);
   assertId(input.evidenceId, 'The evidence ID');
   assertId(input.observationId, 'The observation ID');
   const accounted = parseAccounted(input.accounted);
   const attempt = await lockedAttempt(u, input.attemptId);
+  const now = clock(u);
   const existing = await u.evidence(input.evidenceId);
   if (existing !== null) {
     if (existing.attemptId === input.attemptId && existing.observationId === input.observationId) {
@@ -1050,7 +1158,7 @@ export async function recordEvidence(
   if (observation?.attemptId !== input.attemptId) {
     return invalid('The evidence rests on an observation of another attempt.');
   }
-  if (input.now < observation.observedAt) {
+  if (now < observation.observedAt) {
     invalid('Evidence is recorded after the observation it rests on.');
   }
   const record: M4aEvidenceRecord = {
@@ -1059,7 +1167,7 @@ export async function recordEvidence(
     attemptId: attempt.attemptId,
     observationId: input.observationId,
     accounted,
-    recordedAt: input.now,
+    recordedAt: now,
   };
   await u.insertEvidence(record);
   return { record, replayed: false };
@@ -1110,7 +1218,10 @@ export function m4aEvidenceProblem(
   return null;
 }
 
-/** `m4aEvidenceProblem`, and `stale` when a newer observation exists: evidence is the latest that was seen. */
+/**
+ * `m4aEvidenceProblem`, and `stale` when the physical slot was looked at again since (any later observation of it, in any
+ * run, of any attempt or none, by its place among the slot's observations): evidence is the latest that was seen.
+ */
 async function currentEvidenceProblem(
   u: M4aUnit,
   request: M4aRequestRecord,
@@ -1122,7 +1233,7 @@ async function currentEvidenceProblem(
   if (problem !== null) {
     return problem;
   }
-  return (await u.newerObservation(observation)) ? 'stale' : null;
+  return (await u.newerObservation(observation, attempt.slot)) ? 'stale' : null;
 }
 
 /** What an observation of no effect shows: a create left the slot empty, a remove left the marker of its create. */
@@ -1137,7 +1248,21 @@ const SEND_OUTCOMES: readonly M4aOutcome[] = [
   'rollback_partial',
   'lost',
 ];
-const ADMITTED_OUTCOMES: readonly M4aOutcome[] = ['succeeded', 'rolled_back'];
+/**
+ * What a receiver answer proves (ADR 0057), the one table the store keeps (the migration's CHECKs hold the same):
+ *   - a recorded `refused` for this attempt and envelope: it was not admitted. It confirms `failed/definite_rejection`
+ *     after a claim, with no admission and no observation, and nothing else.
+ *   - a `terminal` answer for this attempt, the envelope of its request and the effect of its direction (`created` for
+ *     an apply, `removed` for a rollback), with its admission record: this very operation ran and its writer ended. It
+ *     is what `succeeded`, `rolled_back` and `rollback_partial` stand on, each with its observation. The admission of
+ *     another operation (the create a remove undoes, say) proves nothing about this one.
+ *   - nothing else (an unrecorded refusal, a sender's cause, a rejected delivery, an unknown or unreadable answer): no
+ *     outcome but `lost`, and the guard stays held.
+ * No answer of the current port proves an accounted end of an admitted operation, so `terminal_accounted` is not recorded.
+ */
+const ADMITTED_OUTCOMES: readonly M4aOutcome[] = ['succeeded', 'rolled_back', 'rollback_partial'];
+/** The outcomes a fresh observation verifies, named by `verifiedByObservationId`. */
+const VERIFIED_OUTCOMES: readonly M4aOutcome[] = ['succeeded', 'rolled_back'];
 
 function runStateAfter(outcome: M4aOutcomeRecord): M4aRunState {
   if (outcome.outcome === 'failed') {
@@ -1150,70 +1275,148 @@ const sameOutcome = (
   a: M4aOutcomeRecord,
   input: NewM4aOutcome,
   unverified: readonly string[],
+  terminal: M4aRecordedTerminal | null,
 ): boolean =>
   a.outcome === input.outcome &&
   a.failure === input.failure &&
   a.uncertainty === input.uncertainty &&
   canonicalJson(a.unverified) === canonicalJson(unverified) &&
   a.verifiedByObservationId === input.verifiedByObservationId &&
-  canonicalJson(a.admission) === canonicalJson(input.admission) &&
+  canonicalJson(a.terminal) === canonicalJson(terminal) &&
   canonicalJson(a.confirmation) === canonicalJson(input.confirmation);
 
-/** The confirmation exactly as the receiver gave it: its own fields, checked against this attempt. */
+const isPlain = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' &&
+  value !== null &&
+  !Array.isArray(value) &&
+  Object.getPrototypeOf(value) === Object.prototype;
+
+const sameKeys = (value: Record<string, unknown>, keys: readonly string[]): boolean =>
+  canonicalJson(Object.keys(value).sort()) === canonicalJson([...keys].sort());
+
+/**
+ * The refusal of the receiver port, read with the contract's one schema of it (`M4aReceiverRefusalSchema`, as the steps
+ * and the readback of a store read it): a cause of the receiver, closed lists, each check and stale reason once, a
+ * canonical attempt ID, no free text.
+ */
+function parseRefusal(value: unknown): M4aReceiverRefusal {
+  if (
+    isPlain(value) &&
+    (M4A_SENDER_REFUSAL_CAUSES as readonly unknown[]).includes(value['cause'])
+  ) {
+    return invalid('A refusal of the sender is not the receiver’s word about a claimed attempt.');
+  }
+  return parse<M4aReceiverRefusal>(
+    M4aReceiverRefusalSchema,
+    value,
+    'The refusal (a cause of the receiver, its code and reason, the stale reasons and checks, each once, and the attempt)',
+  );
+}
+
+/**
+ * The receiver's refused answer for this attempt, exactly as the port gave it, and a confirmation of no effect only when
+ * the receiver recorded it: an unrecorded refusal (`receiverSeq` null) leaves the attempt lost and its guard held.
+ */
 function parseConfirmation(
-  value: M4aFailureConfirmation,
+  value: unknown,
   attempt: M4aAttemptRecord,
   request: M4aRequestRecord,
-): M4aFailureConfirmation {
-  const keys = Object.keys(value).sort();
+): M4aRecordedRefusal {
   if (
-    canonicalJson(keys) !==
-    canonicalJson(['action', 'attemptId', 'effect', 'envelopeHash', 'receiverSeq', 'reportedAt'])
+    !isPlain(value) ||
+    !sameKeys(value, ['kind', 'attemptId', 'envelopeHash', 'refusal', 'replayed', 'receiverSeq']) ||
+    value['kind'] !== 'refused'
   ) {
     return invalid(
-      'A confirmation names the attempt, the envelope, the action, the effect and the receiver order.',
+      'A confirmation is the refused answer of the receiver: the attempt, the envelope, the refusal, whether it was replayed and its place in the receiver order.',
     );
   }
-  assertSeq(value.receiverSeq, 'The receiver sequence number of the confirmation');
-  assertTime(value.reportedAt, 'The receiver time of the confirmation');
   if (
-    value.attemptId !== attempt.attemptId ||
-    value.envelopeHash !== request.plan.binding.envelopeHash ||
-    value.action !== M4A_ACTION_FOR_DIRECTION[attempt.direction] ||
-    // The type says `none`; the value comes from the receiver's report, so it is checked all the same.
-    (value.effect as string) !== 'none'
+    value['attemptId'] !== attempt.attemptId ||
+    value['envelopeHash'] !== request.plan.binding.envelopeHash
   ) {
-    invalid(
-      'The confirmation is not for this attempt, its envelope and its action with no effect: without one the attempt is lost and its guard stays held.',
+    return invalid(
+      'The refusal is not for this attempt and its envelope: without one the attempt is lost and its guard stays held.',
     );
   }
+  if (typeof value['replayed'] !== 'boolean') {
+    return invalid('Whether the refusal was replayed is a flag.');
+  }
+  const receiverSeq = value['receiverSeq'];
+  if (receiverSeq === null) {
+    return invalid(
+      'The receiver did not record this refusal (it has no place in the receiver order): it confirms nothing to the store, so the attempt is lost and its guard stays held.',
+    );
+  }
+  assertSeq(receiverSeq as number, 'The receiver sequence number of the refusal');
   return {
-    attemptId: value.attemptId,
-    envelopeHash: value.envelopeHash,
-    action: value.action,
-    effect: 'none',
-    receiverSeq: value.receiverSeq,
-    reportedAt: value.reportedAt,
+    kind: 'refused',
+    attemptId: attempt.attemptId,
+    envelopeHash: request.plan.binding.envelopeHash,
+    refusal: parseRefusal(value['refusal']),
+    replayed: value['replayed'],
+    receiverSeq: receiverSeq as number,
+  };
+}
+
+/**
+ * The form of the receiver's `terminal` answer, exactly as its port gives it: these fields and no other, a canonical
+ * attempt ID, an envelope hash, an effect, the admission (an instant in UTC with `Z`, to the millisecond, and a place in
+ * the receiver order) and whether it was replayed. What it is bound to is checked under the locks (`recordOutcome`).
+ */
+function parseTerminal(value: unknown): M4aRecordedTerminal {
+  if (
+    !isPlain(value) ||
+    !sameKeys(value, ['kind', 'attemptId', 'envelopeHash', 'effect', 'admission', 'replayed']) ||
+    value['kind'] !== 'terminal'
+  ) {
+    return invalid(
+      'A terminal answer is the one of the receiver port: the attempt, the envelope, the effect, the admission and whether it was replayed.',
+    );
+  }
+  assertId(value['attemptId'], 'The attempt of the terminal answer');
+  const envelopeHash = value['envelopeHash'];
+  if (typeof envelopeHash !== 'string' || !HASH.test(envelopeHash)) {
+    return invalid('The envelope of the terminal answer is not a SHA-256 in lower-case hex.');
+  }
+  const effect = value['effect'];
+  if (effect !== 'created' && effect !== 'removed') {
+    return invalid('The effect of the terminal answer is `created` or `removed`.');
+  }
+  if (typeof value['replayed'] !== 'boolean') {
+    return invalid('Whether the terminal answer was replayed is a flag.');
+  }
+  const admission = value['admission'];
+  if (!isPlain(admission) || !sameKeys(admission, ['admittedAt', 'receiverSeq'])) {
+    return invalid('The admission is the receiver’s time and its place in the receiver order.');
+  }
+  const admittedAt = m4aInstantMs(admission['admittedAt'], 'The receiver time of the admission');
+  assertSeq(admission['receiverSeq'] as number, 'The receiver sequence number of the admission');
+  return {
+    kind: 'terminal',
+    attemptId: value['attemptId'],
+    envelopeHash,
+    effect,
+    admission: { admittedAt, receiverSeq: admission['receiverSeq'] as number },
+    replayed: value['replayed'],
   };
 }
 
 export async function recordOutcome(
   u: M4aUnit,
-  input: NewM4aOutcome,
+  given: NewM4aOutcome,
 ): Promise<M4aWrite<M4aAttemptRecord>> {
-  assertTime(input.now, 'now');
+  const input = m4aSnapshot(given);
   assertOptionalId(input.verifiedByObservationId, 'The verifying observation ID');
   const unverified = M4A_UNVERIFIED.filter((item) => input.unverified.includes(item));
   if (unverified.length !== input.unverified.length) {
     invalid('An open postcondition is listed once, from the closed list.');
   }
-  if (input.admission !== null) {
-    assertTime(input.admission.admittedAt, 'The receiver time');
-    assertSeq(input.admission.receiverSeq, 'The receiver sequence number');
-  }
+  const terminal = input.terminal === null ? null : parseTerminal(input.terminal);
   const attempt = await lockedAttempt(u, input.attemptId);
+  const now = clock(u);
   if (attempt.outcome !== null) {
-    if (sameOutcome(attempt.outcome, input, unverified)) {
+    if (sameOutcome(attempt.outcome, input, unverified, terminal)) {
       return { record: attempt, replayed: true };
     }
     throw new StateConflictError(
@@ -1251,39 +1454,54 @@ export async function recordOutcome(
       'A send was possible: the attempt cannot end cancelled before send.',
     );
   }
-  if (input.failure === 'terminal_accounted' && dispatchedAt === null) {
-    invalid('Nothing was sent: there is no writer whose end could be accounted for.');
+  // What a receiver answer proves (`ADMITTED_OUTCOMES`): no answer of the current port proves the accounted end of an
+  // admitted operation. A recorded refusal proves the attempt was not admitted, a terminal answer that it ran; neither is
+  // an end without effect after an admission. So the store records none: the attempt is lost, its guard stays held.
+  if (input.failure === 'terminal_accounted') {
+    invalid(
+      'No answer of the receiver port proves an accounted end of this attempt: it is lost, and its guard stays held.',
+    );
   }
-  if (input.now < dispatch.at) {
+  if (now < dispatch.at) {
     invalid('An attempt is resolved after it was reserved and after any send.');
   }
   const request = await requireRequest(u, attempt.runId);
   const decision = await u.decision(attempt.runId);
-  // A failure after a claim releases the guard only with the receiver's word for this attempt, envelope and action that
-  // nothing was done; otherwise the attempt is lost.
+  // A failure after a claim releases the guard only with the receiver's recorded refusal of this attempt and envelope:
+  // its proof that the attempt was not admitted. Otherwise the attempt is lost.
   const confirms = outcome === 'failed' && dispatchedAt !== null;
   if (confirms !== (input.confirmation !== null)) {
     invalid(
       confirms
-        ? 'A failure after a claim needs the receiver’s confirmation of no effect; without it the attempt is lost.'
+        ? 'A failure after a claim needs the receiver’s recorded refusal; without it the attempt is lost.'
         : 'Only a failure after a claim carries a confirmation.',
     );
   }
   const confirmation =
     input.confirmation === null ? null : parseConfirmation(input.confirmation, attempt, request);
-  const admission = input.admission;
-  if (ADMITTED_OUTCOMES.includes(outcome) && admission === null) {
-    invalid('A successful result needs the receiver record of the admission.');
+  // The receiver's terminal answer for this very operation is exactly what a success, a rollback and a partial rollback
+  // stand on. A refused attempt was not admitted, so a refusal never comes with one.
+  if (ADMITTED_OUTCOMES.includes(outcome) !== (terminal !== null)) {
+    invalid(
+      terminal === null
+        ? 'This outcome needs the receiver’s terminal answer for this operation (its record of the admission); without it the attempt is lost.'
+        : 'This outcome has no admission: a refused, cancelled or lost attempt was not admitted as far as the store knows.',
+    );
   }
+  // Bound as a refusal is: the answer of another attempt, another envelope or the other direction's effect (the create's
+  // own answer handed on for its remove, say) is not this operation's, and the attempt is lost.
+  if (
+    terminal !== null &&
+    (terminal.attemptId !== attempt.attemptId ||
+      terminal.envelopeHash !== request.plan.binding.envelopeHash ||
+      terminal.effect !== M4A_TERMINAL_EFFECT_FOR_DIRECTION[attempt.direction])
+  ) {
+    invalid(
+      'The terminal answer is not for this attempt, its envelope and the effect of its direction: without one the attempt is lost and its guard stays held.',
+    );
+  }
+  const admission = terminal?.admission ?? null;
   if (admission !== null) {
-    if (
-      dispatchedAt === null ||
-      outcome === 'lost' ||
-      input.failure === 'cancelled_before_send' ||
-      input.failure === 'definite_rejection'
-    ) {
-      invalid('This outcome has no admission.');
-    }
     const until = decision?.validUntil ?? null;
     if (dispatchedAt !== null && until !== null && dispatchedAt >= until) {
       throw new StateConflictError(
@@ -1296,20 +1514,13 @@ export async function recordOutcome(
         'An effective revocation that came first in the receiver order admits nothing.',
       );
     }
-    if (confirmation !== null && confirmation.receiverSeq <= admission.receiverSeq) {
-      invalid('The receiver confirms the end of an admitted operation after its admission.');
-    }
   }
-  const verified = ADMITTED_OUTCOMES.includes(outcome) || input.failure === 'terminal_accounted';
-  if (verified) {
+  if (VERIFIED_OUTCOMES.includes(outcome)) {
     const seen =
       input.verifiedByObservationId === null
         ? null
         : await u.observation(input.verifiedByObservationId);
-    if (
-      seen === null ||
-      (await currentEvidenceProblem(u, request, attempt, seen, input.now)) !== null
-    ) {
+    if (seen === null || (await currentEvidenceProblem(u, request, attempt, seen, now)) !== null) {
       return invalid(
         'The verifying observation must be the latest of this attempt, target and installation, made after the claim of the send and shortly before the outcome, with a consistent ledger and no late writer.',
       );
@@ -1317,9 +1528,7 @@ export async function recordOutcome(
     const shows =
       outcome === 'succeeded'
         ? seen.slot === 'present_owned' && seen.ownerAttemptId === attempt.attemptId
-        : outcome === 'rolled_back'
-          ? seen.slot === 'absent' && seen.unrelatedEntries === 'unchanged'
-          : showsNoEffect(attempt, seen);
+        : seen.slot === 'absent' && seen.unrelatedEntries === 'unchanged';
     if (!shows) {
       invalid('The observation does not show what this outcome claims.');
     }
@@ -1331,7 +1540,7 @@ export async function recordOutcome(
     const latest = (await u.observationsOf(attempt.attemptId)).at(-1) ?? null;
     if (
       latest === null ||
-      (await currentEvidenceProblem(u, request, attempt, latest, input.now)) !== null
+      (await currentEvidenceProblem(u, request, attempt, latest, now)) !== null
     ) {
       invalid(
         'A partial rollback still needs current proof that no late writer remains; without it the attempt is lost.',
@@ -1345,15 +1554,15 @@ export async function recordOutcome(
     uncertainty: input.uncertainty,
     unverified,
     dispatchedAt,
-    admission,
+    terminal,
     verifiedByObservationId: input.verifiedByObservationId,
     confirmation,
     guard: retained ? 'retained' : 'released',
-    resolvedAt: input.now,
+    resolvedAt: now,
     eventSeq: 0,
     auditSeq: 0,
   };
-  const eventSeq = await u.emit(attempt.runId, input.now, 'm4a.attempt.resolved', {
+  const eventSeq = await u.emit(attempt.runId, now, 'm4a.attempt.resolved', {
     outcome,
     ...(input.uncertainty === null ? {} : { uncertainty: input.uncertainty }),
     ...(input.failure === null ? {} : { failure: input.failure }),
@@ -1378,9 +1587,7 @@ export async function recordOutcome(
     }),
   );
   const record: M4aOutcomeRecord = { ...draft, eventSeq, auditSeq };
-  const release: M4aReleaseRecord | null = retained
-    ? null
-    : { kind: 'outcome', releasedAt: input.now };
+  const release: M4aReleaseRecord | null = retained ? null : { kind: 'outcome', releasedAt: now };
   await u.insertOutcome(attempt, record, release);
   return { record: { ...attempt, outcome: record, release }, replayed: false };
 }
@@ -1390,9 +1597,9 @@ export async function recordOutcome(
 
 export async function resolveNoEffect(
   u: M4aUnit,
-  input: NewM4aResolution,
+  given: NewM4aResolution,
 ): Promise<M4aWrite<M4aAttemptRecord>> {
-  assertTime(input.now, 'now');
+  const input = m4aSnapshot(given);
   assertId(input.runId, 'The run ID');
   assertId(input.resolutionId, 'The resolution ID');
   assertActor(input.actor, 'The ID of the person who resolves');
@@ -1425,6 +1632,7 @@ export async function resolveNoEffect(
     throw new NotFoundError(`The run ${input.runId} has no attempt ${request.attemptId}.`);
   }
   await u.lockSlot(found.targetEpoch, found.slot);
+  const now = clock(u);
   const attempt = await requireAttempt(u, request.attemptId);
   const refuse = (
     reason: 'attempt_not_lost' | 'already_resolved' | 'evidence_insufficient' | 'evidence_stale',
@@ -1435,21 +1643,25 @@ export async function resolveNoEffect(
   if (attempt.resolution !== null || attempt.release !== null) {
     throw refuse('already_resolved');
   }
-  if (input.now < attempt.outcome.resolvedAt) {
+  // A resolution ID names one resolution: one already used (for another attempt or another key) is not reused.
+  if (await u.resolutionTaken(input.resolutionId)) {
+    throw new StateConflictError('The resolution ID is used by another resolution.');
+  }
+  if (now < attempt.outcome.resolvedAt) {
     invalid('A lost attempt is resolved after it was recorded lost.');
   }
   const evidence = await u.evidence(request.evidenceId);
   if (evidence?.attemptId !== attempt.attemptId || (await u.evidenceUsed(evidence.evidenceId))) {
     throw refuse('evidence_insufficient');
   }
-  if (input.now < evidence.recordedAt) {
+  if (now < evidence.recordedAt) {
     invalid('A resolution rests on evidence recorded before it.');
   }
   const seen = await u.observation(evidence.observationId);
   if (seen === null) {
     throw refuse('evidence_insufficient');
   }
-  const problem = await currentEvidenceProblem(u, run, attempt, seen, input.now);
+  const problem = await currentEvidenceProblem(u, run, attempt, seen, now);
   if (problem !== null) {
     throw refuse(problem === 'stale' ? 'evidence_stale' : 'evidence_insufficient');
   }
@@ -1458,7 +1670,7 @@ export async function resolveNoEffect(
   if (!showsNoEffect(attempt, seen)) {
     throw refuse('evidence_insufficient');
   }
-  const eventSeq = await u.emit(input.runId, input.now, 'm4a.resolution.recorded', {
+  const eventSeq = await u.emit(input.runId, now, 'm4a.resolution.recorded', {
     kind: 'proven_no_effect',
     guard: 'released',
     run_state: 'awaiting_input',
@@ -1486,11 +1698,11 @@ export async function resolveNoEffect(
     idempotencyKey: request.idempotencyKey,
     requestDigest: digest,
     resolvedBy: input.actor,
-    resolvedAt: input.now,
+    resolvedAt: now,
     eventSeq,
     auditSeq,
   };
-  const release: M4aReleaseRecord = { kind: 'resolution', releasedAt: input.now };
+  const release: M4aReleaseRecord = { kind: 'resolution', releasedAt: now };
   await u.insertKey(request.idempotencyKey, { kind: 'resolution', digest, runId: input.runId });
   await u.insertResolution(attempt, resolution, release);
   return { record: { ...attempt, resolution, release }, replayed: false };
