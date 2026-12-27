@@ -275,7 +275,9 @@ The Linux integration test `dist/migration-driver.integration.test.js` calls
 the coordinator and its real production ports directly (not the PID-1 CLI). It requires
 `SW_TEST_MIGRATION_OWNER_URL` and `SW_TEST_MIGRATION_RUNTIME_URL` for a separate
 disposable PostgreSQL 17 database and a preinstalled pinned engine; the owner must
-be able to create and remove the test schema. Run it in a disposable test job.
+be able to create and remove the test schema. The upgrade case that keeps a written send claim also inserts its
+fixture row with `session_replication_role = replica`, so the owner needs the right to set it: a superuser, as in CI,
+or `GRANT SET ON PARAMETER session_replication_role`. Run it in a disposable test job.
 The upgrade cases prepare each populated predecessor with the pinned native
 engine and unchanged migrations. They verify refusal before deploy for
 unexpected CHECK constraints, a changed binding-source check, a nonpermanent

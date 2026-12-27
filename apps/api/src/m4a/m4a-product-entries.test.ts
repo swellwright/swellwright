@@ -7,28 +7,46 @@ import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { describe, it } from 'node:test';
 
+import ts from 'typescript';
+
 interface Import {
   readonly file: string;
-  /** What a static import names (`{ a, b }`, `* as x`, a default), or null for a dynamic or bare import. */
-  readonly clause: string | null;
+  /** The names a static import or re-export takes, or null when it takes the module as a whole (or is dynamic). */
+  readonly names: readonly string[] | null;
   readonly specifier: string;
 }
 
-/** The comments of a built module, removed so that a comment naming a module is not an import of it. */
-const uncommented = (text: string): string =>
-  text.replace(/\/\*[\s\S]*?\*\//gu, '').replace(/^\s*\/\/.*$/gmu, '');
+/** The names of `{ a, b as c }`: what is taken (`a`, `b`), not what it is called here. */
+const namesOf = (elements: ts.NodeArray<ts.ImportSpecifier | ts.ExportSpecifier>): string[] =>
+  elements.map((element) => (element.propertyName ?? element.name).text);
 
+/** The imports of a built module as the compiler parses it, so that a comment or a string is never taken for one. */
 function importsOf(file: string, text: string): Import[] {
-  const code = uncommented(text);
   const found: Import[] = [];
-  for (const match of code.matchAll(
-    /\b(?:import|export)\s+([^'";]*?)\s*from\s*['"]([^'"]+)['"]/gu,
-  )) {
-    found.push({ file, clause: match[1] ?? '', specifier: match[2] ?? '' });
-  }
-  for (const match of code.matchAll(/\bimport\s*(?:\(\s*)?['"]([^'"]+)['"]/gu)) {
-    found.push({ file, clause: null, specifier: match[1] ?? '' });
-  }
+  const add = (specifier: ts.Node, names: readonly string[] | null): void => {
+    if (ts.isStringLiteralLike(specifier)) found.push({ file, names, specifier: specifier.text });
+  };
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node)) {
+      const bindings = node.importClause?.namedBindings;
+      const named =
+        node.importClause?.name === undefined &&
+        bindings !== undefined &&
+        ts.isNamedImports(bindings);
+      add(node.moduleSpecifier, named ? namesOf(bindings.elements) : null);
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier !== undefined) {
+      const clause = node.exportClause;
+      add(
+        node.moduleSpecifier,
+        clause !== undefined && ts.isNamedExports(clause) ? namesOf(clause.elements) : null,
+      );
+    } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+      const [specifier] = node.arguments;
+      if (specifier !== undefined) add(specifier, null);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS));
   return found;
 }
 
@@ -78,18 +96,10 @@ const RECORD_WRITERS = new Set([
 const RECORDS_MODULE = 'm4a/prisma-m4a-store.js';
 const ORCHESTRATION_MODULE = 'm4a/prisma-m4a-orchestration.js';
 
-/** The names a clause takes (`{ a, b as c }` takes `a` and `b`), or null when it takes a module as a whole. */
-const namesOf = (clause: string | null): string[] | null =>
-  /^\{([^}]*)\}$/u
-    .exec(clause?.trim() ?? '')?.[1]
-    ?.split(',')
-    .map((name) => name.trim().split(/\s+as\s+/u)[0] ?? '')
-    .filter((name) => name !== '') ?? null;
-
 /** What is wrong with the product's imports of M4a, one line each. */
 function violations(imports: readonly Import[]): string[] {
   const found: string[] = [];
-  for (const { file, clause, specifier } of imports) {
+  for (const { file, names, specifier } of imports) {
     if (/(?:^|\/)m4a-test-support(?:\.js)?$/u.test(specifier)) {
       found.push(`${file} imports the record-only writers`);
     }
@@ -102,7 +112,6 @@ function violations(imports: readonly Import[]): string[] {
     if (specifier === ISSUER && file !== 'm4a/m4a-authority.js') {
       found.push(`${file} imports the issuer of an authority`);
     }
-    const names = namesOf(clause);
     if (ORCHESTRATION.test(specifier)) {
       if (names?.some((name) => name !== 'createPrismaM4aOrchestration') ?? true) {
         found.push(`${file} reaches the orchestration past its factory`);
@@ -164,6 +173,12 @@ describe('what the product reaches of M4a', () => {
       ['runs/x.js', "import { m4aRecordOutcome as write } from '@swellwright/engine';"],
       ['runs/x.js', "import * as engine from '@swellwright/engine';"],
       ['runs/x.js', "import { prismaM4aUnit } from '../m4a/prisma-m4a-store.js';"],
+      // A comment inside the braces, with a quote in it, hides nothing that follows it.
+      [
+        'runs/x.js',
+        "import {\n  m4aAssertId, // it's allowed\n  m4aRecordOutcome, // this one is not\n} from '@swellwright/engine';",
+      ],
+      ['runs/x.js', "export * from '@swellwright/engine';"],
     ] as const) {
       assert.equal(of(file, text).length, 1, text);
     }
