@@ -6,7 +6,42 @@
 // decides on. Time is the store's clock, read by the rules when the write runs. It models the store; it is not durable,
 // and a restart of the process forgets it.
 
-import { NotFoundError, StoreError } from '../store.js';
+import { randomUUID } from 'node:crypto';
+
+import type { MemoryEngineDatabase, MemoryRunTables } from '../memory-store.js';
+import {
+  LockLostError,
+  NotFoundError,
+  StoreError,
+  type RunRecord,
+  type StepRecord,
+} from '../store.js';
+import {
+  m4aCancel,
+  m4aClaimNext,
+  m4aDecide,
+  m4aAuthorityContext,
+  m4aOneTime,
+  m4aRequestRun,
+  m4aReserveForExecution,
+  m4aSettle,
+  type M4aCancelInput,
+  type M4aCancelResult,
+  type M4aClaimInput,
+  type M4aClaimResult,
+  type M4aDecideInput,
+  type M4aDecideWrite,
+  type M4aOrchestrationStore,
+  type M4aReservation,
+  type M4aReserveInput,
+  type M4aRunPlanner,
+  type M4aRunRequestInput,
+  type M4aRunUnit,
+  type M4aRunWrite,
+  type M4aSettleInput,
+  type M4aSettleWrite,
+} from './orchestration.js';
+import { M4aGenericEntryError, m4aDirectionOf, type M4aGenericEntry } from './workflow.js';
 import {
   M4aCommitUnknownError,
   type M4aAttemptRecord,
@@ -20,8 +55,10 @@ import {
   type M4aEventType,
   type M4aEvidenceRecord,
   type M4aObservationRecord,
+  type M4aRequestContext,
   type M4aRequestRecord,
   type M4aRevocationRecord,
+  type M4aSendResultWrite,
   type M4aSlotHead,
   type M4aStore,
   type M4aWrite,
@@ -34,6 +71,7 @@ import {
   type NewM4aResolution,
   type NewM4aRevocation,
   type NewM4aRevocationEffect,
+  type NewM4aSendResult,
 } from './records.js';
 import {
   m4aAssertId,
@@ -44,6 +82,7 @@ import {
   recordOutcome,
   recordRequest,
   recordRevocationEffect,
+  recordSendResult,
   requestRevocation,
   reserve,
   resolveNoEffect,
@@ -66,8 +105,19 @@ export interface MemoryM4aStoreOptions {
    */
   readonly audit?: (fact: M4aAuditFact) => Promise<void> | void;
   readonly hooks?: M4aStoreHooks;
-  /** The store's trusted clock, in milliseconds; `Date.now` when absent. */
+  /**
+   * The store's trusted clock, in milliseconds, for a store of its own (else `Date.now`). Over a database the store reads
+   * the database's clock, and giving one as well is refused.
+   */
   readonly clock?: M4aClock;
+  /**
+   * The database in memory the store shares with a `MemoryRunStore` (slice 4): the run rows, steps, events and resource
+   * locks are then the run store's own tables, the M4a records, their idempotency keys, the guards and the strict audit
+   * are the database's one set (every M4a store over it sees the same), and every write waits its turn with the run
+   * store's operations. Without it, the store keeps a row of its own per run (`registerRun`, `setRun`), as the
+   * record-only tests of PR 3 need.
+   */
+  readonly database?: MemoryEngineDatabase;
 }
 
 export interface MemoryRunEvent {
@@ -82,7 +132,8 @@ export interface MemoryAuditEntry {
   readonly fact: M4aAuditFact;
 }
 
-interface State {
+/** The records of the store in memory (the tables of the migration), staged by every write. */
+export interface MemoryM4aState {
   readonly runs: Map<string, MemoryRunEvent[]>;
   /** The row of each run as the run store keeps it (ADR 0048): workflow, plan hash, holder, lease and fence. */
   readonly rows: Map<string, M4aRunRow>;
@@ -99,7 +150,21 @@ interface State {
 /** A deep copy: nothing a caller holds is shared with the state. */
 const clone = <T>(value: T): T => structuredClone(value);
 
-const copy = (state: State): State => clone(state);
+/** No records yet. */
+export const emptyM4aState = (): MemoryM4aState => ({
+  runs: new Map(),
+  rows: new Map(),
+  requests: new Map(),
+  decisions: new Map(),
+  revocations: new Map(),
+  attempts: new Map(),
+  observations: new Map(),
+  evidence: new Map(),
+  keys: new Map(),
+  audit: [],
+});
+
+const copy = (state: MemoryM4aState): MemoryM4aState => clone(state);
 
 /** Calls `operation` and turns what is not a refusal of the store into an unknown outcome. */
 export async function guardedWrite<T>(
@@ -126,27 +191,61 @@ export async function guardedWrite<T>(
 }
 
 /** The physical slot an observation looked at: the installation it saw and the slot of its run. */
-const physicalSlot = (s: State, o: M4aObservationRecord): string | undefined =>
+const physicalSlot = (s: MemoryM4aState, o: M4aObservationRecord): string | undefined =>
   s.requests.get(o.runId)?.slot;
 
 export class MemoryM4aStore implements M4aStore {
-  private state: State = {
-    runs: new Map(),
-    rows: new Map(),
-    requests: new Map(),
-    decisions: new Map(),
-    revocations: new Map(),
-    attempts: new Map(),
-    observations: new Map(),
-    evidence: new Map(),
-    keys: new Map(),
-    audit: [],
-  };
+  /** The records of a store of its own (no database); over a database they are the database's (`state`). */
+  private own: MemoryM4aState = emptyM4aState();
   private queue: Promise<unknown> = Promise.resolve();
-  private readonly clock: M4aClock;
+  protected readonly clock: M4aClock;
+  /** The database shared with the run store, or null for a store of the records alone. */
+  protected readonly database: MemoryEngineDatabase | null;
 
-  constructor(private readonly options: MemoryM4aStoreOptions = {}) {
-    this.clock = options.clock ?? Date.now;
+  constructor(protected readonly options: MemoryM4aStoreOptions = {}) {
+    if (options.database !== undefined && options.clock !== undefined) {
+      // Over a database every store decides at the one clock of the database, as the run store's holders do.
+      throw new Error(
+        'A store over a database reads the database’s clock: it takes no clock of its own.',
+      );
+    }
+    this.database = options.database ?? null;
+    this.clock = options.clock ?? this.database?.clock ?? Date.now;
+  }
+
+  /**
+   * The records as they are now: over a database the one set that every M4a store over it shares (as the tables of one
+   * database are), so two stores never keep two guards for one slot; otherwise the store's own.
+   */
+  private get state(): MemoryM4aState {
+    if (this.database === null) {
+      return this.own;
+    }
+    this.database.m4a ??= emptyM4aState();
+    return this.database.m4a;
+  }
+
+  private set state(next: MemoryM4aState) {
+    if (this.database === null) {
+      this.own = next;
+    } else {
+      this.database.m4a = next;
+    }
+  }
+
+  /** The attempt ID planned for a run, for the lookup after an unknown outcome; null when it has no request yet. */
+  protected attemptOf(runId: string): string | null {
+    return this.state.requests.get(runId)?.attemptId ?? null;
+  }
+
+  /**
+   * Over a database shared with the run store, the run row moves only in the M4a transactions: the record-only writes
+   * that would leave it behind (a request without its run, a decision without the move, a reservation without a live
+   * claim, an outcome or a resolution without the release of the run, the revocation records and evidence that only the
+   * orchestration of slice 4c may write) are refused, so they are no way around the orchestration.
+   */
+  private refusedOrchestrated(entry: M4aGenericEntry, runId: string | null): Promise<never> | null {
+    return this.database === null ? null : Promise.reject(new M4aGenericEntryError(entry, runId));
   }
 
   /**
@@ -159,6 +258,9 @@ export class MemoryM4aStore implements M4aStore {
     binding: { readonly workflowKey: string; readonly planHash: string },
   ): Promise<void> {
     const planned = { workflowKey: binding.workflowKey, planHash: binding.planHash };
+    if (this.database !== null) {
+      return Promise.reject(new M4aGenericEntryError('registerRun', runId));
+    }
     return this.serial(() => {
       if (!this.state.runs.has(runId)) {
         this.state = {
@@ -170,6 +272,7 @@ export class MemoryM4aStore implements M4aStore {
             workerId: null,
             leaseExpiresAt: null,
             fence: 0,
+            cancelRequestedAt: null,
           }),
         };
       }
@@ -180,9 +283,14 @@ export class MemoryM4aStore implements M4aStore {
   /** What the run store does to the row (a claim, a takeover, a finish), in turn with the writes. */
   setRun(
     runId: string,
-    change: Partial<Pick<M4aRunRow, 'state' | 'workerId' | 'leaseExpiresAt' | 'fence'>>,
+    change: Partial<
+      Pick<M4aRunRow, 'state' | 'workerId' | 'leaseExpiresAt' | 'fence' | 'cancelRequestedAt'>
+    >,
   ): Promise<void> {
     const given = clone(change);
+    if (this.database !== null) {
+      return Promise.reject(new M4aGenericEntryError('setRun', runId));
+    }
     return this.serial(() => {
       const row = this.state.rows.get(runId);
       if (row === undefined) {
@@ -198,6 +306,16 @@ export class MemoryM4aStore implements M4aStore {
 
   /** The events this store wrote for a run, oldest first. */
   listEvents(runId: string): readonly MemoryRunEvent[] {
+    if (this.database !== null) {
+      return clone(
+        (this.database.tables.events.get(runId) ?? []).map((event) => ({
+          seq: event.seq,
+          at: event.at,
+          type: event.type as M4aEventType,
+          data: event.data as M4aEventData,
+        })),
+      );
+    }
     return clone(this.state.runs.get(runId) ?? []);
   }
 
@@ -207,6 +325,9 @@ export class MemoryM4aStore implements M4aStore {
   }
 
   private serial<T>(work: () => Promise<T>): Promise<T> {
+    if (this.database !== null) {
+      return this.database.serial(work);
+    }
     const next = this.queue.then(work, work);
     this.queue = next.catch(() => undefined);
     return next;
@@ -217,15 +338,31 @@ export class MemoryM4aStore implements M4aStore {
     ids: { readonly runId: string | null; readonly attemptId: string | null },
     body: (u: M4aUnit) => Promise<T>,
   ): Promise<T> {
+    return this.stagedWrite(operation, ids, (s, t) => body(this.unit(s, t)));
+  }
+
+  /**
+   * One write on a staged copy of the records and, over a shared database, of the run tables too: both replace the
+   * state at once when the write went through (its commit), and neither when anything failed.
+   */
+  protected stagedWrite<T>(
+    operation: string,
+    ids: { readonly runId: string | null; readonly attemptId: string | null },
+    body: (s: MemoryM4aState, t: MemoryRunTables | null) => Promise<T>,
+  ): Promise<T> {
     return this.serial(() =>
       guardedWrite(
         operation,
         ids,
         async () => {
           const staged = copy(this.state);
-          const result = await body(this.unit(staged));
+          const tables = this.database === null ? null : clone(this.database.tables);
+          const result = await body(staged, tables);
           await this.options.hooks?.beforeCommit?.(operation);
           this.state = staged;
+          if (this.database !== null && tables !== null) {
+            this.database.tables = tables;
+          }
           return clone(result);
         },
         this.options.hooks?.afterCommit,
@@ -233,7 +370,20 @@ export class MemoryM4aStore implements M4aStore {
     );
   }
 
-  private unit(s: State): M4aUnit {
+  /** The row of a run as the records see it: from the run store's table over a shared database, else the store's own. */
+  private static rowOf(run: RunRecord): M4aRunRow {
+    return {
+      workflowKey: run.workflowKey,
+      planHash: run.planHash,
+      state: run.state,
+      workerId: run.workerId,
+      leaseExpiresAt: run.leaseExpiresAt,
+      fence: run.fence,
+      cancelRequestedAt: run.cancelRequestedAt,
+    };
+  }
+
+  protected unit(s: MemoryM4aState, t: MemoryRunTables | null): M4aUnit {
     const check = this.options.audit;
     const setAttempt = (record: M4aAttemptRecord): void => {
       s.attempts.set(record.attemptId, clone(record));
@@ -248,11 +398,17 @@ export class MemoryM4aStore implements M4aStore {
       now: () => this.clock(),
       lockKey: () => Promise.resolve(),
       lockRun: (runId) =>
-        s.runs.has(runId)
+        (t === null ? s.runs.has(runId) : t.runs.has(runId))
           ? Promise.resolve()
           : Promise.reject(new NotFoundError(`There is no run ${runId}.`)),
       lockSlot: () => Promise.resolve(),
-      run: (runId) => read(s.rows.get(runId)),
+      run: (runId) => {
+        if (t === null) {
+          return read(s.rows.get(runId));
+        }
+        const run = t.runs.get(runId);
+        return Promise.resolve(run === undefined ? null : MemoryM4aStore.rowOf(run));
+      },
       keyOwner: (key) => read(s.keys.get(key)),
       request: (runId) => read(s.requests.get(runId)),
       requestByAttempt: (attemptId) =>
@@ -296,12 +452,23 @@ export class MemoryM4aStore implements M4aStore {
       resolutionTaken: (id) =>
         Promise.resolve([...s.attempts.values()].some((a) => a.resolution?.resolutionId === id)),
       emit: (runId, at, type, data) => {
+        if (t !== null) {
+          // The one timeline of the run, the run store's: dense numbers, whoever writes.
+          const timeline = t.events.get(runId);
+          if (timeline === undefined || !t.runs.has(runId)) {
+            return Promise.reject(new NotFoundError(`There is no run ${runId}.`));
+          }
+          const seq = timeline.length + 1;
+          timeline.push({ runId, seq, at, type, data: clone(data) });
+          return Promise.resolve(seq);
+        }
         const events = s.runs.get(runId);
         if (events === undefined) {
           return Promise.reject(new NotFoundError(`There is no run ${runId}.`));
         }
         const seq = events.length + 1;
-        events.push({ seq, at, type, data: clone(data) });
+        // The record-only store keeps the M4a events of its records alone (its own timeline, not the run store's).
+        events.push({ seq, at, type: type as M4aEventType, data: clone(data) as M4aEventData });
         return Promise.resolve(seq);
       },
       audit: async (fact) => {
@@ -341,6 +508,10 @@ export class MemoryM4aStore implements M4aStore {
         setAttempt({ ...attempt, dispatch });
         return Promise.resolve();
       },
+      insertSendResult: (attempt, sendResult) => {
+        setAttempt({ ...attempt, sendResult });
+        return Promise.resolve();
+      },
       insertObservation: (record) => {
         s.observations.set(record.observationId, clone(record));
         return Promise.resolve();
@@ -364,6 +535,10 @@ export class MemoryM4aStore implements M4aStore {
 
   recordRequest(given: NewM4aRequest): Promise<M4aWrite<M4aRequestRecord>> {
     const input = m4aSnapshot(given);
+    const refused = this.refusedOrchestrated('recordRequest', input.plan.binding.runId);
+    if (refused !== null) {
+      return refused;
+    }
     return this.write(
       'recordRequest',
       { runId: input.plan.binding.runId, attemptId: input.plan.binding.attemptId },
@@ -373,6 +548,10 @@ export class MemoryM4aStore implements M4aStore {
 
   recordDecision(given: NewM4aDecision): Promise<M4aWrite<M4aDecisionRecord>> {
     const input = m4aSnapshot(given);
+    const refused = this.refusedOrchestrated('recordDecision', input.runId);
+    if (refused !== null) {
+      return refused;
+    }
     return this.write('recordDecision', { runId: input.runId, attemptId: null }, (u) =>
       recordDecision(u, input),
     );
@@ -380,6 +559,10 @@ export class MemoryM4aStore implements M4aStore {
 
   requestRevocation(given: NewM4aRevocation): Promise<M4aWrite<M4aRevocationRecord>> {
     const input = m4aSnapshot(given);
+    const refused = this.refusedOrchestrated('requestRevocation', input.runId);
+    if (refused !== null) {
+      return refused;
+    }
     return this.write('requestRevocation', { runId: input.runId, attemptId: null }, (u) =>
       requestRevocation(u, input),
     );
@@ -387,6 +570,10 @@ export class MemoryM4aStore implements M4aStore {
 
   recordRevocationEffect(given: NewM4aRevocationEffect): Promise<M4aWrite<M4aRevocationRecord>> {
     const input = m4aSnapshot(given);
+    const refused = this.refusedOrchestrated('recordRevocationEffect', null);
+    if (refused !== null) {
+      return refused;
+    }
     return this.write('recordRevocationEffect', { runId: null, attemptId: null }, (u) =>
       recordRevocationEffect(u, input),
     );
@@ -394,6 +581,10 @@ export class MemoryM4aStore implements M4aStore {
 
   reserve(given: NewM4aReservation): Promise<M4aWrite<M4aAttemptRecord>> {
     const input = m4aSnapshot(given);
+    const refused = this.refusedOrchestrated('reserve', input.runId);
+    if (refused !== null) {
+      return refused;
+    }
     const attemptId = this.state.requests.get(input.runId)?.attemptId ?? null;
     return this.write('reserve', { runId: input.runId, attemptId }, (u) => reserve(u, input));
   }
@@ -403,21 +594,34 @@ export class MemoryM4aStore implements M4aStore {
   async claimDispatch(given: M4aDispatchClaimRequest): Promise<M4aDispatchClaim> {
     const input = m4aSnapshot(given);
     const ids = { runId: input.runId, attemptId: input.attemptId };
-    const stage = await this.write('claimDispatch', ids, (u) => stageDispatch(u, input, 'claimed'));
-    return { kind: stage === 'staged' ? 'claimed' : stage };
+    // The token is made here, for this one call, and leaves the store only in the answer after the commit.
+    const sendToken = randomUUID();
+    const stage = await this.write('claimDispatch', ids, (u) =>
+      stageDispatch(u, input, 'claimed', sendToken),
+    );
+    return stage === 'staged' ? { kind: 'claimed', sendToken } : { kind: stage };
   }
 
   async abandonDispatch(given: M4aDispatchClaimRequest): Promise<M4aDispatchAbandon> {
     const input = m4aSnapshot(given);
     const ids = { runId: input.runId, attemptId: input.attemptId };
     const stage = await this.write('abandonDispatch', ids, (u) =>
-      stageDispatch(u, input, 'abandoned'),
+      stageDispatch(u, input, 'abandoned', null),
     );
-    if (stage === 'approval_unusable') {
-      // Never: giving a send up needs no usable approval.
-      throw new Error('An abandonment does not depend on the approval.');
+    if (stage === 'approval_unusable' || stage === 'cancel_pending') {
+      // Never: giving a send up needs no usable approval, and a pending cancel is what it carries out.
+      throw new Error('An abandonment does not depend on the approval or on a cancel.');
     }
     return { kind: stage === 'staged' ? 'abandoned' : stage };
+  }
+
+  async recordSendResult(given: NewM4aSendResult): Promise<M4aSendResultWrite> {
+    const input = m4aSnapshot(given);
+    const ids = { runId: input.runId, attemptId: input.attemptId };
+    const stage = await this.write('recordSendResult', ids, (u) => recordSendResult(u, input));
+    return stage === 'not_owner'
+      ? { kind: 'not_owner' }
+      : { kind: 'recorded', replayed: stage === 'replayed' };
   }
 
   recordObservation(given: NewM4aObservation): Promise<M4aWrite<M4aObservationRecord>> {
@@ -431,6 +635,10 @@ export class MemoryM4aStore implements M4aStore {
 
   recordEvidence(given: NewM4aEvidence): Promise<M4aWrite<M4aEvidenceRecord>> {
     const input = m4aSnapshot(given);
+    const refused = this.refusedOrchestrated('recordEvidence', null);
+    if (refused !== null) {
+      return refused;
+    }
     return this.write('recordEvidence', { runId: null, attemptId: input.attemptId }, (u) =>
       recordEvidence(u, input),
     );
@@ -438,6 +646,10 @@ export class MemoryM4aStore implements M4aStore {
 
   recordOutcome(given: NewM4aOutcome): Promise<M4aWrite<M4aAttemptRecord>> {
     const input = m4aSnapshot(given);
+    const refused = this.refusedOrchestrated('recordOutcome', null);
+    if (refused !== null) {
+      return refused;
+    }
     return this.write('recordOutcome', { runId: null, attemptId: input.attemptId }, (u) =>
       recordOutcome(u, input),
     );
@@ -445,6 +657,10 @@ export class MemoryM4aStore implements M4aStore {
 
   resolveNoEffect(given: NewM4aResolution): Promise<M4aWrite<M4aAttemptRecord>> {
     const input = m4aSnapshot(given);
+    const refused = this.refusedOrchestrated('resolveNoEffect', input.runId);
+    if (refused !== null) {
+      return refused;
+    }
     return this.write(
       'resolveNoEffect',
       { runId: input.runId, attemptId: input.request.attemptId },
@@ -515,7 +731,7 @@ export class MemoryM4aStore implements M4aStore {
   }
 }
 
-function head(s: State, epoch: number, slot: string): M4aSlotHead | null {
+function head(s: MemoryM4aState, epoch: number, slot: string): M4aSlotHead | null {
   let newest: M4aAttemptRecord | null = null;
   for (const attempt of s.attempts.values()) {
     if (
@@ -533,4 +749,193 @@ function head(s: State, epoch: number, slot: string): M4aSlotHead | null {
         generation: newest.generation,
         released: newest.release !== null,
       };
+}
+
+/** The state in which each direction's executor holds its run, and the one from which it first claims it. */
+const HELD = { apply: 'running', rollback: 'rolling_back' } as const;
+const ADMITTED = { apply: 'queued', rollback: 'rollback_requested' } as const;
+
+/**
+ * The M4a orchestration in memory (ADR 0057, Delivery slice 4a): the transactions of `orchestration.ts` over the database
+ * in memory that a `MemoryRunStore` shares, so the run row, its steps, its events, its resource locks, the M4a records and
+ * their strict audit move in one staged write, at the database's clock. The record-only writes that would bypass it are
+ * refused here (see `MemoryM4aStore`); the send's own commits (`claimDispatch`, `abandonDispatch`, `recordSendResult`)
+ * and the observations stay. The sessions are the database's (`MemoryEngineDatabase.sessions`, a fake of the session
+ * rows for tests), and the plan of a request is the given planner's.
+ */
+export class MemoryM4aOrchestrationStore extends MemoryM4aStore implements M4aOrchestrationStore {
+  constructor(
+    database: MemoryEngineDatabase,
+    private readonly planner: M4aRunPlanner,
+    options: Omit<MemoryM4aStoreOptions, 'database' | 'clock'> = {},
+  ) {
+    super({ ...options, database });
+  }
+
+  private runUnit(s: MemoryM4aState, t: MemoryRunTables): M4aRunUnit {
+    const copyOf = <T>(value: T): T => structuredClone(value);
+    const runOf = (runId: string): RunRecord => {
+      const run = t.runs.get(runId);
+      if (run === undefined) {
+        throw new NotFoundError(`There is no run ${runId}.`);
+      }
+      return run;
+    };
+    const attempt = (body: () => void): Promise<void> => {
+      try {
+        body();
+        return Promise.resolve();
+      } catch (error) {
+        return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    };
+    const database = this.database;
+    return {
+      ...this.unit(s, t),
+      readClock: () => this.clock(),
+      lockRunId: () => Promise.resolve(),
+      tryLockRun: () => Promise.resolve(true),
+      session: (sessionId) => {
+        const row = database?.sessions.get(sessionId);
+        return Promise.resolve(row === undefined ? null : copyOf(row));
+      },
+      runRecord: (runId) => {
+        const run = t.runs.get(runId);
+        return Promise.resolve(run === undefined ? null : copyOf(run));
+      },
+      steps: (runId) => Promise.resolve(copyOf(t.steps.get(runId) ?? [])),
+      insertRun: (run, steps) =>
+        attempt(() => {
+          if (t.runs.has(run.id)) {
+            throw new Error(`The run ${run.id} exists already.`);
+          }
+          t.runs.set(run.id, copyOf(run));
+          t.steps.set(run.id, copyOf([...steps]));
+          t.undo.set(run.id, []);
+          t.events.set(run.id, []);
+        }),
+      updateRun: (runId, patch) =>
+        attempt(() => {
+          t.runs.set(runId, { ...runOf(runId), ...copyOf(patch) });
+        }),
+      updateStep: (runId, index, patch) =>
+        attempt(() => {
+          const steps = t.steps.get(runId) ?? [];
+          const step: StepRecord | undefined = steps[index];
+          if (step === undefined) {
+            throw new NotFoundError(`The run ${runId} has no step ${String(index)}.`);
+          }
+          steps[index] = { ...step, ...copyOf(patch) };
+        }),
+      // Every write waits its turn in the one queue of the database: nothing else holds a lock meanwhile.
+      lockResources: () => Promise.resolve(),
+      verifyLocks: (run, claim) =>
+        attempt(() => {
+          for (const key of run.plan.locks) {
+            const lock = t.locks.get(key);
+            if (lock?.holder !== claim.runId || lock.fence !== claim.fence) {
+              throw new LockLostError(claim.runId, key);
+            }
+          }
+        }),
+      releaseLocks: (run) =>
+        attempt(() => {
+          for (const lock of [...t.locks.values()]) {
+            if (lock.holder === run.id) {
+              t.locks.delete(lock.key);
+            }
+          }
+        }),
+      claimCandidates: (now, limit) =>
+        Promise.resolve(
+          [...t.runs.values()]
+            .filter((run) => {
+              const direction = m4aDirectionOf(run.workflowKey);
+              return (
+                direction !== null &&
+                (run.state === ADMITTED[direction] ||
+                  (run.state === HELD[direction] &&
+                    (run.leaseExpiresAt === null || run.leaseExpiresAt <= now)))
+              );
+            })
+            .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+            .slice(0, limit)
+            .map((run) => run.id),
+        ),
+    };
+  }
+
+  private orchestrate<T>(
+    operation: string,
+    ids: { readonly runId: string | null; readonly attemptId: string | null },
+    context: M4aRequestContext | null,
+    body: (u: M4aRunUnit) => Promise<T>,
+  ): Promise<T> {
+    return this.stagedWrite(operation, ids, (s, t) => {
+      if (t === null) {
+        return Promise.reject(new Error('The orchestration needs the database of the run store.'));
+      }
+      return body(m4aOneTime(this.runUnit(s, t), context));
+    });
+  }
+
+  // Every transaction copies its input here, when it is called, before it waits for its turn in the queue.
+
+  requestRun(given: M4aRunRequestInput): Promise<M4aRunWrite> {
+    const input = m4aSnapshot(given);
+    return this.orchestrate(
+      'requestRun',
+      { runId: input.ids.runId, attemptId: input.ids.attemptId },
+      m4aAuthorityContext(input.authority),
+      (u) => m4aRequestRun(u, input, this.planner),
+    );
+  }
+
+  decide(given: M4aDecideInput): Promise<M4aDecideWrite> {
+    const input = m4aSnapshot(given);
+    return this.orchestrate(
+      'decide',
+      { runId: input.runId, attemptId: null },
+      m4aAuthorityContext(input.authority),
+      (u) => m4aDecide(u, input),
+    );
+  }
+
+  claimNextM4a(given: M4aClaimInput): Promise<M4aClaimResult | null> {
+    const input = m4aSnapshot(given);
+    return this.orchestrate('claimNextM4a', { runId: null, attemptId: null }, null, (u) =>
+      m4aClaimNext(u, input),
+    );
+  }
+
+  reserveForExecution(given: M4aReserveInput): Promise<M4aReservation> {
+    const input = m4aSnapshot(given);
+    const attemptId = this.attemptOf(input.claim.runId);
+    return this.orchestrate(
+      'reserveForExecution',
+      { runId: input.claim.runId, attemptId },
+      null,
+      (u) => m4aReserveForExecution(u, input),
+    );
+  }
+
+  settle(given: M4aSettleInput): Promise<M4aSettleWrite> {
+    const input = m4aSnapshot(given);
+    return this.orchestrate(
+      'settle',
+      { runId: input.claim.runId, attemptId: input.outcome.attemptId },
+      null,
+      (u) => m4aSettle(u, input),
+    );
+  }
+
+  cancel(given: M4aCancelInput): Promise<M4aCancelResult> {
+    const input = m4aSnapshot(given);
+    return this.orchestrate(
+      'cancel',
+      { runId: input.runId, attemptId: this.attemptOf(input.runId) },
+      m4aAuthorityContext(input.authority),
+      (u) => m4aCancel(u, input),
+    );
+  }
 }

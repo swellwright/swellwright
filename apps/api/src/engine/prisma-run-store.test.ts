@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { InvalidTransitionError } from '@swellwright/engine';
+import { M4A_WORKFLOW_KEYS } from '@swellwright/contracts';
+import type { Prisma } from '@swellwright/db';
+import { InvalidTransitionError, planHash } from '@swellwright/engine';
 import {
   plan,
   node,
@@ -31,6 +33,50 @@ async function make(): Promise<StoreUnderTest> {
 // contested locks, cancel and pause), on a real PostgreSQL.
 runStoreContract('PostgreSQL', make, { skip });
 runWorkerScenarios('PostgreSQL', make, { skip });
+
+describe('the generic claim over PostgreSQL', { skip }, () => {
+  it('passes over more older M4a runs than it looks at in one poll to the oldest ordinary run', async () => {
+    const isolated = await createApiFixture();
+    try {
+      const client = isolated.database.client;
+      const store = new PrismaRunStore(client);
+      const T0 = 1_000_000;
+      // More M4a runs than one look of the claim takes in (20), all older than the ordinary run and claimable by state
+      // alone. Written as rows: no generic entry point creates an M4a run.
+      for (let n = 1; n <= 25; n += 1) {
+        const m4aPlan = { ...plan([{}]), workflowKey: M4A_WORKFLOW_KEYS.apply };
+        await client.run.create({
+          data: {
+            id: runId(100 + n),
+            workflowKey: m4aPlan.workflowKey,
+            params: {},
+            plan: m4aPlan as unknown as Prisma.InputJsonValue,
+            planHash: planHash(m4aPlan),
+            state: n % 2 === 0 ? 'queued' : 'running',
+            risk: 'high',
+            requestedBy: null,
+            createdAt: new Date(T0 + n),
+          },
+        });
+      }
+      const ordinary = await store.createRun({
+        id: runId(1),
+        plan: plan([{}]),
+        risk: 'low',
+        requestedBy: null,
+        now: T0 + 1_000,
+      });
+      await store.applyEvent(ordinary.id, 'queue', { now: T0 + 1_000 });
+      const got = await store.claimNext({ workerId: 'generic', now: T0 + 2_000, leaseMs: 30_000 });
+      assert.equal(got?.claim.runId, ordinary.id);
+      for (let n = 1; n <= 25; n += 1) {
+        assert.equal((await store.getRun(runId(100 + n)))?.fence, 0);
+      }
+    } finally {
+      await isolated.drop();
+    }
+  });
+});
 
 // What only a server that runs transactions side by side can show: the claims and the locks of several loops do not
 // overlap. A stand that serialises everything (`SW_TEST_DATABASE_POOL=1`) cannot, so these are left to the CI service.

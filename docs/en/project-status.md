@@ -84,9 +84,14 @@ types and fixtures exist, and so do, unconnected to any route or job, the pure a
 policy (`packages/policy`), the versioned steps and workflows with a narrow receiver port
 whose default mode is `disabled`, an in-memory receiver emulator with fault injection
 (`packages/steps`), and the records: one migration of append-only tables with the slot guard
-and an internal store (in memory and over PostgreSQL) that the steps do not use yet. There is
-no route, screen or real receiver, no action has been run and no host was contacted: the
-emulator proves nothing about a server, its clock or a restore.
+and an internal store (in memory and over PostgreSQL) that the steps do not use yet. The
+orchestration transactions (delivery slice 4a) move an M4a run together with its records and
+their audit, plan a request on the server from its intent alone, check the person's session
+again inside each transaction, and settle after a send only on the result its winner recorded
+(a second migration); every generic entry point of the run stores refuses an M4a run. Nothing
+calls them yet, because there is no M4a executor (slice 4b). There is no route, screen or real
+receiver, no action has been run and no host was contacted: the emulator proves nothing about
+a server, its clock or a restore.
 
 The M4 rollback criterion ("restores the pre-run snapshot") is read as
 [ADR 0054](../adr/0054-m4-policy-admission-and-recovery.md) defines it: restore only the

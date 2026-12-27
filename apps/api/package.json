@@ -28,6 +28,7 @@
     "@swellwright/plugin-api": "workspace:*",
     "@swellwright/remnawave": "workspace:*",
     "@swellwright/ssh": "workspace:*",
+    "@swellwright/steps": "workspace:*",
     "iovalkey": "0.4.0",
     "reflect-metadata": "0.2.2",
     "rxjs": "7.8.2",
@@ -37,6 +38,7 @@
   },
   "devDependencies": {
     "@types/express": "5.0.6",
-    "@types/semver": "7.8.0"
+    "@types/semver": "7.8.0",
+    "typescript": "6.0.3"
   }
 }

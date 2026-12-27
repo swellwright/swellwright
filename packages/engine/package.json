@@ -10,6 +10,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./m4a-authority-issuer": {
+      "types": "./dist/m4a-authority-issuer.d.ts",
+      "default": "./dist/m4a-authority-issuer.js"
+    },
     "./testing": {
       "types": "./dist/testing/index.d.ts",
       "default": "./dist/testing/index.js"

@@ -20,6 +20,8 @@ import type {
   M4aDispatchAbandonRequest,
   M4aDispatchClaim,
   M4aDispatchClaimRequest,
+  M4aSendResultRequest,
+  M4aSendResultWrite,
   M4aSenderFacts,
   M4aSenderPort,
   M4aStepPorts,
@@ -188,6 +190,14 @@ export class MemorySender implements M4aSenderPort {
    * by the owner of a reserved attempt answers `approval_unusable`; an abandonment needs no usable approval.
    */
   approvalEnded = false;
+  /** A person asked to cancel the run first: a claim by the owner of a reserved attempt answers `cancel_pending`. */
+  cancelPending = false;
+  /** `throw`: the record of the send's result fails; `refuse`: the store answers `not_owner`. */
+  failResult: 'no' | 'throw' | 'refuse' = 'no';
+  /** The results recorded, by attempt. */
+  readonly results = new Map<string, M4aSendResultRequest['answer']>();
+  /** The token of each winning claim, by attempt: only that answer gave it out. */
+  private readonly tokens = new Map<string, string>();
   private readonly reservedFor = new Map<string, M4aSenderFacts>();
   private readonly fences = new Map<string, number>();
   private readonly states = new Map<string, 'reserved' | 'dispatched' | 'abandoned'>();
@@ -244,9 +254,14 @@ export class MemorySender implements M4aSenderPort {
         if (this.approvalEnded) {
           return { kind: 'approval_unusable' };
         }
+        if (this.cancelPending) {
+          return { kind: 'cancel_pending' };
+        }
         this.states.set(request.attemptId, 'dispatched');
         this.dispatched.push(request.attemptId);
-        return { kind: 'claimed' };
+        const sendToken = id(0xf000 + this.dispatched.length);
+        this.tokens.set(request.attemptId, sendToken);
+        return { kind: 'claimed', sendToken };
       });
     } finally {
       this.afterClaim?.();
@@ -263,6 +278,22 @@ export class MemorySender implements M4aSenderPort {
       this.abandoned.push(request.attemptId);
       return { kind: 'abandoned' } as const;
     });
+  }
+
+  recordSendResult(request: M4aSendResultRequest): Promise<M4aSendResultWrite> {
+    if (this.failResult === 'throw') {
+      return Promise.reject(new Error('the store is down'));
+    }
+    if (
+      this.failResult === 'refuse' ||
+      this.tokens.get(request.attemptId) !== request.sendToken ||
+      this.fences.get(request.runId) !== request.fence ||
+      this.results.has(request.attemptId)
+    ) {
+      return Promise.resolve({ kind: 'not_owner' });
+    }
+    this.results.set(request.attemptId, structuredClone(request.answer));
+    return Promise.resolve({ kind: 'recorded', replayed: false });
   }
 
   private run<T extends M4aDispatchClaim | M4aDispatchAbandon>(

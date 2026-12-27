@@ -22,15 +22,16 @@ import { z } from 'zod';
 
 import {
   DestinationRevisionSchema,
+  M4A_DISPATCH_EFFECTS,
+  M4A_DISPATCH_REJECTIONS,
   M4A_LEDGER_FINDINGS,
   M4A_REFUSAL_CAUSES,
   M4A_SLOT_FINDINGS,
-  M4aAdmissionSchema,
   M4aBindingSchema,
+  M4aDispatchAnswerSchema,
   M4aModeSchema,
   M4aReceiverRefusalSchema,
   M4aRefusalSchema,
-  M4aUncertaintySchema,
   Sha256Schema,
   type M4aErrorCode,
   type M4aErrorReason,
@@ -136,42 +137,14 @@ export type { M4aReceiverRefusal, M4aRefusal };
  * `other_installation`, an envelope for another host pin or installation epoch; `disabled`, a disabled build, which has no
  * ledger to make a refusal final.
  */
-export const M4A_REJECTIONS = [
-  'request_invalid',
-  'wrong_operation',
-  'other_installation',
-  'disabled',
-] as const;
+export const M4A_REJECTIONS = M4A_DISPATCH_REJECTIONS;
 export type M4aRejection = (typeof M4A_REJECTIONS)[number];
 
-export const M4A_EFFECTS = ['created', 'removed'] as const;
+export const M4A_EFFECTS = M4A_DISPATCH_EFFECTS;
 export type M4aEffect = (typeof M4A_EFFECTS)[number];
 
-export const M4aDispatchResultSchema = z.discriminatedUnion('kind', [
-  z.strictObject({
-    kind: z.literal('refused'),
-    /** The attempt and the envelope this refusal is the final record of. */
-    attemptId: M4aIdSchema,
-    envelopeHash: Sha256Schema,
-    /** One of the receiver's causes: an answer with a cause of the sender's is not one the receiver gives. */
-    refusal: M4aReceiverRefusalSchema,
-    /** The answer is the one recorded for an earlier delivery of the same attempt. */
-    replayed: z.boolean(),
-    /** The place of the recorded refusal in the receiver order; `null` when nothing could be recorded. */
-    receiverSeq: PositiveInt.nullable(),
-  }),
-  z.strictObject({
-    kind: z.literal('terminal'),
-    /** The attempt and the envelope that were admitted. */
-    attemptId: M4aIdSchema,
-    envelopeHash: Sha256Schema,
-    effect: z.enum(M4A_EFFECTS),
-    admission: M4aAdmissionSchema,
-    replayed: z.boolean(),
-  }),
-  z.strictObject({ kind: z.literal('rejected'), rejection: z.enum(M4A_REJECTIONS) }),
-  z.strictObject({ kind: z.literal('unknown'), uncertainty: M4aUncertaintySchema }),
-]);
+/** The answer to a dispatch: the contract's one schema of it (`M4aDispatchAnswerSchema`), which the store reads too. */
+export const M4aDispatchResultSchema = M4aDispatchAnswerSchema;
 export type M4aDispatchResult = z.infer<typeof M4aDispatchResultSchema>;
 
 export const M4aObservationFindingSchema = z

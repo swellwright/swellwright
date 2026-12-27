@@ -1,6 +1,7 @@
 // The M4a steps over a real store (ADR 0057): the emulator's own answers, through the create step, into a store of the
-// engine, whose trusted clock is the emulator's (every time the store decides on or keeps is read from it). Both the store in memory (this package's tests) and the one over PostgreSQL (`apps/api`) run them, so what a
-// receiver really answers is what the store must take as the outcome of an attempt. Synthetic values only.
+// engine, whose trusted clock is the emulator's (every time the store decides on or keeps is read from it). Both the
+// store in memory (this package's tests) and the one over PostgreSQL (`apps/api`) run them, so what a receiver really
+// answers is what the store must take as the outcome of an attempt. Synthetic values only.
 //
 // Usage: `runM4aStepStoreScenarios('memory', (clock) => Promise.resolve({ ... }))` inside a test file.
 
@@ -129,6 +130,7 @@ async function sent(
       return t.store.claimDispatch(request);
     },
     abandonDispatch: (request) => t.store.abandonDispatch(request),
+    recordSendResult: (request) => t.store.recordSendResult(request),
   };
   const ctx = stepContext(runId, emulator.port, sender, now);
   const output = await m4aCreateStep.apply(ctx, {

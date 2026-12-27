@@ -42,7 +42,7 @@ A run is a database record (ADR 0048): a worker claims it from PostgreSQL with a
 
 Approval gates pause a run until a human decides; the decision is bound to a hash of the plan.
 
-The states of a run and the events that move it are one table in `packages/engine` (`run-state.ts`); the diagram below is that table, edge by edge, with the events as labels. A test reads this diagram and fails when it and the table differ, so neither can change alone. `claim` moves `queued` to `running` and takes a run over from a worker whose lease expired (`running` to `running`); a paused run goes back through `queued`, because it has let go of its lease and a worker must claim it again; `succeeded` and `rolled_back` are final.
+The states of a run and the events that move it are one table in `packages/engine` (`run-state.ts`); the diagram below is that table, edge by edge, with the events as labels. A test reads this diagram and fails when it and the table differ, so neither can change alone. `claim` moves `queued` to `running` and takes a run over from a worker whose lease expired (`running` to `running`); a paused run goes back through `queued`, because it has let go of its lease and a worker must claim it again; `succeeded` and `rolled_back` are final. Five edges exist for the M4a lab action only (ADR 0057, `M4A_ONLY_EDGES`): `approve_rollback`, which admits an approved linked rollback as `rollback_requested`; `cancel` of a rollback before its attempt was reserved, or after a send was proven impossible; and `fail` and `await_input` of a rolling-back run. Only the M4a transactions take them, each together with the record that justifies it; the generic entry points of a store refuse them, and refuse every M4a run (see "M4a runs" below).
 
 ```mermaid
 stateDiagram-v2
@@ -51,6 +51,7 @@ stateDiagram-v2
     planned --> queued: queue
     planned --> cancelled: cancel
     awaiting_approval --> queued: approve
+    awaiting_approval --> rollback_requested: approve_rollback
     awaiting_approval --> cancelled: reject, cancel
     queued --> running: claim
     queued --> paused: pause
@@ -71,13 +72,23 @@ stateDiagram-v2
     failed --> rollback_requested: request_rollback
     cancelled --> rollback_requested: request_rollback
     rollback_requested --> rolling_back: claim
+    rollback_requested --> cancelled: cancel
     rolling_back --> rolling_back: claim
+    rolling_back --> awaiting_input: await_input
+    rolling_back --> failed: fail
+    rolling_back --> cancelled: cancel
     rolling_back --> rolled_back: rollback_done
     rolling_back --> rollback_partial: rollback_partial
     rollback_partial --> rollback_requested: request_rollback
     succeeded --> [*]
     rolled_back --> [*]
 ```
+
+### M4a runs
+
+A run of the M4a lab action (ADR 0057, workflow keys `lab.marker.apply.v1` and `lab.marker.rollback.v1`) moves only in the M4a orchestration transactions (`packages/engine/src/m4a/orchestration.ts`), each of which writes the run, its steps, its M4a records, its events and their strict audit together. The generic entry points of both run stores (`createRun`, `applyEvent`, `requestCancel`, `requestPause`, `finishRun`, `appendEvent`) refuse an M4a run, and the generic `claimNext` never selects one. Its executor keeps the generic holder writes (lease renewal, locks, steps), which for an M4a run decide on the store's trusted clock read after their lock waits. Nothing in the product starts an M4a run yet.
+
+For an M4a run those holder writes take only closed values: a failed step carries a code of the contract and the contract's text, a step goes back to `pending` only for a reason of the contract, and the winner of the send records the receiver port's answer in the contract's form or `null`. On the fence that claimed the send only the winner, with its send token, settles. The orchestration over PostgreSQL has one product entry (`createPrismaM4aOrchestration`, with the server's planner and the strict auditor), and the issuer of a person's authority is reached only through the API's authentication guard. Limit: the database does not restrict which session of the runtime role inserts a send result; the runtime role is the trust boundary, and the send token separates callers of the store, not code that holds the runtime credentials (ADR 0057).
 
 ## SSH layer
 

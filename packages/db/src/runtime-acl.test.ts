@@ -25,6 +25,11 @@ const M4A_OBJECTS: readonly { kind: string; name: string }[] = [
   { kind: 'routine', name: M4A_AUDIT_ROUTINE },
   ...M4A_TABLES.flatMap((table) => m4aTriggers(table).map((name) => ({ kind: 'trigger', name }))),
 ];
+/** What the send-result migration made, as the inventory lists it: one table and its two walls. */
+const SEND_RESULT_OBJECTS: readonly { kind: string; name: string }[] = [
+  { kind: 'table', name: 'm4a_send_results' },
+  ...m4aTriggers('m4a_send_results').map((name) => ({ kind: 'trigger', name })),
+];
 const role = 'app runtime';
 const options = { schema, runtimeRole: role, mode: 'managed' } as const;
 const schemaSql = '"app ""fixture"""';
@@ -90,14 +95,27 @@ function fixture() {
     copy_shape: true,
     m4a_tables: M4A_TABLES.length as number,
     m4a_shape: true,
+    m4a_records_shape: false,
     history_shape: true,
   };
-  const withoutM4aRecords = () => {
-    for (const { kind, name } of M4A_OBJECTS) {
+  const drop = (list: readonly { kind: string; name: string }[]) => {
+    for (const { kind, name } of list) {
       const index = objects.findIndex((object) => object.kind === kind && object.name === name);
       if (index >= 0) objects.splice(index, 1);
     }
-    coordinator = { ...coordinator, m4a_tables: 0, m4a_shape: false };
+  };
+  const withoutSendResults = () => {
+    drop(SEND_RESULT_OBJECTS);
+    coordinator = {
+      ...coordinator,
+      m4a_tables: M4A_TABLES.length - 1,
+      m4a_shape: false,
+      m4a_records_shape: true,
+    };
+  };
+  const withoutM4aRecords = () => {
+    drop(M4A_OBJECTS);
+    coordinator = { ...coordinator, m4a_tables: 0, m4a_shape: false, m4a_records_shape: false };
   };
   let reads = 0;
   const client = {
@@ -127,7 +145,9 @@ function fixture() {
     refuseDefaults: () => {
       unsafeDefaults = true;
     },
-    /** The catalog before the newest migration: no M4a records yet. */
+    /** The catalog before the newest migration: the M4a records as they were, without the send results. */
+    withoutSendResults,
+    /** The catalog before the M4a records. */
     withoutM4aRecords,
     /** A catalog before the copy-intent migration: neither its tables nor the M4a records exist yet. */
     withoutCopyTables: () => {
@@ -162,7 +182,16 @@ it('accepts a genuinely empty scope only for preflight, and a complete owned cat
     await assertRuntimeMigrationScope(full.client, schema, role, 'reconcile'),
     'managed',
   );
-  // Every predecessor layout lacks the M4a records; none of them is accepted for reconcile.
+  // Every predecessor layout lacks the send results; none of them is accepted for reconcile.
+  full.withoutSendResults();
+  assert.equal(
+    await assertRuntimeMigrationScope(full.client, schema, role, 'preflight'),
+    'pre_m4a_send_results',
+  );
+  await assert.rejects(assertRuntimeMigrationScope(full.client, schema, role, 'reconcile'), {
+    reason: 'unexpected_catalog',
+  });
+  // The ones before it lack the M4a records as well.
   full.withoutM4aRecords();
   assert.equal(
     await assertRuntimeMigrationScope(full.client, schema, role, 'preflight'),
@@ -308,6 +337,35 @@ it('refuses half-present, drifted or unprotected M4a records before Prisma', asy
     }
     assert.equal(f.mutation(), undefined);
   }
+  // The records without the send results are admitted only exactly as their own migration left them, and the send
+  // results only on top of the current exact catalog: a shape of the other version is drift.
+  for (const change of [
+    (f: ReturnType<typeof fixture>) => {
+      f.withoutSendResults();
+      f.coordinator({ m4a_records_shape: false });
+    },
+    (f: ReturnType<typeof fixture>) => {
+      f.withoutSendResults();
+      f.coordinator({ m4a_tables: M4A_TABLES.length });
+    },
+    (f: ReturnType<typeof fixture>) => {
+      f.coordinator({ m4a_shape: false, m4a_records_shape: true });
+    },
+    // A wall of the send results without its table, in the layout before them.
+    (f: ReturnType<typeof fixture>) => {
+      f.withoutSendResults();
+      f.objects.push({ kind: 'trigger', name: 'm4a_send_results_append_only', valid: true });
+    },
+  ]) {
+    const f = fixture();
+    change(f);
+    for (const phase of ['preflight', 'reconcile'] as const) {
+      await assert.rejects(assertRuntimeMigrationScope(f.client, schema, role, phase), {
+        reason: 'unexpected_catalog',
+      });
+    }
+    assert.equal(f.mutation(), undefined);
+  }
   // A predecessor tolerates no M4a object at all, not even the routine alone.
   for (const stray of [
     { kind: 'table', name: 'm4a_requests', valid: true },
@@ -424,7 +482,7 @@ it('refuses foreign, partial, incompatible history and unexpected catalog rows b
 it('explicitly covers exactly the Prisma models and keeps audit append-only', async () => {
   const prisma = await readFile(new URL('../prisma/schema.prisma', import.meta.url), 'utf8');
   const models = [...prisma.matchAll(/^model \w+ \{([\s\S]*?)^\}/gmu)];
-  assert.equal(models.length, 54);
+  assert.equal(models.length, 55);
   const tables = models.map((model) => /@@map\("([^"]+)"\)/u.exec(model[1] ?? '')?.[1]);
   assert.deepEqual(Object.keys(RUNTIME_TABLE_PRIVILEGES).sort(), tables.sort());
   assert.deepEqual(RUNTIME_TABLE_PRIVILEGES['audit_events'], ['SELECT', 'INSERT']);

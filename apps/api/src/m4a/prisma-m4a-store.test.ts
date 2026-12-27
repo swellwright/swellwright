@@ -37,7 +37,8 @@ import {
 import { AuditService } from '../audit/audit.service.js';
 import { RUN_LOCK_NAMESPACE } from '../engine/prisma-run-store.js';
 import { createApiFixture, databaseUrl } from '../test-support.js';
-import { PrismaM4aStore, type PrismaM4aAuditor } from './prisma-m4a-store.js';
+import { PrismaM4aStore } from './m4a-records.test.support.js';
+import type { PrismaM4aAuditor } from './prisma-m4a-store.js';
 
 const skip = databaseUrl === undefined ? 'no PostgreSQL test database is configured' : false;
 /** The development stand serialises everything on one connection: no second connection, no restart of the pool. */
@@ -609,6 +610,76 @@ describe('the M4a records in PostgreSQL, past the store', { skip }, () => {
       );
       assert.equal(await client.m4aGuardRelease.count(), 0);
       assert.equal((await t.store.slotHead(3, 'lab-marker'))?.released, false);
+    } finally {
+      await t.close?.();
+    }
+  });
+
+  it('keep a claim written before the send results, without a digest, and attach no result to it', async () => {
+    const t = await timed();
+    try {
+      await approvedRun(t, 3);
+      const ids = m4aIds(3);
+      await t.store.reserve({ runId: ids.run, actor: OWNER, now: T0 + 120_000 });
+      const client = t.database.client;
+      const last = await client.runEvent.aggregate({
+        where: { runId: ids.run },
+        _max: { seq: true },
+      });
+      const seq = (last._max.seq ?? 0) + 1;
+      await client.runEvent.create({
+        data: {
+          runId: ids.run,
+          seq,
+          at: new Date(T0 + 120_001),
+          type: 'm4a.attempt.dispatched',
+          data: {},
+        },
+      });
+      // A claim as the records of PR 3 wrote it: their table had no digest, and the upgrade adds the column empty.
+      await client.$executeRawUnsafe(
+        `INSERT INTO "${t.schema}".m4a_dispatches (attempt_id, run_id, reserved_at, kind, at, envelope_hash, fence, event_seq)
+         SELECT attempt_id, run_id, reserved_at, 'claimed', reserved_at + interval '1 millisecond', $2, 0, $3::int
+           FROM "${t.schema}".m4a_attempts WHERE run_id = $1::uuid`,
+        ids.run,
+        ids.envelopeHash,
+        seq,
+      );
+      const kept = await t.store.getAttempt(ids.attempt);
+      assert.equal(kept?.dispatch?.kind, 'claimed');
+      assert.equal(kept.dispatch.claimDigest, null);
+      // No token opens it: the store has no digest to compare one with …
+      for (const guess of [ids.attempt, ids.run, m4aTestId(0x7779)]) {
+        assert.deepEqual(
+          await t.store.recordSendResult({
+            runId: ids.run,
+            attemptId: ids.attempt,
+            fence: 0,
+            sendToken: guess,
+            answer: null,
+            now: T0 + 180_000,
+          }),
+          { kind: 'not_owner' },
+          guess,
+        );
+      }
+      // … and the database takes no result for it, whatever digest a writer past the store names.
+      for (const digest of [`v1:${'0'.repeat(64)}`, `v1:${'a'.repeat(64)}`]) {
+        await refusedWith(
+          client.$executeRawUnsafe(
+            `INSERT INTO "${t.schema}".m4a_send_results
+               (attempt_id, run_id, fence, claim_digest, dispatched_at, answer, recorded_at)
+             SELECT attempt_id, run_id, fence, $2, at, 'null'::jsonb, at
+               FROM "${t.schema}".m4a_dispatches WHERE attempt_id = $1::uuid`,
+            ids.attempt,
+            digest,
+          ),
+          ['23503'],
+          digest,
+        );
+      }
+      assert.equal(await client.m4aSendResult.count(), 0);
+      assert.deepEqual(await t.store.getAttempt(ids.attempt), kept);
     } finally {
       await t.close?.();
     }

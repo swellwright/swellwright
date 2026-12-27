@@ -23,3 +23,18 @@ export {
   type M4aTimedStore,
   type MakeM4aStore,
 } from './m4a-store-contract.js';
+export {
+  m4aAuthorityFor,
+  m4aBoundPlan,
+  m4aRunIdsOf,
+  m4aRunPlanOf,
+  m4aSessionRow,
+  m4aTestPlanner,
+  runM4aOrchestrationContract,
+  type M4aAuditSeen,
+  type M4aOrchestrationTestOptions,
+  type M4aOrchestrationUnderTest,
+  type M4aTestPlanner,
+  type M4aTestSessions,
+  type MakeM4aOrchestration,
+} from './m4a-orchestration-contract.js';

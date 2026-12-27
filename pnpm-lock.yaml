@@ -76,6 +76,9 @@ importers:
       '@swellwright/ssh':
         specifier: workspace:*
         version: link:../../packages/ssh
+      '@swellwright/steps':
+        specifier: workspace:*
+        version: link:../../packages/steps
       iovalkey:
         specifier: 0.4.0
         version: 0.4.0
@@ -101,6 +104,9 @@ importers:
       '@types/semver':
         specifier: 7.8.0
         version: 7.8.0
+      typescript:
+        specifier: 6.0.3
+        version: 6.0.3
 
   apps/cli: {}
 

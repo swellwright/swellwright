@@ -210,6 +210,44 @@ export function can(auth: AuthContext, permission: Permission): boolean {
     : hasPermission(auth.user.role, permission);
 }
 
+/**
+ * What the authentication guard established of a principal, as it was when the guard set it on the request. Kept by the
+ * identity of the context object the guard produced: a context built, copied or changed anywhere else has none.
+ */
+export interface GuardPrincipal {
+  readonly via: AuthContext['via'];
+  readonly stage: AuthContext['stage'];
+  readonly sessionId: string;
+  readonly userId: string;
+  readonly sessionEpoch: bigint | null;
+}
+
+/** Only `AuthGuard` below adds to it. */
+const AUTHENTICATED = new WeakMap<AuthContext, GuardPrincipal>();
+
+function authenticated(auth: AuthContext): AuthContext {
+  // Frozen: a holder of what `guardPrincipalOf` answers cannot change what the guard saw.
+  AUTHENTICATED.set(
+    auth,
+    Object.freeze({
+      via: auth.via,
+      stage: auth.stage,
+      sessionId: auth.sessionId,
+      userId: auth.user.id,
+      sessionEpoch: auth.sessionEpoch,
+    }),
+  );
+  return auth;
+}
+
+/**
+ * The principal the authentication guard produced for this context on a request, or null if the guard did not produce
+ * this object (for what needs more than the shape of a context: the authority of an M4a request, ADR 0057).
+ */
+export function guardPrincipalOf(auth: AuthContext): GuardPrincipal | null {
+  return AUTHENTICATED.get(auth) ?? null;
+}
+
 /** Resolves the session cookie and enforces the `auth` level the route declares in the contract. */
 @Injectable()
 export class AuthGuard implements CanActivate {
@@ -245,7 +283,7 @@ export class AuthGuard implements CanActivate {
         if (!auth) {
           throw new UnauthorizedException('Authentication required.');
         }
-        req.auth = auth;
+        req.auth = authenticated(auth);
         return true;
       }
     }
@@ -270,7 +308,7 @@ export class AuthGuard implements CanActivate {
     if (auth?.stage !== wanted) {
       throw new UnauthorizedException('Authentication required.');
     }
-    req.auth = auth;
+    req.auth = authenticated(auth);
     return true;
   }
 }

@@ -135,6 +135,29 @@ export function runStoreContract(
           assert.equal(await store.getRun(runId(99)), null);
         });
       });
+
+      it('is the run it was given when it was called, whatever the caller changes in its object later', async () => {
+        await withStore(make, async (store) => {
+          const given = {
+            id: runId(1),
+            plan: plan([{ input: { a: 1 } }]),
+            risk: 'low' as const,
+            requestedBy: null,
+            now: T0,
+          };
+          const created = store.createRun(given);
+          const changed = given as unknown as { id: string; plan: { steps: { input: unknown }[] } };
+          changed.id = runId(2);
+          const [step] = changed.plan.steps;
+          if (step !== undefined) {
+            step.input = { a: 2 };
+          }
+          const run = await created;
+          assert.equal(run.id, runId(1));
+          assert.deepEqual((await store.getSteps(runId(1)))[0]?.input, { a: 1 });
+          assert.equal(await store.getRun(runId(2)), null);
+        });
+      });
     });
 
     describe('the events of people', () => {
@@ -823,6 +846,23 @@ export function runStoreContract(
     });
 
     describe('letting go of a run', () => {
+      it('finishes the run of the claim it was given when it was called, whatever the caller changes in its object later', async () => {
+        await withStore(make, async (store) => {
+          await queued(store, 1, 1);
+          await queued(store, 2, 1);
+          const a = await claimed(store, 1, T0 + 100, 'w1');
+          const b = await claimed(store, 2, T0 + 100, 'w2');
+          const claim = { ...a.claim };
+          const finished = store.finishRun(claim, 'succeed', { now: T0 + 130 });
+          Object.assign(claim, b.claim);
+          const run = await finished;
+          assert.equal(run.id, a.claim.runId);
+          assert.equal(run.state, 'succeeded');
+          assert.equal((await store.getRun(b.claim.runId))?.state, 'running');
+          assert.equal((await store.getRun(b.claim.runId))?.workerId, 'w2');
+        });
+      });
+
       it('writes the failure of a step and the end of the run together, and a failure that is refused leaves the run as it was', async () => {
         await withStore(make, async (store) => {
           const claim = await begun(store);

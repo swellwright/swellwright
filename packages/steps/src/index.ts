@@ -12,6 +12,12 @@ export {
   type M4aEnvelopeFields,
 } from './m4a/envelope.js';
 export {
+  m4aRunPlanner,
+  type M4aPlannerConfig,
+  type M4aPlanningFacts,
+  type M4aPlanningFactsSource,
+} from './m4a/planner.js';
+export {
   DISABLED_M4A_RECEIVER,
   M4A_DEFAULT_MODE,
   M4A_EFFECTS,
@@ -70,6 +76,8 @@ export {
   type M4aObserveStepOutput,
   type M4aRemoveStepInput,
   type M4aRollbackParams,
+  type M4aSendResultRequest,
+  type M4aSendResultWrite,
   type M4aSenderFacts,
   type M4aSenderPort,
   type M4aStepPorts,

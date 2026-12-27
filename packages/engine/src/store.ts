@@ -10,6 +10,7 @@
 //   - the time is always given, never read, so a test with a fake clock decides everything.
 
 import type { HeldLock } from './locks.js';
+import type { M4aEventType } from './m4a/records.js';
 import type { JsonValue, RunPlan } from './plan.js';
 import type { RunEvent, RunState } from './run-state.js';
 import type { StepEvent, StepState } from './step-state.js';
@@ -76,7 +77,9 @@ export type TimelineType =
   | 'run.pause_requested'
   | 'locks.acquired'
   | `run.${RunEvent}`
-  | `step.${StepEvent}`;
+  | `step.${StepEvent}`
+  /** The events the M4a records write into the timeline of their run (ADR 0057). */
+  | M4aEventType;
 
 export interface RunEventRow {
   readonly runId: string;
@@ -187,6 +190,14 @@ export interface NewRun {
   readonly now: number;
 }
 
+/**
+ * The generic port. An M4a run (`isM4aWorkflow`, ADR 0057) moves only in the M4a transactions, together with its records
+ * and their strict audit, so every entry point here that would create, move, flag, claim or finish one on its own refuses
+ * it with `M4aGenericEntryError` and writes nothing: `createRun`, `applyEvent`, `requestCancel`, `requestPause` and
+ * `finishRun`; `claimNext` never selects one. The reads, and the writes of a claim holder that only keep its own work
+ * (the lease, the locks, the journal of its steps), stay open to the M4a executor, whose claim and finish are the M4a
+ * store's.
+ */
 export interface RunStore {
   /** Writes the run as `planned` with a `pending` step for every step of the plan, and its first event. */
   createRun(input: NewRun): Promise<RunRecord>;
@@ -223,7 +234,8 @@ export interface RunStore {
   /**
    * Takes the oldest run a worker can take (`queued`, or `running` with an expired lease) in one step: state, worker, lease,
    * a fence one higher, and the event. A run that asked for a rollback is not taken: nothing executes an undo yet, and the
-   * loop would run its steps forward.
+   * loop would run its steps forward. An M4a run is never taken, in any state: only the M4a executor claims it, through
+   * the M4a store, and without one nothing takes it.
    *
    * `skipWaiting` lists the reasons a run may be waiting with (`vault_sealed`) that this worker cannot do anything about: a
    * run that waits with one of them is left for a worker that can, so a worker that cannot never takes it just to put it

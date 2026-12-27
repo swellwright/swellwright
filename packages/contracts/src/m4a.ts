@@ -1827,3 +1827,45 @@ export type M4aRefusal = z.infer<typeof M4aRefusalSchema>;
  */
 export const M4aReceiverRefusalSchema = refusalOf(M4A_RECEIVER_REFUSAL_CAUSES);
 export type M4aReceiverRefusal = z.infer<typeof M4aReceiverRefusalSchema>;
+
+/**
+ * The answer of the receiver port to a dispatch (ADR 0057, "Receiver contract"), one of four kinds and nothing else:
+ * `refused` and `terminal` speak for an attempt and name it and its envelope; `rejected` is what happened to one delivery;
+ * `unknown` is anything else. Every field is a number, a flag, a time, an identifier or a member of a closed list. The
+ * steps read the receiver with it (`M4aDispatchResultSchema` of `@swellwright/steps`), and the store keeps the winner's
+ * record of a send only in this form (`recordSendResult`).
+ */
+export const M4A_DISPATCH_REJECTIONS = [
+  'request_invalid',
+  'wrong_operation',
+  'other_installation',
+  'disabled',
+] as const;
+export const M4A_DISPATCH_EFFECTS = ['created', 'removed'] as const;
+
+/** An identifier as the receiver port names it: a UUID in its canonical lower-case form, never folded. */
+const CanonicalId = z
+  .uuid()
+  .refine((value) => value === value.toLowerCase(), 'Use the canonical lower-case form.');
+
+export const M4aDispatchAnswerSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('refused'),
+    attemptId: CanonicalId,
+    envelopeHash: Sha256Schema,
+    refusal: M4aReceiverRefusalSchema,
+    replayed: z.boolean(),
+    receiverSeq: PositiveInt.nullable(),
+  }),
+  z.strictObject({
+    kind: z.literal('terminal'),
+    attemptId: CanonicalId,
+    envelopeHash: Sha256Schema,
+    effect: z.enum(M4A_DISPATCH_EFFECTS),
+    admission: M4aAdmissionSchema,
+    replayed: z.boolean(),
+  }),
+  z.strictObject({ kind: z.literal('rejected'), rejection: z.enum(M4A_DISPATCH_REJECTIONS) }),
+  z.strictObject({ kind: z.literal('unknown'), uncertainty: M4aUncertaintySchema }),
+]);
+export type M4aDispatchAnswer = z.infer<typeof M4aDispatchAnswerSchema>;

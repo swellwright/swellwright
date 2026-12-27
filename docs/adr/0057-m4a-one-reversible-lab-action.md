@@ -235,8 +235,8 @@ unchanged history and a retained guard whenever the outcome is unknown.
 
 ## Delivery
 
-In order of dependency. Slices 1, 2 and 3 exist (slices 2 and 3 are not wired into the product); the others are
-planned.
+In order of dependency. Slices 1, 2 and 3 and the transactions of slice 4 (4a) exist (slices 2 to 4a are not wired
+into the product); the others are planned.
 
 | Slice | Work | Depends on |
 | --- | --- | --- |
@@ -319,6 +319,70 @@ Obligations that the review of slice 3 added (2026-12-26):
 - Open: the audit binding compares 32-bit transaction IDs (`xmin`); a full `xid8` stamp needs a change of the shared
   audit chain and is not decided here. The PostgreSQL tests that need several connections run only on a server with a
   pool, and the step scenarios over the PostgreSQL store need a test dependency of `apps/api` on `packages/steps`.
+
+Obligations that the review of slice 4a added (2026-12-27):
+
+- The product reaches no record-only writer of the M4a records. The PostgreSQL records the product builds on
+  (`PrismaM4aRecords`) have reads, the send's own two transitions, the winner's send result and observations; the
+  writers of slice 3 that would move a record apart from its run exist only in test support.
+- The send result is a record of its own (migration `20261228000000_m4a_send_results`), bound to the attempt and to the
+  fence of the claim that won the dispatch. A claim is given a fresh send token, the store keeps only its digest
+  (`claim_digest`), and the token is returned only with a `claimed` answer that committed; a read back, `not_owner` and a
+  lost acknowledgement give no token. Only the winner, under its live hold, records the result. On the winning fence every
+  outcome, `lost` included, needs that record; a takeover may record `lost` without it, and nothing else. An outcome other
+  than `lost` is the recorded answer word for word: no step checkpoint is an answer of the receiver. A legacy claim
+  without a digest can never get a result.
+- Time of a holder: for an M4a run, every holder write of the run store (renewal, locks, steps) and every orchestration
+  transaction reads the store's trusted clock once, after it waited for its locks, decides on it (a lease is live while
+  it is later than that reading, so it has run out at the exact deadline) and keeps it. The claim of the M4a executor
+  computes the lease and applies a pending cancel at that reading. Generic runs keep the time their callers give.
+- Claim order: a claim candidate is decided under its own run lock, which is only tried; a candidate that cannot be taken
+  is dropped before any slot or resource lock, and a transaction that holds those locks never goes on to another
+  candidate.
+- In memory, the M4a records, keys, guards and audit belong to the shared `MemoryEngineDatabase`, with its clock: two
+  stores over one database keep one guard per slot.
+- A pending cancel at `claimDispatch` is the closed answer `cancel_pending` through the store and the sender port; the
+  step then abandons, and only a confirmed `abandoned` closes the attempt without a send.
+- A run store operation copies its input when it is called; after its check it writes only for the checked run and fence.
+- A person's transaction takes an authority that the API sealed from the session it authenticated, for one operation on
+  one subject, and checks it again inside the transaction, replays included: the session is live (finished sign-in, not
+  expired, not revoked, the user active and of the same credential epoch), the user is the owner now, and the step-up is
+  still fresh by the store's clock. PostgreSQL reads the session and user rows `FOR SHARE`. The actor and the audit
+  context come from the authority, never from the caller.
+- A request carries the intent and the identifiers the server chose, never a plan. The server's planner (in
+  `packages/steps`, as the engine may not depend on it) plans from the registered workflow of the exact key, derives the
+  run locks from its steps, seals the envelope and asks the policy at its `plan` stage; the disabled build plans and
+  writes nothing.
+- A run ends `cancelled` before a send only for a cancel request it keeps; the event of the request names the strict
+  audit entry of the cancel, and the product's orchestration fixes the strict auditor.
+- M4a refusals and errors have fixed texts and closed codes; the generic `appendEvent` writes nothing into the timeline
+  of an M4a run.
+
+Obligations that the second review of slice 4a added (2026-12-27):
+
+- On the fence that claimed the send, every settlement needs the winner's send token, `lost` and the replay of a
+  recorded outcome included: a second call of the same hold has the same claim and no token, even after the winner
+  recorded its result. A later fence reads the recorded result and needs no token.
+- The evidence an envelope names is the stored snapshot the planner read: its ID and expiry come with the facts of the
+  slot and the lab set, never from identifiers the server chose apart from them; facts without their own snapshot ID
+  plan nothing.
+- For an M4a run, a failed step carries a code of the contract and the contract's text, and a step goes back to `pending`
+  only for a reason of the contract's closed list; the run stores refuse anything else and never write the caller's
+  text. Ordinary runs are unchanged. The send result is an answer of the receiver port in the contract's form
+  (`M4aDispatchAnswerSchema`), field for field, or `null`.
+- The issuer of a person's authority is not in the public index of the engine. The API issues one only for a context
+  object its authentication guard produced, with the values the guard saw. **PR 5** binds an authority to the one HTTP
+  request and route that carries it.
+- The orchestration over PostgreSQL has one product entry, `createPrismaM4aOrchestration`, with the server's planner and
+  the strict auditor; its class has a protected constructor. Whatever the auditor, the records accept an audit number
+  only for the event that was just appended for the fact's object, under the chain's lock: a number that wrote nothing
+  commits nothing. The record-only writers are not shipped in the runtime image.
+- Trust boundary (a limit, not a control): the database does not restrict which session of the runtime role may insert
+  a send result. The runtime role already writes runs, outcomes and sessions, so it is the boundary; the send token
+  separates the callers of the store from one another and does not stand against code that holds the runtime
+  credentials. Like the `xmin` limit above, this is stated, not solved.
+- **Slice 4b**: the facts `noLateWriter` and `ledger` of an observation come only from the trusted receiver adapter,
+  never from a client payload or a step checkpoint.
 
 Reused rather than rebuilt: `planRun` (creation and `queue` are separate steps there), the PostgreSQL run store with
 its lock, fence and events, and strict audit inside a caller's transaction. No new scheduler, queue or general policy

@@ -6,10 +6,12 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { m4aClaimOf, m4aIds, m4aPlan, m4aTerminalOf } from '../testing/m4a-store-contract.js';
-import { recordOutcome, stageDispatch, type M4aUnit } from './operations.js';
+import { InvalidDataError } from '../store.js';
+import { m4aDispatchDigest, recordOutcome, stageDispatch, type M4aUnit } from './operations.js';
 import type {
   M4aAttemptRecord,
   M4aDecisionRecord,
+  M4aDispatchClaimRequest,
   M4aDispatchRecord,
   M4aObservationRecord,
   M4aOutcomeRecord,
@@ -37,6 +39,7 @@ const attempt: M4aAttemptRecord = {
   eventSeq: 2,
   auditSeq: 3,
   dispatch: null,
+  sendResult: null,
   outcome: null,
   resolution: null,
   release: null,
@@ -95,6 +98,7 @@ function unitWith(
     readonly onSlotLock?: (clock: { time: number }) => Promise<void> | void;
     readonly onObservation?: () => void;
     readonly observation?: M4aObservationRecord;
+    readonly cancelRequestedAt?: number | null;
   } = {},
 ): Probe {
   const written: M4aDispatchRecord[] = [];
@@ -116,6 +120,7 @@ function unitWith(
         workerId: 'worker-a',
         leaseExpiresAt: LEASE_UNTIL,
         fence: 0,
+        cancelRequestedAt: options.cancelRequestedAt ?? null,
       }),
     keyOwner: unused,
     request: () => Promise.resolve(request),
@@ -148,6 +153,7 @@ function unitWith(
       written.push(dispatch);
       return Promise.resolve();
     },
+    insertSendResult: unused,
     insertObservation: unused,
     insertEvidence: unused,
     insertOutcome: (_attempt, outcome) => {
@@ -160,6 +166,13 @@ function unitWith(
 }
 
 const holds: M4aSlotHead = { attemptId: ids.attempt, generation: 1, released: false };
+
+/** The token a store makes for one claim (a canonical UUID); an abandonment has none. */
+const TOKEN = '0193f5a0-7b3c-7000-8000-00000000f001';
+const tokenFor = (kind: M4aDispatchRecord['kind']): string | null =>
+  kind === 'claimed' ? TOKEN : null;
+const stage = (unit: M4aUnit, input: M4aDispatchClaimRequest, kind: M4aDispatchRecord['kind']) =>
+  stageDispatch(unit, input, kind, tokenFor(kind));
 
 describe('the dispatch transition on its own unit', () => {
   for (const [name, head] of [
@@ -176,7 +189,7 @@ describe('the dispatch transition on its own unit', () => {
     it(`is not the owner when ${name}, and writes nothing`, async () => {
       for (const kind of ['claimed', 'abandoned'] as const) {
         const { unit, written } = unitWith(head);
-        assert.equal(await stageDispatch(unit, m4aClaimOf(1, T0 + MIN), kind), 'not_owner');
+        assert.equal(await stage(unit, m4aClaimOf(1, T0 + MIN), kind), 'not_owner');
         assert.deepEqual(written, []);
       }
     });
@@ -186,9 +199,15 @@ describe('the dispatch transition on its own unit', () => {
     for (const kind of ['claimed', 'abandoned'] as const) {
       const { unit, written } = unitWith(holds);
       // Over a unit that has not committed, the answer is `staged`: no form of it authorizes a send.
-      assert.equal(await stageDispatch(unit, m4aClaimOf(1, T0 + MIN), kind), 'staged');
+      assert.equal(await stage(unit, m4aClaimOf(1, T0 + MIN), kind), 'staged');
       assert.deepEqual(written, [
-        { kind, at: T0 + MIN, fence: 0, eventSeq: kind === 'claimed' ? 4 : null },
+        {
+          kind,
+          at: T0 + MIN,
+          fence: 0,
+          eventSeq: kind === 'claimed' ? 4 : null,
+          claimDigest: kind === 'claimed' ? m4aDispatchDigest(TOKEN) : null,
+        },
       ]);
     }
   });
@@ -197,7 +216,7 @@ describe('the dispatch transition on its own unit', () => {
     const { unit, written, clock } = unitWith(holds);
     clock.time = T0 + 2 * MIN;
     // The executor says it called a minute earlier: the record keeps when the store made the transition.
-    assert.equal(await stageDispatch(unit, m4aClaimOf(1, T0 + MIN), 'claimed'), 'staged');
+    assert.equal(await stage(unit, m4aClaimOf(1, T0 + MIN), 'claimed'), 'staged');
     assert.equal(written[0]?.at, T0 + 2 * MIN);
   });
 
@@ -209,11 +228,7 @@ describe('the dispatch transition on its own unit', () => {
           clock.time = LEASE_UNTIL;
         },
       });
-      assert.equal(
-        await stageDispatch(unit, m4aClaimOf(1, LEASE_UNTIL - 1), kind),
-        'not_owner',
-        kind,
-      );
+      assert.equal(await stage(unit, m4aClaimOf(1, LEASE_UNTIL - 1), kind), 'not_owner', kind);
       assert.deepEqual(written, []);
     }
   });
@@ -226,17 +241,41 @@ describe('the dispatch transition on its own unit', () => {
     const claim = unitWith(holds, { onSlotLock: waits });
     // The caller still owns the reserved attempt, but its approval ended while the write waited: it is told so (not
     // `not_owner`), so it can close the attempt it never sent.
-    assert.equal(
-      await stageDispatch(claim.unit, m4aClaimOf(1, until - 1), 'claimed'),
-      'approval_unusable',
-    );
+    assert.equal(await stage(claim.unit, m4aClaimOf(1, until - 1), 'claimed'), 'approval_unusable');
     assert.deepEqual(claim.written, []);
     const abandon = unitWith(holds, { onSlotLock: waits });
-    assert.equal(
-      await stageDispatch(abandon.unit, m4aClaimOf(1, until - 1), 'abandoned'),
-      'staged',
-    );
-    assert.deepEqual(abandon.written, [{ kind: 'abandoned', at: until, fence: 0, eventSeq: null }]);
+    assert.equal(await stage(abandon.unit, m4aClaimOf(1, until - 1), 'abandoned'), 'staged');
+    assert.deepEqual(abandon.written, [
+      { kind: 'abandoned', at: until, fence: 0, eventSeq: null, claimDigest: null },
+    ]);
+  });
+
+  it('keeps only the digest of the token a claim was given, and needs one for a claim and none otherwise', async () => {
+    const { unit, written } = unitWith(holds);
+    assert.equal(await stage(unit, m4aClaimOf(1, T0 + MIN), 'claimed'), 'staged');
+    assert.equal(written[0]?.claimDigest, m4aDispatchDigest(TOKEN));
+    assert.notEqual(written[0].claimDigest, TOKEN);
+    for (const [kind, token] of [
+      ['claimed', null],
+      ['claimed', 'not-a-uuid'],
+      ['abandoned', TOKEN],
+    ] as const) {
+      const probe = unitWith(holds);
+      await assert.rejects(
+        stageDispatch(probe.unit, m4aClaimOf(1, T0 + MIN), kind, token),
+        InvalidDataError,
+      );
+      assert.deepEqual(probe.written, []);
+    }
+  });
+
+  it('claims nothing while a cancel is pending, and the abandonment that carries it out still goes through', async () => {
+    const claim = unitWith(holds, { cancelRequestedAt: T0 });
+    assert.equal(await stage(claim.unit, m4aClaimOf(1, T0 + MIN), 'claimed'), 'cancel_pending');
+    assert.deepEqual(claim.written, []);
+    const abandon = unitWith(holds, { cancelRequestedAt: T0 });
+    assert.equal(await stage(abandon.unit, m4aClaimOf(1, T0 + MIN), 'abandoned'), 'staged');
+    assert.equal(abandon.written[0]?.kind, 'abandoned');
   });
 
   it('decides on the input it was called with, whatever the caller changes while it waits', async () => {
@@ -247,7 +286,7 @@ describe('the dispatch transition on its own unit', () => {
         Object.assign(input, { fence: 7, envelopeHash: 'f'.repeat(64) });
       },
     });
-    assert.equal(await stageDispatch(unit, input, 'claimed'), 'staged');
+    assert.equal(await stage(unit, input, 'claimed'), 'staged');
     assert.equal(written[0]?.fence, 0);
   });
 });
@@ -255,7 +294,13 @@ describe('the dispatch transition on its own unit', () => {
 describe('an outcome on its own unit', () => {
   const claimed: M4aAttemptRecord = {
     ...attempt,
-    dispatch: { kind: 'claimed', at: T0 + MIN, fence: 0, eventSeq: 3 },
+    dispatch: {
+      kind: 'claimed',
+      at: T0 + MIN,
+      fence: 0,
+      eventSeq: 3,
+      claimDigest: m4aDispatchDigest(TOKEN),
+    },
   };
   const verifying: M4aObservationRecord = {
     observationId: '0193f5a0-7b3c-7000-8000-000000000141',

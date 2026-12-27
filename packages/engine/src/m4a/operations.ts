@@ -25,6 +25,7 @@ import {
   M4A_UNVERIFIED,
   M4aDecisionRequestSchema,
   M4aObservationViewSchema,
+  M4aDispatchAnswerSchema,
   M4aPlanSchema,
   M4aReceiverRefusalSchema,
   RequestM4aRollbackRequestSchema,
@@ -37,8 +38,13 @@ import {
   type M4aStaleReason,
 } from '@swellwright/contracts';
 
-import { canonicalJson, sha256Hex } from '../plan.js';
-import { InvalidDataError, NotFoundError, StateConflictError } from '../store.js';
+import { canonicalJson, sha256Hex, type JsonValue } from '../plan.js';
+import {
+  InvalidDataError,
+  NotFoundError,
+  StateConflictError,
+  type TimelineType,
+} from '../store.js';
 import {
   M4A_AUDIT_OBJECT_TYPES,
   M4A_SENDER_REFUSAL_CAUSES,
@@ -50,8 +56,6 @@ import {
   type M4aDecisionRecord,
   type M4aDispatchClaimRequest,
   type M4aDispatchRecord,
-  type M4aEventData,
-  type M4aEventType,
   type M4aEvidenceAccounted,
   type M4aEvidenceRecord,
   type M4aObservationRecord,
@@ -64,6 +68,7 @@ import {
   type M4aResolutionRecord,
   type M4aRevocationEffectRecord,
   type M4aRevocationRecord,
+  type M4aSendResultRecord,
   type M4aSlotHead,
   type M4aWrite,
   type NewM4aDecision,
@@ -75,6 +80,7 @@ import {
   type NewM4aResolution,
   type NewM4aRevocation,
   type NewM4aRevocationEffect,
+  type NewM4aSendResult,
 } from './records.js';
 
 /** Which record holds an idempotency key: one registry for every request a client can repeat, one owner per key. */
@@ -93,6 +99,8 @@ export interface M4aRunRow {
   readonly workerId: string | null;
   readonly leaseExpiresAt: number | null;
   readonly fence: number;
+  /** A person asked to cancel the run and it was not carried out yet (a request once a send was possible). */
+  readonly cancelRequestedAt: number | null;
 }
 
 /** What a store gives the rules: reads after the locks, and writes that stand or fall together. */
@@ -145,8 +153,11 @@ export interface M4aUnit {
   /** Whether a resolution with this ID exists. */
   resolutionTaken(resolutionId: string): Promise<boolean>;
 
-  /** Appends the next event of the run and answers with its number. */
-  emit(runId: string, at: number, type: M4aEventType, data: M4aEventData): Promise<number>;
+  /**
+   * Appends the next event of the run, in the one timeline the run store writes too, and answers with its number. The
+   * records write their M4a events; the M4a transactions of slice 4 also write the run's own (`run.created`, ...).
+   */
+  emit(runId: string, at: number, type: TimelineType, data: JsonValue): Promise<number>;
   /** Writes the strict audit of a record and answers with the number of its event in the chain. */
   audit(fact: M4aAuditFact): Promise<number>;
 
@@ -166,6 +177,8 @@ export interface M4aUnit {
     request: M4aRequestRecord,
     dispatch: M4aDispatchRecord,
   ): Promise<void>;
+  /** The winner's record of its send: one row per attempt, bound to the claim's row, its fence and its digest. */
+  insertSendResult(attempt: M4aAttemptRecord, result: M4aSendResultRecord): Promise<void>;
   /** The observation of the physical slot `(record.targetEpoch, slot)`, at its place `record.slotSeq` among its looks. */
   insertObservation(record: M4aObservationRecord, slot: string): Promise<void>;
   insertEvidence(record: M4aEvidenceRecord): Promise<void>;
@@ -368,11 +381,15 @@ async function rollbackStanding(
   return now < (decision.validUntil ?? 0) ? 'open' : 'ended';
 }
 
-export async function recordRequest(
-  u: M4aUnit,
-  given: NewM4aRequest,
-): Promise<M4aWrite<M4aRequestRecord>> {
-  const input = m4aSnapshot(given);
+/** What a request is, checked before anything is locked: the plan, the client request, the key and its digest. */
+interface CheckedRequest {
+  readonly plan: M4aPlan;
+  readonly idempotencyKey: string;
+  readonly source: string | null;
+  readonly digest: string;
+}
+
+function checkRequest(input: NewM4aRequest): CheckedRequest {
   assertId(input.approvalId, 'The approval ID');
   assertActor(input.requestedBy, 'The ID of the person who asked');
   const plan = parse<M4aPlan>(M4aPlanSchema, input.plan, 'The plan');
@@ -397,12 +414,94 @@ export async function recordRequest(
   if (input.approvalId === plan.binding.attemptId) {
     invalid('The approval and the attempt have IDs of their own.');
   }
-  const runId = plan.binding.runId;
   const digest = m4aRequestDigest(
     rollback
       ? { op: 'rollback', idempotencyKey: request.idempotencyKey, sourceAttemptId: source }
       : { op: 'create', idempotencyKey: request.idempotencyKey },
   );
+  return { plan, idempotencyKey: request.idempotencyKey, source, digest };
+}
+
+/**
+ * The idempotency key of a request and the request that already holds it, under the lock of the key: null when the key
+ * is free, the owner's request when it was used for exactly this, `m4a_idempotency_mismatch` otherwise. For the M4a
+ * transaction that creates the run of a request (slice 4): a repeat finds the run of the first and creates none.
+ */
+export async function m4aRequestReplay(
+  u: M4aUnit,
+  given: CreateM4aRunRequest | RequestM4aRollbackRequest,
+): Promise<M4aRequestRecord | null> {
+  const request = m4aClientRequest(m4aSnapshot(given));
+  const digest = m4aRequestDigest(
+    'sourceAttemptId' in request
+      ? {
+          op: 'rollback',
+          idempotencyKey: request.idempotencyKey,
+          sourceAttemptId: request.sourceAttemptId,
+        }
+      : { op: 'create', idempotencyKey: request.idempotencyKey },
+  );
+  const owner = await claimKey(u, request.idempotencyKey, 'request', digest);
+  return owner === null ? null : requireRequest(u, owner.runId);
+}
+
+/**
+ * A client's request for a run as the contract has it: a create names its key and nothing else, a rollback its key and
+ * the attempt it undoes. Anything else is refused before a lock is taken.
+ */
+export function m4aClientRequest(given: unknown): CreateM4aRunRequest | RequestM4aRollbackRequest {
+  const rollback =
+    typeof given === 'object' && given !== null && Object.hasOwn(given, 'sourceAttemptId');
+  const request = rollback
+    ? parse<RequestM4aRollbackRequest>(
+        RequestM4aRollbackRequestSchema,
+        given,
+        'The rollback request',
+      )
+    : parse<CreateM4aRunRequest>(CreateM4aRunRequestSchema, given, 'The run request');
+  assertId(request.idempotencyKey, 'The idempotency key');
+  if ('sourceAttemptId' in request) {
+    assertId(request.sourceAttemptId, 'The attempt to undo');
+  }
+  return request;
+}
+
+/**
+ * The key of a decision, an approval or a rejection, under its lock: null when it is free, the run it decided when it
+ * was used for exactly this decision, `m4a_idempotency_mismatch` otherwise. The caller holds the lock of the run.
+ */
+export async function m4aDecisionReplay(
+  u: M4aUnit,
+  given: NewM4aDecision,
+): Promise<M4aDecisionRecord | null> {
+  const input = m4aSnapshot(given);
+  assertId(input.runId, 'The run ID');
+  const request = parse<M4aDecisionRequest>(
+    M4aDecisionRequestSchema,
+    input.request,
+    'The decision',
+  );
+  assertId(request.idempotencyKey, 'The idempotency key');
+  const digest = m4aRequestDigest({ op: 'decide', runId: input.runId, ...request });
+  const owner = await claimKey(u, request.idempotencyKey, 'decision', digest);
+  if (owner === null) {
+    return null;
+  }
+  const decision = await u.decision(owner.runId);
+  if (decision === null) {
+    throw new StateConflictError('The decision of the key is missing.');
+  }
+  return decision;
+}
+
+export async function recordRequest(
+  u: M4aUnit,
+  given: NewM4aRequest,
+): Promise<M4aWrite<M4aRequestRecord>> {
+  const input = m4aSnapshot(given);
+  const { plan, idempotencyKey, source, digest } = checkRequest(input);
+  const request = { idempotencyKey };
+  const runId = plan.binding.runId;
   await u.lockRun(runId);
   const owner = await claimKey(u, request.idempotencyKey, 'request', digest);
   if (owner !== null) {
@@ -866,6 +965,7 @@ export async function reserve(
     eventSeq,
     auditSeq,
     dispatch: null,
+    sendResult: null,
     outcome: null,
     resolution: null,
     release: null,
@@ -923,6 +1023,14 @@ function parseDispatchRequest(input: M4aDispatchClaimRequest): void {
 }
 
 /**
+ * What the store keeps of a send token: `v1:` and the SHA-256 of the token under a fixed kind. A reader of the attempt
+ * sees the digest and cannot give the token back, so a read never turns a caller into the winner of the claim.
+ */
+export function m4aDispatchDigest(sendToken: string): string {
+  return m4aRequestDigest({ op: 'dispatch', sendToken });
+}
+
+/**
  * The one transition of a reserved attempt: to `claimed` or to `abandoned`, once, for ever. Everything it decides on is
  * read inside the write, under the lock of the run (which the run store takes for every change of its holder, state,
  * lease and fence), then of the slot, and judged at the store's clock read after both: the reservation of this attempt
@@ -935,14 +1043,23 @@ function parseDispatchRequest(input: M4aDispatchClaimRequest): void {
  * authorizes nothing and proves nothing. Only the store's `claimDispatch` and `abandonDispatch` turn `staged` into
  * their answer, after their own transaction has committed; there is deliberately no helper that does it over a unit of
  * the caller's, whose claim would let a send start before the commit.
+ *
+ * A claim keeps the digest of `sendToken`, which the store made for this transaction (a canonical UUID) and returns only
+ * in its committed `claimed` answer; an abandonment has none (`null`).
  */
 export async function stageDispatch(
   u: M4aUnit,
   given: M4aDispatchClaimRequest,
   kind: M4aDispatchRecord['kind'],
+  sendToken: string | null,
 ): Promise<M4aDispatchStage> {
   const input = m4aSnapshot(given);
   parseDispatchRequest(input);
+  if (kind === 'claimed') {
+    assertId(sendToken, 'The send token');
+  } else if (sendToken !== null) {
+    invalid('An abandonment has no send token.');
+  }
   try {
     await u.lockRun(input.runId);
   } catch (error) {
@@ -984,6 +1101,13 @@ export async function stageDispatch(
   if (head?.attemptId !== attempt.attemptId || head.released) {
     return 'not_owner';
   }
+  if (kind === 'claimed' && run.cancelRequestedAt !== null) {
+    // A cancel that came first is ordered before the send under this same lock of the run (ADR 0057, slice 4). The M4a
+    // cancel closes a reserved attempt of a live hold itself, but one whose cancel came while nobody held the run live is
+    // still reserved when its next holder reaches the send: nothing is sent and nothing is written, and the caller is told
+    // why (the attempt is its own and was never sent), so it closes the attempt with `abandonDispatch`.
+    return 'cancel_pending';
+  }
   if (kind === 'claimed') {
     // A send may start only while the approval can still be used: before its deadline and with no revocation in
     // effect. Every check above says the attempt is this caller's, so it is told why (and not `not_owner`): it never
@@ -1003,7 +1127,105 @@ export async function stageDispatch(
   }
   const eventSeq =
     kind === 'claimed' ? await u.emit(attempt.runId, now, 'm4a.attempt.dispatched', {}) : null;
-  await u.insertDispatch(attempt, request, { kind, at: now, fence: input.fence, eventSeq });
+  await u.insertDispatch(attempt, request, {
+    kind,
+    at: now,
+    fence: input.fence,
+    eventSeq,
+    claimDigest: sendToken === null ? null : m4aDispatchDigest(sendToken),
+  });
+  return 'staged';
+}
+
+/** The winner's record of what came back: one answer of the receiver port, field for field, or `null`. */
+function sendAnswerOf(value: unknown): JsonValue {
+  if (value === null) {
+    return null;
+  }
+  const parsed = M4aDispatchAnswerSchema.safeParse(value);
+  let given: string | null;
+  try {
+    given = canonicalJson(value);
+  } catch {
+    given = null;
+  }
+  // The schema strips what it does not know inside a nested object: the answer must be what it read, and nothing more.
+  if (!parsed.success || given === null || canonicalJson(parsed.data) !== given) {
+    return invalid(
+      'The result of a send is an answer of the receiver port (refused, terminal, rejected or unknown), or null.',
+    );
+  }
+  return JSON.parse(given) as JsonValue;
+}
+
+/**
+ * The winner of the claim records what its send did (see `M4aSendResultRecord`). Under the lock of the run and of the
+ * slot, at the store's clock read after both: the attempt of this run was claimed under this fence with this send token
+ * (its digest), the run is held now by an executor of the attempt's direction with this fence and a lease that still
+ * runs, and nothing was recorded since (no result of another content, no outcome). A repeat with the same content is a
+ * replay. Anything else is `not_owner`, and nothing is written: a holder after a takeover, a call that lost the claim or
+ * only read it back, and the winner after its lease ran out cannot write it.
+ */
+export async function recordSendResult(
+  u: M4aUnit,
+  given: NewM4aSendResult,
+): Promise<'staged' | 'replayed' | 'not_owner'> {
+  const input = m4aSnapshot(given);
+  assertId(input.runId, 'The run ID');
+  assertId(input.attemptId, 'The attempt ID');
+  assertId(input.sendToken, 'The send token');
+  if (!Number.isSafeInteger(input.fence) || input.fence < 0 || input.fence > 2_147_483_647) {
+    invalid('The fence is not a fence of a run.');
+  }
+  // The answer is the receiver port's, in the contract's closed form (`M4aDispatchAnswerSchema`), exactly as it came, or
+  // JSON `null` when nothing readable came back. Anything else, a field of its own included, is refused before a lock.
+  const answer = sendAnswerOf(input.answer);
+  try {
+    await u.lockRun(input.runId);
+  } catch (error) {
+    if (error instanceof NotFoundError) {
+      return 'not_owner';
+    }
+    throw error;
+  }
+  const seen = await u.attempt(input.attemptId);
+  if (seen?.runId !== input.runId) {
+    return 'not_owner';
+  }
+  await u.lockSlot(seen.targetEpoch, seen.slot);
+  const now = clock(u);
+  const attempt = await requireAttempt(u, input.attemptId);
+  const dispatch = attempt.dispatch;
+  if (
+    dispatch?.kind !== 'claimed' ||
+    dispatch.fence !== input.fence ||
+    dispatch.claimDigest !== m4aDispatchDigest(input.sendToken)
+  ) {
+    return 'not_owner';
+  }
+  if (attempt.sendResult !== null) {
+    return attempt.sendResult.fence === input.fence &&
+      canonicalJson(attempt.sendResult.answer) === canonicalJson(answer)
+      ? 'replayed'
+      : 'not_owner';
+  }
+  if (attempt.outcome !== null) {
+    return 'not_owner';
+  }
+  const run = await u.run(input.runId);
+  if (
+    run?.fence !== input.fence ||
+    run.workerId === null ||
+    run.state !== EXECUTING_STATE[attempt.direction] ||
+    run.leaseExpiresAt === null ||
+    run.leaseExpiresAt <= now
+  ) {
+    return 'not_owner';
+  }
+  if (now < dispatch.at) {
+    invalid('A send has a result only after it was claimed.');
+  }
+  await u.insertSendResult(attempt, { fence: input.fence, answer, recordedAt: now });
   return 'staged';
 }
 
@@ -1012,7 +1234,8 @@ export async function stageDispatch(
  * authorized or proven by it) or a refusal that wrote nothing (`approval_unusable` only for a claim, see
  * `M4aDispatchClaim`).
  */
-export type M4aDispatchStage = 'staged' | 'not_owner' | 'approval_unusable' | 'not_reserved';
+export type M4aDispatchStage =
+  'staged' | 'not_owner' | 'approval_unusable' | 'cancel_pending' | 'not_reserved';
 
 export async function recordObservation(
   u: M4aUnit,

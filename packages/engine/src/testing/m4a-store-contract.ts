@@ -22,6 +22,7 @@ import {
   type M4aActorRef,
   type M4aAttemptRecord,
   type M4aClock,
+  type M4aDispatchClaim,
   type M4aDispatchClaimRequest,
   type M4aFailureConfirmation,
   type M4aStore,
@@ -29,7 +30,9 @@ import {
   type M4aTerminalEffect,
   type NewM4aObservation,
   type NewM4aOutcome,
+  type NewM4aSendResult,
 } from '../m4a/records.js';
+import type { JsonValue } from '../plan.js';
 import { InvalidDataError, NotFoundError, StateConflictError } from '../store.js';
 import { FakeClock } from './fixtures.js';
 
@@ -89,14 +92,37 @@ type M4aWriteName =
   | 'recordObservation'
   | 'recordEvidence'
   | 'recordOutcome'
+  | 'recordSendResult'
   | 'resolveNoEffect';
+
+/** The answer of a claim as a test compares it: its kind alone (the send token is kept by the timed store). */
+export interface M4aClaimSeen {
+  readonly kind: M4aDispatchClaim['kind'];
+}
 
 /** A store whose writes take `M4aTimed` inputs (see `m4aTimedStore`). */
 export type M4aTimedStore = Omit<M4aStore, M4aWriteName> & {
-  readonly [K in M4aWriteName]: (
+  readonly [K in Exclude<M4aWriteName, 'claimDispatch'>]: (
     input: M4aTimed<Parameters<M4aStore[K]>[0]>,
   ) => ReturnType<M4aStore[K]>;
+} & {
+  /** The claim, answered by its kind; the token of a `claimed` answer is kept (`sendTokenOf`). */
+  readonly claimDispatch: (input: M4aTimed<M4aDispatchClaimRequest>) => Promise<M4aClaimSeen>;
+  /** The send token the winning claim of the attempt was given, or undefined when no call of this store won it. */
+  readonly sendTokenOf: (attemptId: string) => string | undefined;
 };
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** The kind of a claim's answer, after checking that a `claimed` one carries a token of the canonical form. */
+export function m4aClaimSeen(answer: M4aDispatchClaim): M4aClaimSeen {
+  if (answer.kind === 'claimed') {
+    assert.match(answer.sendToken, UUID);
+  } else {
+    assert.equal('sendToken' in answer, false);
+  }
+  return { kind: answer.kind };
+}
 
 /**
  * The store with writes that set the test clock first: to `now` when the input has it, otherwise, for a claim or an
@@ -104,6 +130,7 @@ export type M4aTimedStore = Omit<M4aStore, M4aWriteName> & {
  * test that moves the clock while a write waits uses the store itself (`raw`) and the clock directly.
  */
 export function m4aTimedStore(store: M4aStore, clock: FakeClock): M4aTimedStore {
+  const tokens = new Map<string, string>();
   const strip = <I extends object>(input: M4aTimed<I>, fallback?: number): I => {
     if (input.now !== undefined) {
       clock.time = input.now;
@@ -118,7 +145,15 @@ export function m4aTimedStore(store: M4aStore, clock: FakeClock): M4aTimedStore 
     requestRevocation: (input) => store.requestRevocation(strip(input)),
     recordRevocationEffect: (input) => store.recordRevocationEffect(strip(input)),
     reserve: (input) => store.reserve(strip(input)),
-    claimDispatch: (input) => store.claimDispatch(strip(input, Date.parse(input.at))),
+    claimDispatch: async (input) => {
+      const answer = await store.claimDispatch(strip(input, Date.parse(input.at)));
+      if (answer.kind === 'claimed') {
+        tokens.set(input.attemptId, answer.sendToken);
+      }
+      return m4aClaimSeen(answer);
+    },
+    sendTokenOf: (attemptId) => tokens.get(attemptId),
+    recordSendResult: (input) => store.recordSendResult(strip(input)),
     abandonDispatch: (input) => store.abandonDispatch(strip(input, Date.parse(input.at))),
     recordObservation: (input) => store.recordObservation(strip(input)),
     recordEvidence: (input) => store.recordEvidence(strip(input)),
@@ -205,11 +240,11 @@ export async function m4aSuiteStore(
 ): Promise<M4aSuiteStore> {
   const clock = new FakeClock(T0);
   const t = await make({ ...options, clock: clock.now });
-  const reopen = t.reopen;
+  const { reopen, store, ...rest } = t;
   return {
-    ...t,
-    store: m4aTimedStore(t.store, clock),
-    raw: t.store,
+    ...rest,
+    store: m4aTimedStore(store, clock),
+    raw: store,
     clock,
     ...(reopen === undefined ? {} : { reopen: async () => m4aTimedStore(await reopen(), clock) }),
   };
@@ -1472,7 +1507,9 @@ export function runM4aStoreContract(
           at: T0 + 4 * MIN,
           fence: 0,
           eventSeq: null,
+          claimDigest: null,
         });
+        assert.equal(attempt.sendResult, null);
         // ADR 0057 releases a guard only with an outcome: after the abandonment it is still held.
         assert.equal(attempt.release, null);
         const next = await approved(t, 2);
@@ -1712,6 +1749,235 @@ export function runM4aStoreContract(
 
   // What a record proves, and nothing more: the proofs ADR 0057 asks for, read exactly, and a history that a caller cannot
   // bend by changing what it holds.
+  describe(`the send result of the M4a store (${label})`, { skip }, () => {
+    /** The n-th run approved, reserved and held with fence 0; the send claimed at `T0 + 4 min` by this store. */
+    const claimedSend = async (t: M4aSuiteStore, n: number) => {
+      const { ids } = await approved(t, n);
+      await t.store.reserve({ runId: ids.run, actor: OWNER, now: T0 + 3 * MIN });
+      await t.setRun(ids.run, m4aHeld('apply'));
+      assert.deepEqual(await t.store.claimDispatch(claimOf(n, T0 + 4 * MIN)), { kind: 'claimed' });
+      const token = t.store.sendTokenOf(ids.attempt);
+      assert.ok(token !== undefined);
+      return { ids, token };
+    };
+    const resultOf = (n: number, sendToken: string, extra: Partial<NewM4aSendResult> = {}) => ({
+      runId: m4aIds(n).run,
+      attemptId: m4aIds(n).attempt,
+      fence: 0,
+      sendToken,
+      answer: m4aTerminalOf(n, 'created', T0 + 4 * MIN + 1, 11) as unknown as JsonValue,
+      ...extra,
+    });
+
+    it('keeps the winner’s result once, at its clock, and replays only the same content', async () => {
+      await withStore(make, {}, async (t) => {
+        const { ids, token } = await claimedSend(t, 1);
+        assert.deepEqual(
+          await t.store.recordSendResult({ ...resultOf(1, token), now: T0 + 5 * MIN }),
+          {
+            kind: 'recorded',
+            replayed: false,
+          },
+        );
+        const attempt = await t.store.getAttempt(ids.attempt);
+        assert.deepEqual(attempt?.sendResult, {
+          fence: 0,
+          answer: m4aTerminalOf(1, 'created', T0 + 4 * MIN + 1, 11),
+          recordedAt: T0 + 5 * MIN,
+        });
+        // The digest of the token is kept, never the token: a reader of the attempt cannot give it back.
+        assert.notEqual(attempt.dispatch?.claimDigest, token);
+        assert.ok(!JSON.stringify(attempt).includes(token));
+        assert.deepEqual(
+          await t.store.recordSendResult({ ...resultOf(1, token), now: T0 + 6 * MIN }),
+          {
+            kind: 'recorded',
+            replayed: true,
+          },
+        );
+        // Another answer for the same send is never taken: the first one stands.
+        assert.deepEqual(
+          await t.store.recordSendResult({
+            ...resultOf(1, token, { answer: null }),
+            now: T0 + 6 * MIN,
+          }),
+          { kind: 'not_owner' },
+        );
+        assert.equal((await t.store.getAttempt(ids.attempt))?.sendResult?.recordedAt, T0 + 5 * MIN);
+      });
+    });
+
+    it('takes a result only with the token of the winning claim: a loser, a reader and a guess write nothing', async () => {
+      await withStore(make, {}, async (t) => {
+        const { ids } = await approved(t, 1);
+        await t.store.reserve({ runId: ids.run, actor: OWNER, now: T0 + 3 * MIN });
+        await t.setRun(ids.run, m4aHeld('apply'));
+        const answers = await Promise.all(
+          [1, 2, 3].map((i) => t.raw.claimDispatch(claimOf(1, T0 + 4 * MIN + i))),
+        );
+        const winners = answers.filter((answer) => answer.kind === 'claimed');
+        assert.equal(winners.length, 1);
+        // What the losers and a reader of the attempt know: the IDs of the plan, the digest, a made-up token.
+        const attempt = await t.store.getAttempt(ids.attempt);
+        for (const guess of [ids.attempt, ids.run, ids.approval, m4aTestId(0x7777)]) {
+          assert.deepEqual(
+            await t.store.recordSendResult({ ...resultOf(1, guess), now: T0 + 5 * MIN }),
+            {
+              kind: 'not_owner',
+            },
+          );
+        }
+        await assert.rejects(
+          t.store.recordSendResult({
+            ...resultOf(1, attempt?.dispatch?.claimDigest ?? ''),
+            now: T0 + 5 * MIN,
+          }),
+          InvalidDataError,
+        );
+        assert.equal((await t.store.getAttempt(ids.attempt))?.sendResult, null);
+        const winner = winners[0];
+        assert.ok(winner?.kind === 'claimed');
+        assert.deepEqual(
+          await t.store.recordSendResult({ ...resultOf(1, winner.sendToken), now: T0 + 5 * MIN }),
+          { kind: 'recorded', replayed: false },
+        );
+      });
+    });
+
+    it('gives no token to a claim whose acknowledgement was lost, so that caller never records a result', async () => {
+      let lose = false;
+      await withStore(
+        make,
+        {
+          hooks: {
+            afterCommit: (name) => {
+              if (lose && name === 'claimDispatch') {
+                throw new Error('the reply was lost');
+              }
+            },
+          },
+        },
+        async (t) => {
+          const { ids } = await approved(t, 1);
+          await t.store.reserve({ runId: ids.run, actor: OWNER, now: T0 + 3 * MIN });
+          await t.setRun(ids.run, m4aHeld('apply'));
+          lose = true;
+          await assert.rejects(
+            t.store.claimDispatch(claimOf(1, T0 + 4 * MIN)),
+            M4aCommitUnknownError,
+          );
+          lose = false;
+          // The claim committed, and nobody holds its token: the caller does not know whether it won, so it cannot say
+          // what a send did; whatever it guesses is refused, and the attempt is left to be lost.
+          assert.equal((await t.store.getAttempt(ids.attempt))?.dispatch?.kind, 'claimed');
+          assert.equal(t.store.sendTokenOf(ids.attempt), undefined);
+          for (const guess of [ids.attempt, m4aTestId(0x7778)]) {
+            assert.deepEqual(
+              await t.store.recordSendResult({ ...resultOf(1, guess), now: T0 + 5 * MIN }),
+              { kind: 'not_owner' },
+            );
+          }
+          assert.equal((await t.store.getAttempt(ids.attempt))?.sendResult, null);
+        },
+      );
+    });
+
+    it('takes the winner’s result only under its live hold: not at the end of its lease, nor after a takeover', async () => {
+      await withStore(make, {}, async (t) => {
+        const { ids, token } = await claimedSend(t, 1);
+        // At the exact end of the lease the hold has run out.
+        await t.setRun(ids.run, { leaseExpiresAt: T0 + 5 * MIN });
+        assert.deepEqual(
+          await t.store.recordSendResult({ ...resultOf(1, token), now: T0 + 5 * MIN }),
+          {
+            kind: 'not_owner',
+          },
+        );
+        // A takeover with a new fence: neither the old fence nor the new one writes the winner's result.
+        await t.setRun(ids.run, { ...m4aHeld('apply', 1), workerId: 'worker-b' });
+        assert.deepEqual(
+          await t.store.recordSendResult({ ...resultOf(1, token), now: T0 + 6 * MIN }),
+          {
+            kind: 'not_owner',
+          },
+        );
+        assert.deepEqual(
+          await t.store.recordSendResult({
+            ...resultOf(1, token, { fence: 1 }),
+            now: T0 + 6 * MIN,
+          }),
+          { kind: 'not_owner' },
+        );
+        assert.equal((await t.store.getAttempt(ids.attempt))?.sendResult, null);
+      });
+    });
+
+    it('refuses a result that is not JSON, or after an outcome, and writes nothing', async () => {
+      await withStore(make, {}, async (t) => {
+        const { ids, token } = await claimedSend(t, 1);
+        await assert.rejects(
+          t.store.recordSendResult({
+            ...resultOf(1, token, { answer: { n: Number.NaN } as unknown as JsonValue }),
+            now: T0 + 5 * MIN,
+          }),
+          InvalidDataError,
+        );
+        // Only an answer of the receiver port, field for field: a field of its own (at the top or inside the admission),
+        // another kind, a free text or a refusal of the sender is refused before anything is written.
+        const terminal = m4aTerminalOf(1, 'created', T0 + 4 * MIN + 1, 11) as unknown as Record<
+          string,
+          JsonValue
+        >;
+        for (const answer of [
+          { ...terminal, note: 'receiver printed: /etc/secret' },
+          {
+            ...terminal,
+            admission: {
+              ...(terminal['admission'] as Record<string, JsonValue>),
+              host: '192.0.2.9',
+            },
+          },
+          { ...terminal, kind: 'admitted' },
+          { kind: 'unknown', uncertainty: 'admission', detail: 'timeout' },
+          { kind: 'rejected', rejection: 'the receiver said no' },
+          'receiver printed: /etc/secret',
+          42,
+          [],
+          {},
+        ] as JsonValue[]) {
+          await assert.rejects(
+            t.store.recordSendResult({ ...resultOf(1, token, { answer }), now: T0 + 5 * MIN }),
+            (error: unknown) => {
+              assert.ok(error instanceof InvalidDataError, String(error));
+              assert.equal(error.message.includes('secret'), false, error.message);
+              return true;
+            },
+            JSON.stringify(answer),
+          );
+        }
+        assert.equal((await t.store.getAttempt(ids.attempt))?.sendResult, null);
+        await t.store.recordOutcome({
+          attemptId: ids.attempt,
+          outcome: 'lost',
+          failure: null,
+          uncertainty: 'admission',
+          unverified: [],
+          verifiedByObservationId: null,
+          confirmation: null,
+          terminal: null,
+          now: T0 + 5 * MIN,
+        });
+        assert.deepEqual(
+          await t.store.recordSendResult({ ...resultOf(1, token), now: T0 + 6 * MIN }),
+          {
+            kind: 'not_owner',
+          },
+        );
+        assert.equal((await t.store.getAttempt(ids.attempt))?.sendResult, null);
+      });
+    });
+  });
+
   describe(`the proofs of the M4a store (${label})`, { skip }, () => {
     const outcomeOf = (
       attemptId: string,

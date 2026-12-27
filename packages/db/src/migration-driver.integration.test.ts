@@ -109,15 +109,19 @@ it(
 /** Build the old catalog and checksum history with pinned Prisma and the unedited SQL prefix. */
 async function deployPredecessor(
   owner: URL,
-  through: 'copy' | 'snapshot' | 'launch' | 'secrets',
+  through: 'records' | 'copy' | 'snapshot' | 'launch' | 'secrets',
 ): Promise<string[]> {
   const names = await shippedMigrations();
-  assert.equal(names.at(-1), '20261227000000_m4a_records');
-  assert.equal(names.at(-2), '20261201000000_artifact_copy_attempts');
-  assert.equal(names.at(-3), '20261129160000_panel_snapshot_equality');
-  assert.equal(names.at(-4), '20261128140000_command_launch_attempts');
-  assert.equal(names.at(-5), '20261126140000_secret_destinations');
-  const prefix = names.slice(0, { copy: -1, snapshot: -2, launch: -3, secrets: -4 }[through]);
+  assert.equal(names.at(-1), '20261228000000_m4a_send_results');
+  assert.equal(names.at(-2), '20261227000000_m4a_records');
+  assert.equal(names.at(-3), '20261201000000_artifact_copy_attempts');
+  assert.equal(names.at(-4), '20261129160000_panel_snapshot_equality');
+  assert.equal(names.at(-5), '20261128140000_command_launch_attempts');
+  assert.equal(names.at(-6), '20261126140000_secret_destinations');
+  const prefix = names.slice(
+    0,
+    { records: -1, copy: -2, snapshot: -3, launch: -4, secrets: -5 }[through],
+  );
   const root = await mkdtemp(join(tmpdir(), 'sw-coordinator-predecessor-'));
   const prisma = new URL('../prisma/', import.meta.url);
   try {
@@ -333,10 +337,12 @@ it(
         { id: active, launch_attempted_at: started },
         { id: queued, launch_attempted_at: null },
       ]);
-      assert.equal(
-        (await client.query<{ count: number }>(`SELECT count(*)::int AS count FROM ${history}`))
-          .rows[0]?.count,
-        prefix.length + 4,
+      const applied = await client.query<{ migration_name: string }>(
+        `SELECT migration_name FROM ${history} ORDER BY migration_name`,
+      );
+      assert.deepEqual(
+        applied.rows.map(({ migration_name }) => migration_name),
+        await shippedMigrations(),
       );
       const { rows: rights } = await client.query<{ readable: boolean }>(
         `SELECT pg_catalog.has_column_privilege($1::name, $2::text, 'checksum', 'SELECT')
@@ -825,6 +831,159 @@ it(
         await login.end();
       }
       // A second run of the coordinator finds the records it made and changes nothing.
+      await runCoordinator(owner, runtime);
+    } finally {
+      try {
+        if (created) await client.query(`DROP SCHEMA ${quoted} CASCADE`);
+      } finally {
+        await client.end();
+      }
+    }
+  },
+);
+
+it(
+  'upgrades the M4a records predecessor to the send results without a backfill, append-only for the runtime',
+  { skip: requiresPostgres },
+  async () => {
+    assert.ok(ownerUrl && runtimeUrl);
+    const owner = new URL(ownerUrl);
+    const runtime = new URL(runtimeUrl);
+    const schema = `sw_test_m4a_send_${randomBytes(6).toString('hex')}`;
+    owner.searchParams.set('schema', schema);
+    runtime.searchParams.set('schema', schema);
+    const client = new pg.Client({ connectionString: owner.href, connectionTimeoutMillis: 3_000 });
+    const quoted = aclIdentifier(schema);
+    const history = `${quoted}."_prisma_migrations"`;
+    const table = (name: string) => `${quoted}.${aclIdentifier(name)}`;
+    const results = table('m4a_send_results');
+    await client.connect();
+    let created = false;
+    try {
+      await client.query(`CREATE SCHEMA ${quoted}`);
+      created = true;
+      const prefix = await deployPredecessor(owner, 'records');
+      assert.equal(prefix.at(-1), '20261227000000_m4a_records');
+      const before = async () => {
+        const { rows } = await client.query<{ present: boolean; digest: boolean }>(
+          `SELECT pg_catalog.to_regclass($1) IS NOT NULL AS present,
+                  EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
+                           WHERE attrelid = pg_catalog.to_regclass($2) AND attname = 'claim_digest'
+                             AND NOT attisdropped) AS digest`,
+          [results, table('m4a_dispatches')],
+        );
+        assert.deepEqual(rows, [{ present: false, digest: false }]);
+        const applied = await client.query<{ migration_name: string }>(
+          `SELECT migration_name FROM ${history} ORDER BY migration_name`,
+        );
+        assert.deepEqual(
+          applied.rows.map(({ migration_name }) => migration_name),
+          prefix,
+        );
+      };
+      await before();
+      // The new table made ahead of its migration is a layout nobody shipped.
+      await client.query(`CREATE TABLE ${results} (attempt_id uuid)`);
+      try {
+        await assert.rejects(
+          runCoordinator(owner, runtime, () => {
+            assert.fail('Rejected preflight reached deploy.');
+          }),
+          { code: 'PREFLIGHT' },
+        );
+      } finally {
+        await client.query(`DROP TABLE ${results}`);
+      }
+      await before();
+
+      // A claim as the records of PR 3 wrote it, put straight into their table: its parents are the business of the
+      // store's tests, here only the row has to live through the upgrade. The owner of the CI database is a superuser,
+      // which alone may leave out the keys of a fixture row.
+      const dispatches = table('m4a_dispatches');
+      await client.query('SET session_replication_role = replica');
+      try {
+        await client.query(
+          `INSERT INTO ${dispatches}
+             (attempt_id, run_id, reserved_at, kind, at, envelope_hash, fence, event_seq)
+           VALUES ($1, $2, '2026-11-01T10:00:00Z', 'claimed', '2026-11-01T10:00:00.001Z', $3, 2, 1)`,
+          [randomUUID(), randomUUID(), 'a'.repeat(64)],
+        );
+      } finally {
+        await client.query('SET session_replication_role = origin');
+      }
+      const written = async () =>
+        (
+          await client.query<Record<string, unknown>>(
+            `SELECT attempt_id, run_id, reserved_at, kind, at, envelope_hash, fence, event_seq FROM ${dispatches}`,
+          )
+        ).rows;
+      const old = await written();
+      assert.equal(old.length, 1);
+
+      await runCoordinator(owner, runtime);
+      assert.deepEqual(await written(), old);
+      assert.deepEqual((await client.query(`SELECT claim_digest FROM ${dispatches}`)).rows, [
+        { claim_digest: null },
+      ]);
+      // Without a digest no result binds to it, whatever digest a writer names.
+      await assert.rejects(
+        client.query(
+          `INSERT INTO ${results}
+             (attempt_id, run_id, fence, claim_digest, dispatched_at, answer, recorded_at)
+           SELECT attempt_id, run_id, fence, $1, at, 'null'::jsonb, at FROM ${dispatches}`,
+          [`v1:${'0'.repeat(64)}`],
+        ),
+        { code: '23503' },
+      );
+      const applied = await client.query<{ migration_name: string }>(
+        `SELECT migration_name FROM ${history} ORDER BY migration_name`,
+      );
+      assert.deepEqual(
+        applied.rows.map(({ migration_name }) => migration_name),
+        await shippedMigrations(),
+      );
+      const counted = await client.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM ${results}`,
+      );
+      assert.deepEqual(counted.rows, [{ n: 0 }]);
+      // A claim written before keeps its row: the digest is a nullable column with no default, so the upgrade writes no
+      // value into an existing row and invents no digest that a result could be attached by (the store test
+      // `keep a claim written before the send results` shows such a claim taking none).
+      const digest = await client.query<{ notnull: boolean; hasdef: boolean }>(
+        `SELECT attnotnull AS notnull, atthasdef AS hasdef FROM pg_catalog.pg_attribute
+          WHERE attrelid = pg_catalog.to_regclass($1) AND attname = 'claim_digest' AND NOT attisdropped`,
+        [table('m4a_dispatches')],
+      );
+      assert.deepEqual(digest.rows, [{ notnull: false, hasdef: false }]);
+
+      const login = new pg.Client({
+        connectionString: runtime.href,
+        connectionTimeoutMillis: 3_000,
+      });
+      await login.connect();
+      try {
+        assert.equal((await login.query(`SELECT 1 FROM ${results}`)).rowCount, 0);
+        for (const statement of [
+          `UPDATE ${results} SET run_id = run_id`,
+          `DELETE FROM ${results}`,
+          `TRUNCATE ${results}`,
+        ]) {
+          await assert.rejects(login.query(statement), { code: '42501' }, statement);
+        }
+        // The runtime may append, but a result binds to a claim with exactly its digest and fence: there is none.
+        await assert.rejects(
+          login.query(
+            `INSERT INTO ${results}
+               (attempt_id, run_id, fence, claim_digest, dispatched_at, answer, recorded_at)
+             VALUES ($1, $2, 1, $3, now(), 'null'::jsonb, now())`,
+            [randomUUID(), randomUUID(), `v1:${'0'.repeat(64)}`],
+          ),
+          { code: '23503' },
+        );
+        await assert.rejects(client.query(`TRUNCATE ${results} CASCADE`), { code: 'P0001' });
+      } finally {
+        await login.end();
+      }
       await runCoordinator(owner, runtime);
     } finally {
       try {
