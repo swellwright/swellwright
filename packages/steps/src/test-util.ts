@@ -181,6 +181,13 @@ export class MemorySender implements M4aSenderPort {
   failAbandon: StoreFault = 'no';
   /** Called after each read of the facts, before the step acts on them: what changes meanwhile is not in what it read. */
   afterRead: (() => void) | null = null;
+  /** Called after each claim's answer, before the step acts on it. */
+  afterClaim: (() => void) | null = null;
+  /**
+   * The approval can no longer be used at the store's clock (its deadline passed, or a revocation took effect): a claim
+   * by the owner of a reserved attempt answers `approval_unusable`; an abandonment needs no usable approval.
+   */
+  approvalEnded = false;
   private readonly reservedFor = new Map<string, M4aSenderFacts>();
   private readonly fences = new Map<string, number>();
   private readonly states = new Map<string, 'reserved' | 'dispatched' | 'abandoned'>();
@@ -210,6 +217,12 @@ export class MemorySender implements M4aSenderPort {
     this.guardHolder = attemptId;
   }
 
+  /** Another executor claims the attempt (its own transition, outside this caller's). */
+  claimByAnother(attemptId: string): void {
+    this.states.set(attemptId, 'dispatched');
+    this.dispatched.push(attemptId);
+  }
+
   state(attemptId: string): 'reserved' | 'dispatched' | 'abandoned' | undefined {
     return this.states.get(attemptId);
   }
@@ -220,16 +233,24 @@ export class MemorySender implements M4aSenderPort {
     return Promise.resolve(facts);
   }
 
-  claimDispatch(request: M4aDispatchClaimRequest): Promise<M4aDispatchClaim> {
-    return this.run(this.failClaim, () => {
-      const refused = this.refuse(request);
-      if (refused !== null) {
-        return refused;
-      }
-      this.states.set(request.attemptId, 'dispatched');
-      this.dispatched.push(request.attemptId);
-      return { kind: 'claimed' } as const;
-    });
+  async claimDispatch(request: M4aDispatchClaimRequest): Promise<M4aDispatchClaim> {
+    try {
+      return await this.run<M4aDispatchClaim>(this.failClaim, () => {
+        const refused = this.refuse(request);
+        if (refused !== null) {
+          return refused;
+        }
+        // Only the owner of the reserved attempt hears that its approval ended: it may then close what it never sent.
+        if (this.approvalEnded) {
+          return { kind: 'approval_unusable' };
+        }
+        this.states.set(request.attemptId, 'dispatched');
+        this.dispatched.push(request.attemptId);
+        return { kind: 'claimed' };
+      });
+    } finally {
+      this.afterClaim?.();
+    }
   }
 
   abandonDispatch(request: M4aDispatchAbandonRequest): Promise<M4aDispatchAbandon> {

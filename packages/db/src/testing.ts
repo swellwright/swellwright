@@ -7,6 +7,15 @@ import { Database } from './database.js';
 import { shippedMigrations } from './migrations.js';
 import { aclIdentifier, applyRuntimeAcl, MIGRATION_HISTORY_TABLE } from './runtime-acl.js';
 
+/** The closed lists the M4a migration checks a kept refusal against, for a test that holds them to the contract's. */
+export {
+  M4A_CONFIRMATION_CAUSES,
+  M4A_CONFIRMATION_CHECKS,
+  M4A_CONFIRMATION_CODES,
+  M4A_CONFIRMATION_REASONS,
+  M4A_CONFIRMATION_STALE_REASONS,
+} from './m4a-catalog.js';
+
 const MIGRATIONS_DIR = new URL('../prisma/migrations/', import.meta.url);
 const testPoolSize = (): number => Number(process.env['SW_TEST_DATABASE_POOL'] ?? '3');
 

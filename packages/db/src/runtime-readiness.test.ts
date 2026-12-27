@@ -5,6 +5,7 @@ import pg from 'pg';
 
 import { Database } from './database.js';
 import { shippedMigrations } from './migrations.js';
+import { M4A_AUDIT_ROUTINE, M4A_ROUTINE, M4A_TABLES, m4aTriggers } from './m4a-catalog.js';
 import { RUNTIME_MIGRATION_COLUMNS, RUNTIME_TABLE_PRIVILEGES } from './runtime-acl.js';
 
 const schema = 'probe "fixture"';
@@ -32,6 +33,11 @@ function fixture() {
     { kind: 'routine', name: 'audit_events_refuse_change', valid: true },
     { kind: 'trigger', name: 'audit_events_append_only', valid: true },
     { kind: 'trigger', name: 'audit_events_no_truncate', valid: true },
+    { kind: 'routine', name: M4A_ROUTINE, valid: true },
+    { kind: 'routine', name: M4A_AUDIT_ROUTINE, valid: true },
+    ...M4A_TABLES.flatMap((table) =>
+      m4aTriggers(table).map((name) => ({ kind: 'trigger', name, valid: true })),
+    ),
   ];
   const grants = [
     { kind: 'schema', name: schema, privilege: 'USAGE', column_name: null },
@@ -47,6 +53,8 @@ function fixture() {
   ].map((row) => ({ ...row, by_owner: true, runtime: true, grantable: false }));
   // What the catalog says about the two copy-intent tables, as the attestation reads it.
   const copy = { copy_tables: 3, copy_shape: true };
+  // And about the eleven M4a record tables.
+  const m4a = { m4a_tables: M4A_TABLES.length, m4a_shape: true };
   const names: string[] = [];
   let hang = false;
   let fail = false;
@@ -69,6 +77,10 @@ function fixture() {
         assert.deepEqual(values, [schema, '410']);
         return Promise.resolve({ rows: [copy] });
       }
+      if (text.includes('/* acl: m4a shape */')) {
+        assert.deepEqual(values, [schema, '410']);
+        return Promise.resolve({ rows: [m4a] });
+      }
       if (text.includes('/* acl: defaults */'))
         return Promise.resolve({ rows: [{ unsafe: false }] });
       if (text.includes('SELECT migration_name')) {
@@ -86,6 +98,7 @@ function fixture() {
     releases,
     role,
     copy,
+    m4a,
     objects,
     grants,
     names,
@@ -172,6 +185,34 @@ it('attests the copy-intent catalog and refuses a missing or changed one even wh
     Object.assign(f.copy, { copy_tables: 0, copy_shape: false });
     f.names.length = 0;
     await assert.rejects(database.assertRuntimeReady(), { code: 'MIGRATIONS_PENDING' });
+  } finally {
+    await database.close();
+  }
+});
+
+it('attests the M4a record catalog and refuses a missing or changed one even when history and grants are right', async (t) => {
+  t.mock.method(Database.prototype, 'assertReady', () => Promise.resolve());
+  const f = fixture();
+  f.names.push(...(await shippedMigrations()));
+  t.mock.method(pg.Pool.prototype, 'connect', () => Promise.resolve(f.client));
+  const database = new Database({ url, schema });
+  try {
+    await database.assertRuntimeReady();
+    assert.ok(f.sql.some((text) => text.includes('/* acl: m4a shape */')));
+    for (const bad of [
+      { m4a_shape: false },
+      { m4a_tables: M4A_TABLES.length - 1 },
+      { m4a_tables: 0 },
+      { m4a_tables: M4A_TABLES.length + 1 },
+    ]) {
+      Object.assign(f.m4a, { m4a_tables: M4A_TABLES.length, m4a_shape: true }, bad);
+      await assert.rejects(database.assertRuntimeReady(), { code: 'DATABASE_ACL_INVALID' });
+    }
+    // An append-only trigger that the inventory does not find is refused before the attestation.
+    Object.assign(f.m4a, { m4a_tables: M4A_TABLES.length, m4a_shape: true });
+    const wall = f.objects.findIndex(({ name }) => name === 'm4a_outcomes_append_only');
+    f.objects.splice(wall, 1);
+    await assert.rejects(database.assertRuntimeReady(), { code: 'DATABASE_ACL_INVALID' });
   } finally {
     await database.close();
   }

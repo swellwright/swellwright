@@ -345,8 +345,10 @@ const rollbackPartialRun = run('rollback', partialRollback, 'rollback_partial', 
   attempt: attempt('rollback', partialRollback, {
     rollbackOfAttemptId: partialApply.attempt,
     outcome: 'rollback_partial',
-    // The writer is proven to have ended and the marker is gone; what is open is whether anything else in the
-    // directory changed. (A rollback that cannot even prove the writer ended is `lost`, not partial.)
+    // The receiver's terminal answer for this remove: it ran. The writer is proven to have ended and the marker is gone;
+    // what is open is whether anything else in the directory changed. (A rollback that cannot even prove the writer ended,
+    // or that has no terminal answer, is `lost`, not partial.)
+    admission: ADMITTED,
     unverified: ['unrelated_entries_unchanged'],
   }),
   observations: [

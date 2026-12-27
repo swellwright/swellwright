@@ -80,11 +80,13 @@ M4 are unchanged.
 
 The first step is defined by [ADR 0057](../adr/0057-m4a-one-reversible-lab-action.md)
 (accepted on 2026-12-26): one reversible action on one disposable lab target. Its contract
-types and fixtures exist, and so do, unconnected to any route, job or table, the pure
-admission policy (`packages/policy`), the versioned steps and workflows with a narrow receiver
-port whose default mode is `disabled`, and an in-memory receiver emulator with fault injection
-(`packages/steps`). There is no store, route, screen or real receiver, and no host was
-contacted: the emulator proves nothing about a server, its clock or a restore.
+types and fixtures exist, and so do, unconnected to any route or job, the pure admission
+policy (`packages/policy`), the versioned steps and workflows with a narrow receiver port
+whose default mode is `disabled`, an in-memory receiver emulator with fault injection
+(`packages/steps`), and the records: one migration of append-only tables with the slot guard
+and an internal store (in memory and over PostgreSQL) that the steps do not use yet. There is
+no route, screen or real receiver, no action has been run and no host was contacted: the
+emulator proves nothing about a server, its clock or a restore.
 
 The M4 rollback criterion ("restores the pre-run snapshot") is read as
 [ADR 0054](../adr/0054-m4-policy-admission-and-recovery.md) defines it: restore only the

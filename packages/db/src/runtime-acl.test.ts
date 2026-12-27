@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { it } from 'node:test';
 
+import { M4A_AUDIT_ROUTINE, M4A_ROUTINE, M4A_TABLES, m4aTriggers } from './m4a-catalog.js';
 import {
   applyRuntimeAcl,
   assertRuntimeMigrationScope,
@@ -17,6 +18,13 @@ const COPY_TABLES = [
   'artifact_copy_holds',
   'artifact_copy_receipts',
 ] as const;
+/** Everything the M4a migration made, as the inventory lists it. */
+const M4A_OBJECTS: readonly { kind: string; name: string }[] = [
+  ...M4A_TABLES.map((name) => ({ kind: 'table', name })),
+  { kind: 'routine', name: M4A_ROUTINE },
+  { kind: 'routine', name: M4A_AUDIT_ROUTINE },
+  ...M4A_TABLES.flatMap((table) => m4aTriggers(table).map((name) => ({ kind: 'trigger', name }))),
+];
 const role = 'app runtime';
 const options = { schema, runtimeRole: role, mode: 'managed' } as const;
 const schemaSql = '"app ""fixture"""';
@@ -49,6 +57,10 @@ function fixture() {
     { kind: 'routine', name: 'audit_events_refuse_change', valid: true },
     { kind: 'trigger', name: 'audit_events_append_only', valid: true },
     { kind: 'trigger', name: 'audit_events_no_truncate', valid: true },
+    ...M4A_OBJECTS.filter(({ kind }) => kind !== 'table').map((object) => ({
+      ...object,
+      valid: true,
+    })),
   ];
   const privileges = [
     acl('schema', schema, 'USAGE'),
@@ -76,7 +88,16 @@ function fixture() {
     snapshot_shape: true,
     copy_tables: 3,
     copy_shape: true,
+    m4a_tables: M4A_TABLES.length as number,
+    m4a_shape: true,
     history_shape: true,
+  };
+  const withoutM4aRecords = () => {
+    for (const { kind, name } of M4A_OBJECTS) {
+      const index = objects.findIndex((object) => object.kind === kind && object.name === name);
+      if (index >= 0) objects.splice(index, 1);
+    }
+    coordinator = { ...coordinator, m4a_tables: 0, m4a_shape: false };
   };
   let reads = 0;
   const client = {
@@ -106,8 +127,11 @@ function fixture() {
     refuseDefaults: () => {
       unsafeDefaults = true;
     },
-    /** A predecessor catalog: the newest migration's two tables do not exist yet. */
+    /** The catalog before the newest migration: no M4a records yet. */
+    withoutM4aRecords,
+    /** A catalog before the copy-intent migration: neither its tables nor the M4a records exist yet. */
     withoutCopyTables: () => {
+      withoutM4aRecords();
       for (const name of COPY_TABLES) {
         const index = objects.findIndex((object) => object.name === name);
         if (index >= 0) objects.splice(index, 1);
@@ -138,7 +162,16 @@ it('accepts a genuinely empty scope only for preflight, and a complete owned cat
     await assertRuntimeMigrationScope(full.client, schema, role, 'reconcile'),
     'managed',
   );
-  // Every predecessor layout lacks the two copy tables; none of them is accepted for reconcile.
+  // Every predecessor layout lacks the M4a records; none of them is accepted for reconcile.
+  full.withoutM4aRecords();
+  assert.equal(
+    await assertRuntimeMigrationScope(full.client, schema, role, 'preflight'),
+    'pre_m4a_records',
+  );
+  await assert.rejects(assertRuntimeMigrationScope(full.client, schema, role, 'reconcile'), {
+    reason: 'unexpected_catalog',
+  });
+  // The ones before it lack the three copy tables as well.
   full.withoutCopyTables();
   assert.equal(
     await assertRuntimeMigrationScope(full.client, schema, role, 'preflight'),
@@ -213,6 +246,81 @@ it('refuses a half-present, drifted or mismatched pair of copy tables before Pri
   await assert.rejects(assertRuntimeMigrationScope(stray.client, schema, role, 'preflight'), {
     reason: 'unexpected_catalog',
   });
+});
+
+it('refuses half-present, drifted or unprotected M4a records before Prisma', async () => {
+  const drop = (f: ReturnType<typeof fixture>, kind: string, name: string) => {
+    f.objects.splice(
+      f.objects.findIndex((object) => object.kind === kind && object.name === name),
+      1,
+    );
+  };
+  for (const change of [
+    // One table of the eleven is missing.
+    (f: ReturnType<typeof fixture>) => {
+      drop(f, 'table', 'm4a_guard_releases');
+      f.coordinator({ m4a_tables: M4A_TABLES.length - 1 });
+    },
+    // Present and complete in the inventory, but not the exact shape (a key, a CHECK, a deferral, a trigger body).
+    (f: ReturnType<typeof fixture>) => {
+      f.coordinator({ m4a_shape: false });
+    },
+    // The inventory says present, the catalog count says absent.
+    (f: ReturnType<typeof fixture>) => {
+      f.coordinator({ m4a_tables: 0 });
+    },
+    // An append-only trigger is gone.
+    (f: ReturnType<typeof fixture>) => {
+      drop(f, 'trigger', 'm4a_attempts_append_only');
+    },
+    // The routine of the walls is gone.
+    (f: ReturnType<typeof fixture>) => {
+      drop(f, 'routine', M4A_ROUTINE);
+    },
+    // The binding of a record to its own audit event is gone: its trigger, or its routine.
+    (f: ReturnType<typeof fixture>) => {
+      drop(f, 'trigger', 'm4a_outcomes_audit_bound');
+    },
+    (f: ReturnType<typeof fixture>) => {
+      drop(f, 'routine', M4A_AUDIT_ROUTINE);
+    },
+    // A trigger on a record table that is not one of the walls.
+    (f: ReturnType<typeof fixture>) => {
+      f.objects.push({ kind: 'trigger', name: 'm4a_attempts_rewrite', valid: false });
+    },
+    // A wall that the inventory found changed (another routine, type or table).
+    (f: ReturnType<typeof fixture>) => {
+      const index = f.objects.findIndex(({ name }) => name === 'm4a_outcomes_no_truncate');
+      f.objects[index] = { kind: 'trigger', name: 'm4a_outcomes_no_truncate', valid: false };
+    },
+    // The M4a records without the copy-intent tables of the migration before them.
+    (f: ReturnType<typeof fixture>) => {
+      for (const name of COPY_TABLES) drop(f, 'table', name);
+      f.coordinator({ copy_tables: 0, copy_shape: false });
+    },
+  ]) {
+    const f = fixture();
+    change(f);
+    for (const phase of ['preflight', 'reconcile'] as const) {
+      await assert.rejects(assertRuntimeMigrationScope(f.client, schema, role, phase), {
+        reason: 'unexpected_catalog',
+      });
+    }
+    assert.equal(f.mutation(), undefined);
+  }
+  // A predecessor tolerates no M4a object at all, not even the routine alone.
+  for (const stray of [
+    { kind: 'table', name: 'm4a_requests', valid: true },
+    { kind: 'routine', name: M4A_ROUTINE, valid: true },
+    { kind: 'routine', name: M4A_AUDIT_ROUTINE, valid: true },
+  ]) {
+    const f = fixture();
+    f.withoutM4aRecords();
+    f.objects.push(stray);
+    await assert.rejects(assertRuntimeMigrationScope(f.client, schema, role, 'preflight'), {
+      reason: 'unexpected_catalog',
+    });
+  }
 });
 
 it('refuses unexpected snapshot column shapes even if the history and marker layout look valid', async () => {
@@ -316,12 +424,12 @@ it('refuses foreign, partial, incompatible history and unexpected catalog rows b
 it('explicitly covers exactly the Prisma models and keeps audit append-only', async () => {
   const prisma = await readFile(new URL('../prisma/schema.prisma', import.meta.url), 'utf8');
   const models = [...prisma.matchAll(/^model \w+ \{([\s\S]*?)^\}/gmu)];
-  assert.equal(models.length, 42);
+  assert.equal(models.length, 54);
   const tables = models.map((model) => /@@map\("([^"]+)"\)/u.exec(model[1] ?? '')?.[1]);
   assert.deepEqual(Object.keys(RUNTIME_TABLE_PRIVILEGES).sort(), tables.sort());
   assert.deepEqual(RUNTIME_TABLE_PRIVILEGES['audit_events'], ['SELECT', 'INSERT']);
-  // The immutable copy-intent records are append-only for the runtime: no UPDATE, no DELETE.
-  for (const table of COPY_TABLES) {
+  // The immutable copy-intent records and the M4a records are append-only for the runtime: no UPDATE, no DELETE.
+  for (const table of [...COPY_TABLES, ...M4A_TABLES]) {
     assert.deepEqual(RUNTIME_TABLE_PRIVILEGES[table], ['SELECT', 'INSERT']);
   }
   assert.deepEqual(RUNTIME_MIGRATION_COLUMNS, ['migration_name', 'finished_at', 'rolled_back_at']);
@@ -356,6 +464,20 @@ it('reconciles only schema-qualified named objects, including inherited PUBLIC c
       `REVOKE ALL PRIVILEGES ON FUNCTION ${schemaSql}."audit_events_refuse_change"() FROM PUBLIC, ${appSql}`,
     ),
   );
+  assert.ok(
+    sql.includes(
+      `REVOKE ALL PRIVILEGES ON FUNCTION ${schemaSql}."${M4A_ROUTINE}"() FROM PUBLIC, ${appSql}`,
+    ),
+  );
+  assert.ok(
+    sql.includes(
+      `REVOKE ALL PRIVILEGES ON FUNCTION ${schemaSql}."${M4A_AUDIT_ROUTINE}"() FROM PUBLIC, ${appSql}`,
+    ),
+  );
+  assert.ok(
+    sql.includes(`GRANT SELECT, INSERT ON TABLE ${schemaSql}."m4a_idempotency_keys" TO ${appSql}`),
+  );
+  assert.ok(sql.includes(`GRANT SELECT, INSERT ON TABLE ${schemaSql}."m4a_attempts" TO ${appSql}`));
   assert.ok(sql.includes(`GRANT USAGE ON SCHEMA ${schemaSql} TO ${appSql}`));
   assert.doesNotMatch(sql, /ON ALL|GRANT ALL|ALTER DEFAULT|ALTER ROLE|ALTER DATABASE|CASCADE/u);
   assert.ok(

@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 import pg from 'pg';
 
+import { M4A_TABLES } from './m4a-catalog.js';
 import { coordinateMigration, migrationConfig } from './migrate-runtime.js';
 import { MIGRATION_KEY, MIGRATION_NAMESPACE, migrationPorts } from './migration-driver.js';
 import { shippedMigrations } from './migrations.js';
@@ -108,14 +109,15 @@ it(
 /** Build the old catalog and checksum history with pinned Prisma and the unedited SQL prefix. */
 async function deployPredecessor(
   owner: URL,
-  through: 'snapshot' | 'launch' | 'secrets',
+  through: 'copy' | 'snapshot' | 'launch' | 'secrets',
 ): Promise<string[]> {
   const names = await shippedMigrations();
-  assert.equal(names.at(-1), '20261201000000_artifact_copy_attempts');
-  assert.equal(names.at(-2), '20261129160000_panel_snapshot_equality');
-  assert.equal(names.at(-3), '20261128140000_command_launch_attempts');
-  assert.equal(names.at(-4), '20261126140000_secret_destinations');
-  const prefix = names.slice(0, through === 'snapshot' ? -1 : through === 'launch' ? -2 : -3);
+  assert.equal(names.at(-1), '20261227000000_m4a_records');
+  assert.equal(names.at(-2), '20261201000000_artifact_copy_attempts');
+  assert.equal(names.at(-3), '20261129160000_panel_snapshot_equality');
+  assert.equal(names.at(-4), '20261128140000_command_launch_attempts');
+  assert.equal(names.at(-5), '20261126140000_secret_destinations');
+  const prefix = names.slice(0, { copy: -1, snapshot: -2, launch: -3, secrets: -4 }[through]);
   const root = await mkdtemp(join(tmpdir(), 'sw-coordinator-predecessor-'));
   const prisma = new URL('../prisma/', import.meta.url);
   try {
@@ -334,7 +336,7 @@ it(
       assert.equal(
         (await client.query<{ count: number }>(`SELECT count(*)::int AS count FROM ${history}`))
           .rows[0]?.count,
-        prefix.length + 3,
+        prefix.length + 4,
       );
       const { rows: rights } = await client.query<{ readable: boolean }>(
         `SELECT pg_catalog.has_column_privilege($1::name, $2::text, 'checksum', 'SELECT')
@@ -696,6 +698,133 @@ it(
       } finally {
         await login.end();
       }
+      await runCoordinator(owner, runtime);
+    } finally {
+      try {
+        if (created) await client.query(`DROP SCHEMA ${quoted} CASCADE`);
+      } finally {
+        await client.end();
+      }
+    }
+  },
+);
+
+it(
+  'upgrades the populated copy-intent predecessor to the append-only M4a records without a backfill',
+  { skip: requiresPostgres },
+  async () => {
+    assert.ok(ownerUrl && runtimeUrl);
+    const owner = new URL(ownerUrl);
+    const runtime = new URL(runtimeUrl);
+    const schema = `sw_test_m4a_${randomBytes(6).toString('hex')}`;
+    owner.searchParams.set('schema', schema);
+    runtime.searchParams.set('schema', schema);
+    const client = new pg.Client({ connectionString: owner.href, connectionTimeoutMillis: 3_000 });
+    const quoted = aclIdentifier(schema);
+    const history = `${quoted}."_prisma_migrations"`;
+    const table = (name: string) => `${quoted}.${aclIdentifier(name)}`;
+    await client.connect();
+    let created = false;
+    try {
+      await client.query(`CREATE SCHEMA ${quoted}`);
+      created = true;
+      const prefix = await deployPredecessor(owner, 'copy');
+      // A run that existed before the records: nothing is invented for it.
+      const run = randomUUID();
+      await client.query(
+        `INSERT INTO ${quoted}."runs" (id, workflow_key, params, plan, plan_hash, state, risk, created_at)
+              VALUES ($1, 'lab.marker.apply.v1', '{}', '{}', $2, 'awaiting_approval', 'high', now())`,
+        [run, '0'.repeat(64)],
+      );
+      const absent = async () => {
+        const { rows } = await client.query<{ present: number }>(
+          `SELECT count(*)::int AS present FROM unnest($1::text[]) AS name
+            WHERE pg_catalog.to_regclass(name) IS NOT NULL`,
+          [M4A_TABLES.map(table)],
+        );
+        assert.equal(rows[0]?.present, 0);
+        const applied = await client.query<{ migration_name: string }>(
+          `SELECT migration_name FROM ${history} ORDER BY migration_name`,
+        );
+        assert.deepEqual(
+          applied.rows.map(({ migration_name }) => migration_name),
+          prefix,
+        );
+      };
+      await absent();
+      // One table of the records created ahead of the migration is a layout nobody shipped.
+      const early = table('m4a_guard_releases');
+      await client.query(`CREATE TABLE ${early} (attempt_id uuid)`);
+      try {
+        await assert.rejects(
+          runCoordinator(owner, runtime, () => {
+            assert.fail('Rejected preflight reached deploy.');
+          }),
+          { code: 'PREFLIGHT' },
+        );
+      } finally {
+        await client.query(`DROP TABLE ${early}`);
+      }
+      await absent();
+
+      await runCoordinator(owner, runtime);
+      const applied = await client.query<{ migration_name: string }>(
+        `SELECT migration_name FROM ${history} ORDER BY migration_name`,
+      );
+      assert.deepEqual(
+        applied.rows.map(({ migration_name }) => migration_name),
+        await shippedMigrations(),
+      );
+      // Nothing is backfilled: the run that existed has no request, no decision and no attempt.
+      for (const name of M4A_TABLES) {
+        const { rows } = await client.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM ${table(name)}`,
+        );
+        assert.deepEqual(rows, [{ n: 0 }], name);
+      }
+
+      const login = new pg.Client({
+        connectionString: runtime.href,
+        connectionTimeoutMillis: 3_000,
+      });
+      await login.connect();
+      try {
+        for (const name of M4A_TABLES) {
+          // The runtime reads and may append (a release of no attempt fails its key, not its privilege) …
+          assert.equal((await login.query(`SELECT 1 FROM ${table(name)}`)).rowCount, 0);
+          // … and nothing else.
+          for (const statement of [
+            `UPDATE ${table(name)} SET run_id = run_id`,
+            `DELETE FROM ${table(name)}`,
+            `TRUNCATE ${table(name)}`,
+          ]) {
+            if (name === 'm4a_guard_releases' && statement.startsWith('UPDATE')) continue;
+            await assert.rejects(login.query(statement), { code: '42501' }, statement);
+          }
+          // Even the owner cannot empty a table of the records, with every table that refers to it: the statement
+          // triggers refuse it.
+          await assert.rejects(
+            client.query(`TRUNCATE ${table(name)} CASCADE`),
+            { code: 'P0001' },
+            name,
+          );
+        }
+        await assert.rejects(
+          login.query(
+            `INSERT INTO ${table('m4a_guard_releases')}
+               (attempt_id, target_epoch, slot, generation, kind, outcome_guard, resolution_kind, released_at)
+             VALUES ($1, 1, 'lab-marker', 1, 'outcome', 'released', NULL, now())`,
+            [randomUUID()],
+          ),
+          { code: '23503' },
+        );
+        await assert.rejects(login.query(`UPDATE ${table('m4a_guard_releases')} SET slot = slot`), {
+          code: '42501',
+        });
+      } finally {
+        await login.end();
+      }
+      // A second run of the coordinator finds the records it made and changes nothing.
       await runCoordinator(owner, runtime);
     } finally {
       try {

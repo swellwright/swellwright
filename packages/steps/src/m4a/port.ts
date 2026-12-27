@@ -4,9 +4,9 @@
 // approval was given for and the claim of that approval, never a host, an address, a path, a command, a credential, a
 // payload or an executable; the receiver knows its own slot and helper. An answer to a dispatch is one of four kinds, and
 // only the first two speak for the attempt; they name the attempt and the envelope they are the final record of:
-//   - `refused`: the receiver did not admit this attempt and never will. It is a definite rejection with no possible effect:
-//     a receiver that refuses burns the attempt in its ledger (or, when it cannot write its ledger, will never admit anything
-//     under this installation again), so a later delivery of the same attempt cannot be admitted either.
+//   - `refused`: the receiver did not admit this attempt. A recorded refusal (`receiverSeq` not null) burns the attempt in
+//     its ledger, so no later delivery can be admitted: it is a definite rejection with no possible effect. A refusal the
+//     receiver could not record (`receiverSeq` null) is not final: a sender takes it as unknown, the guard stays held.
 //   - `terminal`: the receiver admitted the operation (its record of the admission, with its place in the receiver order, is
 //     part of the answer), did it, and its writer has ended. A repeated delivery gets the recorded answer (`replayed`), and
 //     nothing is done twice.
@@ -14,8 +14,8 @@
 //     is addressed to another installation) and recorded nothing. That is what happened to one delivery, not to the attempt:
 //     another delivery of the same attempt may still be admitted.
 //   - `unknown`: anything else. A lost reply, a crash, a delivery still queued: send, admission or effect is uncertain.
-// A sender takes a `refused` or `terminal` answer as the outcome of its attempt only when it names that attempt, its envelope
-// and, for `terminal`, the effect the attempt was for; any other answer is unknown.
+// A sender takes a recorded `refused` or a `terminal` answer as the outcome of its attempt only when it names that attempt,
+// its envelope and, for `terminal`, the effect the attempt was for; any other answer is unknown.
 // Nothing the receiver says is free text: every field is a number, a flag, a time, an identifier or a member of a closed list.
 
 import { z } from 'zod';
@@ -23,26 +23,23 @@ import { z } from 'zod';
 import {
   DestinationRevisionSchema,
   M4A_LEDGER_FINDINGS,
+  M4A_REFUSAL_CAUSES,
   M4A_SLOT_FINDINGS,
-  M4A_STALE_REASONS,
   M4aAdmissionSchema,
   M4aBindingSchema,
-  M4aErrorCodeSchema,
-  M4aErrorReasonSchema,
   M4aModeSchema,
-  M4aStaleReasonSchema,
+  M4aReceiverRefusalSchema,
+  M4aRefusalSchema,
   M4aUncertaintySchema,
   Sha256Schema,
   type M4aErrorCode,
   type M4aErrorReason,
   type M4aMode,
+  type M4aReceiverRefusal,
+  type M4aRefusal,
   type M4aStaleReason,
 } from '@swellwright/contracts';
-import {
-  M4A_POLICY_CHECKS,
-  type M4aPolicyCheck,
-  type M4aPolicyDecision,
-} from '@swellwright/policy';
+import { type M4aPolicyCheck, type M4aPolicyDecision } from '@swellwright/policy';
 
 const PositiveInt = z.number().int().min(1).max(2_147_483_647);
 
@@ -123,39 +120,15 @@ export type M4aObserveRequest = z.infer<typeof M4aObserveRequestSchema>;
  * attempt without dispatch (`M4aSenderPort.abandonDispatch`); a sender that lost the claim, or does not know whether it won
  * it, has no refusal: its answer is unknown.
  */
-export const M4A_REFUSAL_CAUSES = [
-  'disabled',
-  'request_invalid',
-  'other_installation',
-  'ledger_unusable',
-  'disarmed',
-  'helper_unverified',
-  'authority_unavailable',
-  'approval_consumed',
-  'slot_quarantined',
-  'source_unknown',
-  'source_unresolved',
-  'source_removed',
-  'access_not_current',
-  'policy',
-  'not_reserved',
-  'binding_mismatch',
-  'sender_policy',
-] as const;
+export { M4A_REFUSAL_CAUSES };
 export type M4aRefusalCause = (typeof M4A_REFUSAL_CAUSES)[number];
 
-export const M4aRefusalSchema = z.strictObject({
-  cause: z.enum(M4A_REFUSAL_CAUSES),
-  /** The error of the contract a client is shown for it, with the reason its code may carry. */
-  code: M4aErrorCodeSchema,
-  reason: M4aErrorReasonSchema.nullable(),
-  staleReasons: z.array(M4aStaleReasonSchema).max(M4A_STALE_REASONS.length),
-  /** For a refusal of the policy, the checks that refused. */
-  checks: z.array(z.enum(M4A_POLICY_CHECKS)).max(M4A_POLICY_CHECKS.length),
-  /** The attempt to look up, for a code that names one (an unresolved attempt that holds the slot). */
-  attemptId: z.uuid().nullable(),
-});
-export type M4aRefusal = z.infer<typeof M4aRefusalSchema>;
+/**
+ * A refusal, and a receiver's refusal of an attempt: the contract's one schema of each, which the store reads too
+ * (closed lists, each check and stale reason once, a canonical attempt ID). A dispatch answer carries only a receiver's.
+ */
+export { M4aReceiverRefusalSchema, M4aRefusalSchema };
+export type { M4aReceiverRefusal, M4aRefusal };
 
 /**
  * Why the receiver did not take a delivery. None of them is about the attempt: `request_invalid`, a request it does not read
@@ -180,7 +153,8 @@ export const M4aDispatchResultSchema = z.discriminatedUnion('kind', [
     /** The attempt and the envelope this refusal is the final record of. */
     attemptId: M4aIdSchema,
     envelopeHash: Sha256Schema,
-    refusal: M4aRefusalSchema,
+    /** One of the receiver's causes: an answer with a cause of the sender's is not one the receiver gives. */
+    refusal: M4aReceiverRefusalSchema,
     /** The answer is the one recorded for an earlier delivery of the same attempt. */
     replayed: z.boolean(),
     /** The place of the recorded refusal in the receiver order; `null` when nothing could be recorded. */
@@ -241,8 +215,9 @@ export interface M4aReceiverPort {
   observe(request: M4aObserveRequest): Promise<M4aObserveResult>;
 }
 
-export function m4aRefusal(
-  cause: M4aRefusalCause,
+/** A refusal for `cause`; one of the receiver's causes gives a receiver's refusal (`M4aReceiverRefusal`). */
+export function m4aRefusal<C extends M4aRefusalCause>(
+  cause: C,
   code: M4aErrorCode,
   fields: {
     readonly reason?: M4aErrorReason;
@@ -250,7 +225,7 @@ export function m4aRefusal(
     readonly checks?: readonly M4aPolicyCheck[];
     readonly attemptId?: string;
   } = {},
-): M4aRefusal {
+): M4aRefusal & { cause: C } {
   return {
     cause,
     code,
@@ -262,10 +237,10 @@ export function m4aRefusal(
 }
 
 /** The refusal that a blocking decision of the policy gives. */
-export function m4aPolicyRefusal(
-  cause: 'policy' | 'sender_policy',
+export function m4aPolicyRefusal<C extends 'policy' | 'sender_policy'>(
+  cause: C,
   decision: M4aPolicyDecision,
-): M4aRefusal {
+): M4aRefusal & { cause: C } {
   const error = decision.error;
   if (error === null) {
     throw new Error('Only a blocking decision is a refusal.');
@@ -277,7 +252,13 @@ export function m4aPolicyRefusal(
     checks: readonly M4aPolicyCheck[];
   } = {
     staleReasons: decision.staleReasons,
-    checks: decision.findings.filter((item) => item.verdict === 'block').map((item) => item.check),
+    // A check is named once, however many findings it made (two changed revisions are two findings of
+    // `revision_changed`); the stale reasons keep what each of them found.
+    checks: [
+      ...new Set(
+        decision.findings.filter((item) => item.verdict === 'block').map((item) => item.check),
+      ),
+    ],
   };
   if (error.details.reason !== undefined) {
     fields.reason = error.details.reason;

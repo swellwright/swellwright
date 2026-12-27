@@ -49,7 +49,7 @@ import {
   type M4aObserveRequest,
   type M4aObserveResult,
   type M4aReceiverPort,
-  type M4aRefusal,
+  type M4aReceiverRefusal,
   type M4aRejection,
 } from '../m4a/port.js';
 
@@ -185,7 +185,7 @@ export interface M4aLedgerRecord {
   readonly envelopeHash: string;
   readonly state: RecordState;
   readonly admission: M4aAdmission | null;
-  readonly refusal: M4aRefusal | null;
+  readonly refusal: M4aReceiverRefusal | null;
   readonly refusalSeq: number | null;
   readonly effect: 'created' | 'removed' | null;
   readonly sourceAttemptId: string | null;
@@ -1087,7 +1087,10 @@ export class M4aReceiverEmulator {
   }
 
   /** Every condition of an admission, read now. `null` when it may be admitted. */
-  private gate(operation: Operation, { binding, approval }: M4aDispatchRequest): M4aRefusal | null {
+  private gate(
+    operation: Operation,
+    { binding, approval }: M4aDispatchRequest,
+  ): M4aReceiverRefusal | null {
     const noAuthority = { reason: 'authority_unavailable' } as const;
     if (!this.armed) {
       // Blocked either way; it is called confirmed only if the disarm was acknowledged with no unresolved writer and the
@@ -1206,7 +1209,7 @@ export class M4aReceiverEmulator {
     { binding, approval }: M4aDispatchRequest,
     operation: Operation,
     digest: string,
-    refusal: M4aRefusal,
+    refusal: M4aReceiverRefusal,
   ): M4aDispatchResult {
     // One atomic write: the place in the order, the refusal that burns the attempt, and the first use of the approval.
     const { seq } = this.persistOrdered((ledger, place) => {
@@ -1245,7 +1248,7 @@ export class M4aReceiverEmulator {
 
   private refuseUnrecorded(
     binding: M4aDispatchRequest['binding'],
-    refusal: M4aRefusal,
+    refusal: M4aReceiverRefusal,
   ): M4aDispatchResult {
     this.record('refused', binding.attemptId);
     return {

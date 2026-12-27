@@ -27,9 +27,12 @@ import {
   M4aEventsQuerySchema,
   M4aObservationViewSchema,
   M4aPlanSchema,
+  M4aReceiverRefusalSchema,
+  M4aRefusalSchema,
   M4aRunViewSchema,
   RequestM4aRollbackRequestSchema,
   routes,
+  M4aAdmissionSchema,
 } from './index.js';
 
 const REMOVE = Symbol('remove');
@@ -765,6 +768,7 @@ describe('M4a attempt', () => {
         [['outcome'], 'failed'],
         [['failure'], 'definite_rejection'],
         [['verifiedByObservationId'], null],
+        [['admission'], null],
       ),
     );
   });
@@ -783,6 +787,16 @@ describe('M4a attempt', () => {
     refused(
       M4aAttemptViewSchema,
       changed(lost, [['verifiedByObservationId'], runs.succeeded.id]),
+      'verifiedByObservationId',
+    );
+    // A failure accounted for at its end names the observation that showed no effect; another failure names none.
+    accepted(
+      M4aAttemptViewSchema,
+      changed(succeeded, [['outcome'], 'failed'], [['failure'], 'terminal_accounted']),
+    );
+    refused(
+      M4aAttemptViewSchema,
+      changed(succeeded, [['outcome'], 'failed'], [['failure'], 'definite_rejection']),
       'verifiedByObservationId',
     );
   });
@@ -842,17 +856,30 @@ describe('M4a attempt', () => {
     );
   });
 
-  it('needs the receiver admission record for a successful result, and none without a possible send', () => {
+  it('needs the receiver admission record for a result that ran, and has none for one that did not', () => {
     const cancelled = runs.cancelledBeforeSend.attempt;
-    assert.ok(succeeded && rolledBack && cancelled);
+    assert.ok(succeeded && rolledBack && cancelled && partial);
     assert.ok(succeeded.admission);
-    for (const attempt of [succeeded, rolledBack]) {
+    // What a receiver answer proves (ADR 0057): a success, a rollback and a partial rollback each stand on the
+    // receiver's terminal answer for this very operation, its record of the admission. A partial rollback without one is
+    // a remove that may never have run: it is `lost`, not partial.
+    for (const attempt of [succeeded, rolledBack, partial]) {
       refused(M4aAttemptViewSchema, changed(attempt, [['admission'], null]), 'admission');
     }
-    // An uncertain or partial outcome can be recorded without one: the receiver may never have answered.
+    // An uncertain outcome has none (the receiver may never have answered), and a refused attempt was not admitted.
     accepted(M4aAttemptViewSchema, lost);
     assert.equal(lost?.admission, null);
-    accepted(M4aAttemptViewSchema, changed(partial, [['admission'], null]));
+    refused(M4aAttemptViewSchema, changed(lost, [['admission'], succeeded.admission]), 'admission');
+    refused(
+      M4aAttemptViewSchema,
+      changed(
+        succeeded,
+        [['outcome'], 'failed'],
+        [['failure'], 'definite_rejection'],
+        [['verifiedByObservationId'], null],
+      ),
+      'admission',
+    );
     refused(
       M4aAttemptViewSchema,
       changed(cancelled, [['admission'], succeeded.admission]),
@@ -1013,11 +1040,18 @@ describe('M4a run', () => {
       [['attempt', 'outcome'], 'lost'],
       [['attempt', 'uncertainty'], 'writer_termination'],
       [['attempt', 'verifiedByObservationId'], null],
+      [['attempt', 'admission'], null],
       [['attempt', 'guard'], { state: 'held', since: '2026-12-26T10:03:00Z', releasedAt: null }],
       [['state'], 'awaiting_input'],
       [['finishedAt'], null],
     );
     accepted(M4aRunViewSchema, lostRollback);
+    // A lost attempt shows no admission: its outcome stands on no answer of the receiver.
+    refused(
+      M4aRunViewSchema,
+      changed(lostRollback, [['attempt', 'admission'], runs.rolledBack.attempt?.admission]),
+      'attempt.admission',
+    );
     refused(M4aRunViewSchema, changed(lostRollback, [['state'], 'rolled_back']), 'state');
   });
 
@@ -1989,5 +2023,64 @@ describe('M4a and the registry', () => {
       !/m4a/iu.test(document),
       'the API document does not mention M4a before the routes exist',
     );
+  });
+});
+
+describe('M4a refusals', () => {
+  const refusal = {
+    cause: 'policy',
+    code: 'm4a_approval_stale',
+    reason: null,
+    staleReasons: ['access_revision_changed', 'destination_revision_changed'],
+    checks: ['revision_changed'],
+    attemptId: null,
+  };
+
+  it('take one schema for the policy, the receiver port, the steps and the store', () => {
+    assert.ok(M4aReceiverRefusalSchema.safeParse(refusal).success);
+    assert.ok(
+      M4aReceiverRefusalSchema.safeParse({
+        ...refusal,
+        attemptId: '0193f5a0-7b3c-7000-8000-0000000000a1',
+      }).success,
+    );
+    // A sender's cause is a refusal, but never the receiver's.
+    const sender = { ...refusal, cause: 'sender_policy' };
+    assert.ok(M4aRefusalSchema.safeParse(sender).success);
+    refused(M4aReceiverRefusalSchema, sender, 'cause');
+  });
+
+  it('name each check and stale reason once, the attempt in its canonical form, and nothing else', () => {
+    for (const schema of [M4aRefusalSchema, M4aReceiverRefusalSchema]) {
+      refused(schema, { ...refusal, checks: ['revision_changed', 'revision_changed'] }, 'checks');
+      refused(
+        schema,
+        { ...refusal, staleReasons: ['window_closed', 'window_closed'] },
+        'staleReasons',
+      );
+      refused(
+        schema,
+        { ...refusal, attemptId: '0193F5A0-7B3C-7000-8000-0000000000A1' },
+        'attemptId',
+      );
+      refused(schema, { ...refusal, code: 'm4a_unknown' }, 'code');
+      refused(schema, { ...refusal, reason: 'because' }, 'reason');
+      refused(schema, { ...refusal, note: 'free text' }, '');
+    }
+  });
+});
+
+describe('M4a instants', () => {
+  it('are UTC with Z and not finer than a millisecond, the precision the store keeps', () => {
+    const parses = (admittedAt: string): boolean =>
+      M4aAdmissionSchema.safeParse({ admittedAt, receiverSeq: 1 }).success;
+    for (const ok of ['2026-12-26T10:00:00Z', '2026-12-26T10:00:00.1Z', '2026-12-26T10:00:00.123Z'])
+      assert.equal(parses(ok), true, ok);
+    for (const refused of [
+      '2026-12-26T10:00:00.1234Z',
+      '2026-12-26T10:00:00.123456Z',
+      '2026-12-26T10:00:00+00:00',
+    ])
+      assert.equal(parses(refused), false, refused);
   });
 });

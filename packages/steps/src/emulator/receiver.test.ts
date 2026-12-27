@@ -342,6 +342,21 @@ describe('the M4a receiver emulator', () => {
       }
     });
 
+    it('names a check that refused once, with every stale reason, when several revisions changed', async () => {
+      const emulator = make();
+      emulator.setAccess({ accessRevision: 5, destinationRevision: 8 });
+      const answer = await create(emulator, envelope(emulator, 'apply', 0x10));
+      // A refusal a store can keep: each check once (the store refuses a check named twice), both reasons kept.
+      assert.ok(M4aDispatchResultSchema.safeParse(answer).success);
+      const refused = refusal(answer);
+      assert.deepEqual(refused.checks, ['revision_changed']);
+      assert.deepEqual(refused.staleReasons, [
+        'access_revision_changed',
+        'destination_revision_changed',
+      ]);
+      assert.equal(emulator.mutations().total, 0);
+    });
+
     it('refuses a target that left the lab set, or whose helper or authority cannot be established', async () => {
       const left = make();
       left.setLabSet(6, null);

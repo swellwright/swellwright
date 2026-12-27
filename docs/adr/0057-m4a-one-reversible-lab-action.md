@@ -2,9 +2,11 @@
 
 Status: accepted on 2026-12-26. Acceptance of this ADR is not authorization to access a host.
 
-Implemented so far: the contract types and fixtures in `packages/contracts` (`m4a.ts`, `m4a-fixtures.ts`, slice 1)
-and, not wired into the product, the admission policy, the steps and the receiver emulator (slice 2, `packages/policy`
-and `packages/steps`). There is no route, no database table and no screen yet, and no host has been contacted. Everything below that is phrased as a rule
+Implemented so far (the current state is in [project status](../en/project-status.md)): the contract types and
+fixtures in `packages/contracts` (`m4a.ts`, `m4a-fixtures.ts`, slice 1) and, not wired into the product, the
+admission policy, the steps and the receiver emulator (slice 2, `packages/policy` and `packages/steps`) and the
+records with their migration and store (slice 3). There is no route and no screen yet, and no host has been
+contacted. Everything below that is phrased as a rule
 describes what the slices listed under "Delivery" must build and prove; none of it has been run.
 
 Note (2026-12-26): a prepared receiver (helper, private directory, ledger) is a precondition of this marker protocol, not
@@ -113,7 +115,8 @@ those of [ADR 0048](0048-engine-core.md), see [the state table](../../packages/e
 API shows the retained guard even while the engine waits for a decision.
 
 Succeeded: the bound create is terminal, no late writer remains, and a fresh observation verifies ownership.
-Failed: definite rejection/no possible effect, or a terminal, fully accounted failure; record which. A cancel that takes
+Failed: definite rejection/no possible effect, or a terminal, fully accounted failure; record which (the second needs
+an answer the current receiver port does not give, see "What a receiver answer proves"). A cancel that takes
 effect before any send was possible is a third kind, `cancelled_before_send`: the attempt record stays, the run ends
 `cancelled`, and once a send was possible this kind is no longer available.
 Lost: send, admission, effect, or writer termination is uncertain. Retain the guard and original outcome.
@@ -159,6 +162,40 @@ same audited transaction. Only the rollback executor may claim the latter as `ro
 `rolled_back` or `rollback_partial`, records `failed` for a definite or fully accounted failure, or parks at
 `awaiting_input` for `lost`. None of these transitions changes the source run.
 
+### What a receiver answer proves
+
+An outcome after a claim is only as final as the receiver answer it stands on. The store keeps one table, in its
+code and in the CHECKs of its migration, and rejects any outcome the table does not permit: the caller then records
+`lost`, and the guard stays held. Each answer counts only when it names this attempt and this envelope (and, for
+`terminal`, the effect of the attempt's direction: `created` for an apply, `removed` for a rollback); a step checks that
+binding before it hands the answer on, and the store checks it again on the answer itself, as its port gave it, before
+it records the outcome.
+
+| Answer of the receiver port | What it proves | Outcome it permits |
+| --- | --- | --- |
+| `refused`, recorded (a place in the receiver order), with a cause of the receiver | the attempt was not admitted | `failed` with `definite_rejection`; no admission, no observation; the guard is released |
+| `terminal` for this attempt, envelope and effect, with its admission record | this very operation was admitted, ran, and its writer ended | `succeeded` (create), `rolled_back` or `rollback_partial` (remove), each with the observation it needs; never `failed` |
+| `refused` with no place in the order, or with a cause of the sender, or with a check named twice | nothing | `lost` |
+| `rejected`, `unknown`, an unreadable answer, or an answer for another attempt, envelope or effect | nothing | `lost` |
+| none, after the store's committed abandonment | nothing was or will be sent | `failed` with `cancelled_before_send` or `definite_rejection` (the sender's reason); no confirmation |
+
+A recorded refusal never comes with an admission, and never confirms an accounted end or a partial removal. A refused
+remove is not a removal, so after its `definite_rejection` a new rollback of the same create may be requested. An
+accounted end of an admitted operation (`terminal_accounted`) needs a terminal answer that says the operation ended
+without effect; the current port has no such answer, so the store records no `terminal_accounted` (the value stays in
+the contract's list for a port that may give one). A fresh observation alone, or an admission alone, never proves a
+terminal execution, and neither does the terminal answer of another operation: the create's own answer, handed on
+for the remove that undoes it, leaves the remove `lost` with its guard held, and the create may still be rolled back
+(review of slice 3, fourth round). The store keeps the terminal answer whole (its envelope, a key to the request of the
+attempt; its effect, which the migration checks against the direction; whether it was a replay; and the admission), and
+the attempt view shows its admission exactly for `succeeded`, `rolled_back` and `rollback_partial`.
+
+Before the send, a claim that finds the approval no longer usable (its deadline passed, or a revocation took effect,
+on the store's clock) while everything else is the caller's (the reservation, the run, the envelope, the fence and the
+guard) answers `approval_unusable`, not `not_owner`: the caller sent nothing and closes the attempt with
+`abandonDispatch`, and only an `abandoned` answer closes it. An attempt that another executor claimed answers
+`not_owner`, whatever the clock says, and its outcome is that executor's.
+
 ## Restore and trust
 
 Trust the owner, the dedicated host and the operating database; hostile root is out of scope.
@@ -198,7 +235,8 @@ unchanged history and a retained guard whenever the outcome is unknown.
 
 ## Delivery
 
-In order of dependency. Slices 1 and 2 exist (slice 2 is not wired into the product); the others are planned.
+In order of dependency. Slices 1, 2 and 3 exist (slices 2 and 3 are not wired into the product); the others are
+planned.
 
 | Slice | Work | Depends on |
 | --- | --- | --- |
@@ -223,7 +261,8 @@ Obligations that the review of slice 2 added (2026-12-26):
 - Slice 3: the store implements `M4aSenderPort` of `packages/steps` with two atomic compare-and-set transitions over the
   same request `{runId, attemptId, envelopeHash, fence, at}`, each in one transaction that also reads the fence and the
   current holder of the slot guard. `claimDispatch` moves `reserved` to `dispatched` (recording when a send became
-  possible) and answers `claimed`, `not_owner` or `not_reserved`. `abandonDispatch` moves `reserved` to `abandoned` and
+  possible) and answers `claimed`, `not_owner`, `approval_unusable` (added by the review of slice 3, see "What a
+  receiver answer proves") or `not_reserved`. `abandonDispatch` moves `reserved` to `abandoned` and
   answers `abandoned`, `not_owner` or `not_reserved`. The two are exclusive: of all concurrent callers of either on one
   attempt exactly one makes a transition, every other caller, then and later, gets `not_owner`, and no claim succeeds
   after `abandoned`. `not_owner` and `not_reserved` change nothing. A call that throws has an unknown commit outcome: it
@@ -258,6 +297,28 @@ Obligations that the review of slice 2 added (2026-12-26):
   decided here.
 - A receiver's access, destination and lab-set revisions only grow, and every change of the lab set has a new revision:
   a revision that came back would admit a delivery that waited for it.
+
+Obligations that the review of slice 3 added (2026-12-26):
+
+- Time: the store reads the control plane's trusted clock itself, inside each write after its locks, for every
+  decision on time (lease, approval deadline, freshness of an observation) and every time it keeps. A caller's `at` is
+  checked as a UTC instant and decided on by nothing; a write copies its inputs when it is called.
+- Confirmation of no effect: only the receiver's `refused` answer for this attempt and envelope with its place in the
+  receiver order releases the guard of a failure after a claim, and it is kept exactly as the port gave it. The policy
+  (which names a check once, however many findings it made), the receiver port, the steps, the store and its readback
+  read it with one schema of the contract, `M4aReceiverRefusalSchema`: a cause of the receiver, a code and a reason of
+  the contract, stale reasons and checks from its closed lists, each named once, and the attempt as a canonical UUID; the
+  migration checks the same. A refusal the receiver could not record, or one with a cause of the sender, is not final
+  for the step either (`unknown`), and the attempt is `lost`. What the refusal permits is the table in "What a receiver
+  answer proves" (review of 2026-12-26, third round).
+- Currency of evidence: the looks at one physical slot `(targetEpoch, slot)` are numbered under its lock, across runs
+  and attempts and including looks with no attempt. An observation is refuted by any other look at the slot that was
+  recorded after it or made no earlier than it, so a late record of an older look never becomes the latest one.
+- Slice 5: the API names distinct audit actions for an approval and a rejection; the store binds each to an audit object
+  of its own type (`m4a_approval`, `m4a_rejection`) and leaves the action names to the API.
+- Open: the audit binding compares 32-bit transaction IDs (`xmin`); a full `xid8` stamp needs a change of the shared
+  audit chain and is not decided here. The PostgreSQL tests that need several connections run only on a server with a
+  pool, and the step scenarios over the PostgreSQL store need a test dependency of `apps/api` on `packages/steps`.
 
 Reused rather than rebuilt: `planRun` (creation and `queue` are separate steps there), the PostgreSQL run store with
 its lock, fence and events, and strict audit inside a caller's transaction. No new scheduler, queue or general policy
