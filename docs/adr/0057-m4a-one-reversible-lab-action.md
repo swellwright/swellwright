@@ -405,28 +405,47 @@ Slice 4b.1 (2026-12-27; the executor is not connected, slice 4b.2 connects it):
   path (a package entry, a relative path, a built file, a re-export from another package) or by name. This is a static
   check of the repository. In-process code that deliberately evades it (for example an import whose specifier is
   computed at run time) is outside the trust model, as is a writer with the runtime role of the database.
-- The look: before the receiver is asked, the installation as the control plane holds it now (alias, epoch, host pin,
-  access and destination revisions, helper digest) and the envelope hash computed again must equal the binding's;
-  otherwise nothing is asked or recorded (`not_current`). The admission generation may differ. The adapter runs the
-  observe step once against the closed receiver port and builds the record from the live answer of that call; nothing
-  deserializes a step output for it. The time of the observation is read before the receiver is asked. One observation
-  has one ID that the caller chose, and one ID is one look: before anything is asked the record of that ID is read, of
-  any run; one of the same run, attempt and purpose is the answer, any other is a conflict. Concurrent calls for one
-  ID share one look. After a lost answer the same sealed observation is written again, never a new look. The claim and
-  the request are copied when a call comes in, before anything is awaited.
+- The look: the installation as the control plane holds it now is read last before the receiver is asked, after the
+  planning evidence. Its identity (alias, epoch, host pin, helper digest) and the envelope hash computed again must
+  equal the binding's; otherwise nothing is asked or recorded (`not_current`). The access and destination revisions
+  are the ones current now, not the admission's (evidence uses the current access), and the admission generation may
+  differ. The adapter runs the observe step once against the closed receiver port and builds the record from the live
+  answer of that call; nothing deserializes a step output for it. The time of the observation is read before the
+  receiver is asked. After the answer the installation is read again: a change of its identity or of its access or
+  destination revision while the receiver was asked makes the look `not_current`, and nothing is written; the writer
+  refuses a look whose binding changed meanwhile by the envelope hash under its lock.
+- One observation ID names at most one stored record, not one receiver call. Before anything is asked the record of
+  that ID is read, of any run; one of the same run, attempt and purpose is the answer (a replay), any other is a
+  conflict. Otherwise a fresh look is made and written under the hold it was made under. After a write that fails (a
+  lost answer, a lost hold, or a look of the same ID made at the same time and written first) the record of the ID is
+  read back the same way, or the failure is passed on. Nothing sealed is kept for a later call, so an earlier answer
+  is never written later or under another fence. A later call with the same ID, for example after a restart or a
+  takeover, makes a new honest look dated at its own ask; that is a new observation, not a re-dating of the old
+  answer. Looks of one ID that run at once are not coalesced: each asks the receiver, and at most one is stored. The
+  claim and the request are copied when a call comes in, before anything is awaited.
 - Facts of a send: `m4a-execution-facts.ts` builds `M4aSenderPort.reserved` from one read of the store under the live
-  hold (`readExecution`) and from two other sources: the installation as the control plane holds it now and the stored
-  planning snapshot. The plan hash and the envelope hash are computed again from the stored run and binding. The approval
-  comes from the decision record. Only a revocation with its receiver effect ends the approval. An approved
-  self-approval is confirmed: `m4aDecide` writes one only with `confirmSelfApproval`, so no new field is needed.
+  hold (`readExecution`) and from two other sources: the installation as the control plane holds it now, read after
+  the stored planning snapshot, and that snapshot. The plan hash and the envelope hash are computed again from the
+  stored run and binding. The approval comes from the decision record. Only a revocation with its receiver effect ends
+  the approval. An approved self-approval is confirmed: `m4aDecide` writes one only with `confirmSelfApproval`, so no
+  new field is needed. A lab set member of another alias than the installation's is no member, so an installation
+  whose alias is not the plan's is refused.
 - Preimage: the planning snapshot carries the time it was taken (`M4aPlanningFacts.takenAt`, a field of the facts
-  source, not persisted; the planner refuses an unknown or future time). A look at the physical slot, whatever run
-  made it, that is not older than the snapshot decides: if it is not usable now, the preimage is null, and neither the
-  snapshot nor an older look stands in. A look older than the snapshot is superseded by it. Looks that disagree on
-  their order, a snapshot of unknown or future time, or a snapshot that is not the one the envelope names give no
-  preimage. A missing fact makes the policy refuse, and the step then abandons the attempt.
-- The send scope: `openSendScope` serves one call of an executor. It runs the registered create or remove step itself,
-  with the ports it builds, and exposes only `dispatch`, `retryRecord`, `settle` and `close`. The scope captures a copy
+  source, not persisted; the planner refuses an unknown or future time). A snapshot taken after the request was made
+  (`takenAt > requestedAt`) is not the one it was planned on and gives no preimage. Under the slot lock the read also
+  gives the latest time any look at the physical slot was made (`slotLatestObservedAt`, whatever run made it and in
+  whatever order it was recorded). The snapshot stands only when it is strictly newer than that time. Otherwise the
+  last recorded look decides, and only when it is current (not contradicted by the order of the looks) and usable now;
+  if not, the preimage is null, and neither the snapshot nor an older look stands in. A snapshot of unknown time, or
+  one that is not the one the envelope names, gives no preimage. A missing fact makes the policy refuse, and the step
+  then abandons the attempt.
+- The send scope: `openSendScope` serves one call of an executor. It runs the send step of the run itself: the
+  registered create or remove of the request's direction, at its place and on its input as the stored plan of the
+  run has them, with the ports it builds. `dispatch` takes only a signal, which cannot change the attempt. A stopped
+  call (the scope closed or the signal aborted) claims nothing, and the scope checks again at the receiver boundary:
+  a stop after a committed claim asks the receiver nothing, and that attempt stays claimed with an unknown answer
+  (later `lost`), never abandoned for the stop. The scope exposes only `dispatch`, `retryRecord`, `settle` and
+  `close`. The scope captures a copy
   of the answer when the step records it; `retryRecord` takes no argument and writes that same copy again, at most
   `M4A_RECORD_RETRIES` times, so a caller can neither invent an answer nor see the token or the handle. The scope keeps
   the token of its won claim in its closure and gives the step a handle of its own. The token never appears in a step

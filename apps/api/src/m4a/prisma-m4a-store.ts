@@ -558,6 +558,13 @@ export function prismaM4aUnit(tx: Tx, audit: PrismaM4aAuditor, clock: M4aClock):
       });
       return newer !== null;
     },
+    async latestObservedAt(targetEpoch, slot) {
+      const latest = await tx.m4aObservation.aggregate({
+        where: { targetEpoch, slot },
+        _max: { observedAt: true },
+      });
+      return latest._max.observedAt === null ? null : latest._max.observedAt.getTime();
+    },
     async resolutionTaken(resolutionId) {
       return (
         (await tx.m4aResolution.findUnique({

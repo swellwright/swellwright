@@ -153,6 +153,11 @@ export interface M4aUnit {
    * millisecond cannot be ordered at all.
    */
   newerObservation(observation: M4aObservationRecord, slot: string): Promise<boolean>;
+  /**
+   * The latest time any look at the physical slot `(targetEpoch, slot)` was made (the greatest `observedAt`, whatever
+   * order the records arrived in), in any run; null when it was never observed. Read under `lockSlot`.
+   */
+  latestObservedAt(targetEpoch: number, slot: string): Promise<number | null>;
   evidence(evidenceId: string): Promise<M4aEvidenceRecord | null>;
   /** Whether a resolution already rests on this evidence. */
   evidenceUsed(evidenceId: string): Promise<boolean>;

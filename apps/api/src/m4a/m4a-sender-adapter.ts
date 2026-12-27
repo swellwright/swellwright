@@ -1,7 +1,12 @@
 // The send of ONE call of an M4a executor (ADR 0057, Delivery slice 4b): `openM4aSendScope` binds a scope to the claim
 // of that call, the attempt and envelope it may send, and the receiver, facts and clock the composition gave it
-// (`m4a-adapters.ts`, the one factory that also builds the look). The scope runs the registered create or remove step
-// itself, with ports it builds inside: no caller ever holds the sender port of the step.
+// (`m4a-adapters.ts`, the one factory that also builds the look). The scope runs the send step of the run itself: the
+// registered create or remove of the request's direction, at its place and on its input as the stored plan of the run
+// has them, with ports it builds inside. No caller holds the sender port of the step or chooses which step runs.
+//
+// A stopped call (the scope closed, or the call's signal aborted) makes no transition, and the scope's own check at the
+// receiver boundary means a stop after a committed claim asks the receiver nothing: that attempt stays claimed, its
+// answer unknown (then lost), and it is never abandoned for the stop.
 //
 // What a scope keeps apart:
 //   - what the receiver answered: only the step, reading the receiver's live answer this call, says what to record. The
@@ -54,7 +59,7 @@ import {
   type M4aStepPorts,
 } from '@swellwright/steps';
 
-import type { M4aExecutionFacts } from './m4a-execution-facts.js';
+import type { M4aExecutionFacts, M4aInstalledFacts } from './m4a-execution-facts.js';
 
 /** The attempt a scope may send or close: the one reserved for the run of its claim, with the envelope it was sealed in. */
 export interface M4aScopeAttempt {
@@ -76,13 +81,12 @@ export interface M4aSendScopeDeps {
   readonly clock: () => number;
 }
 
-/** The run step a scope runs: the registered create or remove, as the run's plan names it, at its place. */
+/**
+ * What the caller of a scope gives its one step: only what cannot change which attempt is sent. The step itself (the
+ * registered create or remove of the run's direction), its place and its input come from the stored plan of the run.
+ */
 export interface M4aDispatchRun {
-  readonly stepKey: string;
-  readonly input: unknown;
-  readonly stepIndex: number;
-  /** The engine's attempt number of the step. */
-  readonly attempt: number;
+  /** Stops the call: once aborted, the scope claims nothing and asks the receiver nothing. */
   readonly signal?: AbortSignal;
 }
 
@@ -109,8 +113,11 @@ export type M4aRecordRetry =
   | { readonly kind: 'exhausted' };
 
 export interface M4aSendScope {
-  /** Runs the registered create or remove step once, with the ports of this scope; its output is the caller's to keep. */
-  dispatch(run: M4aDispatchRun): Promise<M4aDispatchStepOutput>;
+  /**
+   * Runs the send step of the run once, as its stored plan has it, with the ports of this scope; its output is the
+   * caller's to keep. A call stopped before it began throws, and nothing is read, claimed or asked.
+   */
+  dispatch(run?: M4aDispatchRun): Promise<M4aDispatchStepOutput>;
   /** Writes the answer the step captured once more, when its record was not confirmed. Takes nothing from the caller. */
   retryRecord(): Promise<M4aRecordRetry>;
   /** Settles the attempt on the claim of the scope, with the token of its won claim when it has one. */
@@ -143,29 +150,49 @@ interface Captured {
   readonly direction: M4aPlan['direction'];
 }
 
-const isCount = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+/** The registered step of a direction, and its key. */
+const STEP_OF = {
+  apply: { key: M4A_STEP_KEYS.create, run: 'create' },
+  rollback: { key: M4A_STEP_KEYS.remove, run: 'remove' },
+} as const;
 
-/** Runs the registered step of `key` on its own parsed input; any other key, or input, is refused before it runs. */
-function runRegistered(
-  ctx: StepContext<M4aStepPorts>,
-  key: string,
-  input: unknown,
+const notOurStep = (): InvalidDataError =>
+  new InvalidDataError('The stored plan of the run has no one send step of its direction.');
+
+/**
+ * Runs the registered send step of the reserved plan's direction, at the one place the stored plan of the run has it,
+ * on the input stored there; a plan that does not have exactly one is refused before anything runs.
+ */
+function runPlanned(
+  ctx: Omit<StepContext<M4aStepPorts>, 'stepIndex' | 'remoteId'>,
+  direction: M4aPlan['direction'],
+  runPlan: M4aInstalledFacts['runPlan'],
 ): Promise<M4aDispatchStepOutput> {
-  if (key === M4A_STEP_KEYS.create) {
-    const parsed = M4aMarkerStepInputSchema.safeParse(input);
-    if (parsed.success) {
-      return m4aCreateStep.apply(ctx, parsed.data);
-    }
-  } else if (key === M4A_STEP_KEYS.remove) {
-    const parsed = M4aRemoveStepInputSchema.safeParse(input);
-    if (parsed.success) {
-      return m4aRemoveStep.apply(ctx, parsed.data);
-    }
+  const wanted = STEP_OF[direction];
+  const found = runPlan.steps.filter((step) => step.key === wanted.key);
+  const [step] = found;
+  if (found.length !== 1 || step === undefined) {
+    return Promise.reject(notOurStep());
   }
-  return Promise.reject(
-    new InvalidDataError('A send scope runs only the registered create or remove of its run.'),
-  );
+  const at: StepContext<M4aStepPorts> = {
+    ...ctx,
+    stepIndex: step.index,
+    remoteId: remoteId(ctx.runId, step.index),
+  };
+  if (wanted.run === 'create') {
+    const parsed = M4aMarkerStepInputSchema.safeParse(step.input);
+    return parsed.success ? m4aCreateStep.apply(at, parsed.data) : Promise.reject(notOurStep());
+  }
+  const parsed = M4aRemoveStepInputSchema.safeParse(step.input);
+  return parsed.success ? m4aRemoveStep.apply(at, parsed.data) : Promise.reject(notOurStep());
+}
+
+/** Raised at the receiver boundary of a stopped call: nothing was asked of the receiver. */
+class StoppedError extends Error {
+  constructor() {
+    super('The M4a send was stopped before the receiver was asked.');
+    this.name = 'StoppedError';
+  }
 }
 
 export function openM4aSendScope(
@@ -187,6 +214,20 @@ export function openM4aSendScope(
   let open = true;
   /** Read again after a store call: `close` may have run while it was under way. */
   const isOpen = (): boolean => open;
+  // The signal of the one call, once it runs: a stopped call (closed, or aborted) makes no transition and asks the
+  // receiver nothing.
+  let signal: AbortSignal | null = null;
+  const stopped = (): boolean => !open || signal?.aborted === true;
+  // The receiver of the composition, behind the scope's own check at the very boundary: a stop that came after the
+  // claim committed makes zero receiver calls. The attempt it claimed stays claimed (unknown, then lost), never abandoned.
+  const guarded: M4aReceiverPort = Object.freeze({
+    mode: receiver.mode,
+    dispatchCreate: (request: Parameters<M4aReceiverPort['dispatchCreate']>[0]) =>
+      stopped() ? Promise.reject(new StoppedError()) : receiver.dispatchCreate(request),
+    dispatchRemove: (request: Parameters<M4aReceiverPort['dispatchRemove']>[0]) =>
+      stopped() ? Promise.reject(new StoppedError()) : receiver.dispatchRemove(request),
+    observe: () => Promise.reject(new Error('A send scope does not look at the slot.')),
+  });
   // The store's token of the won claim, and the handle the step is given for it: both only here.
   let token: string | null = null;
   let handle: string | null = null;
@@ -239,7 +280,8 @@ export function openM4aSendScope(
     },
 
     async claimDispatch(request: M4aDispatchClaimRequest): Promise<M4aDispatchClaim> {
-      if (!open || phase !== 'fresh' || !isOwn(request)) {
+      // A stopped call claims nothing: answered as a refused transition (nothing changed, nothing is sent).
+      if (stopped() || phase !== 'fresh' || !isOwn(request)) {
         return { kind: 'not_owner' };
       }
       phase = 'done';
@@ -263,7 +305,7 @@ export function openM4aSendScope(
     },
 
     async abandonDispatch(request: M4aDispatchClaimRequest): Promise<M4aDispatchAbandon> {
-      if (!open || (phase !== 'fresh' && phase !== 'abandonable') || !isOwn(request)) {
+      if (stopped() || (phase !== 'fresh' && phase !== 'abandonable') || !isOwn(request)) {
         return { kind: 'not_owner' };
       }
       phase = 'done';
@@ -295,30 +337,38 @@ export function openM4aSendScope(
   });
 
   return Object.freeze({
-    async dispatch(run: M4aDispatchRun): Promise<M4aDispatchStepOutput> {
+    async dispatch(run: M4aDispatchRun = {}): Promise<M4aDispatchStepOutput> {
       if (!open) {
         throw new ScopeClosedError();
       }
       if (ran) {
         throw new StateConflictError('A send scope runs its step once.');
       }
-      const { stepKey, stepIndex, attempt: stepAttempt, signal } = run;
-      const input = structuredClone(run.input);
-      if (!isCount(stepIndex) || !isCount(stepAttempt) || stepAttempt < 1) {
-        throw new InvalidDataError('A send scope runs a step of the run at its place.');
-      }
       ran = true;
-      const ctx: StepContext<M4aStepPorts> = {
-        ports: { m4a: { receiver, sender } },
-        signal: signal ?? new AbortController().signal,
-        now: clock,
-        runId: bound.runId,
-        stepIndex,
-        attempt: stepAttempt,
-        fence: bound.fence,
-        remoteId: remoteId(bound.runId, stepIndex),
-      };
-      return runRegistered(ctx, stepKey, input);
+      // Taken once, at the call: only the signal comes from the caller.
+      signal = run.signal ?? new AbortController().signal;
+      if (stopped()) {
+        // Stopped before it began: nothing is read, claimed or asked.
+        throw new StoppedError();
+      }
+      // Which step, where and on what input: the stored plan of the run, in the direction of its request.
+      const installed = await facts.readInstalled(held, bound.runId);
+      if (installed === null) {
+        throw notOurStep();
+      }
+      return runPlanned(
+        {
+          ports: { m4a: { receiver: guarded, sender } },
+          signal,
+          now: clock,
+          runId: bound.runId,
+          // The send step reads no attempt number of the engine; its place and remote ID come from the plan.
+          attempt: 1,
+          fence: bound.fence,
+        },
+        installed.direction,
+        installed.runPlan,
+      );
     },
 
     async retryRecord(): Promise<M4aRecordRetry> {

@@ -11,13 +11,14 @@
 //   - the approval: only the decision record says it was approved, and only a revocation with its receiver effect ends it
 //     (one that is only asked for leaves the approval as it was); an approved self-approval is confirmed, because the
 //     orchestration's decision writes one only with the person's confirmation (`m4aDecide`);
-//   - the revisions, the installation, the lab set and the clock: they are the installation's now, not the ones the plan
-//     was made with (an unknown bound of the clock stays `null`, which the policy refuses);
-//   - the preimage: the stored planning snapshot the envelope names, placed by the time it was taken against the latest
-//     look at the PHYSICAL slot, whatever run made it. A look not older than the snapshot decides: one that is not usable
-//     now (another installation or revision) gives no preimage, never the snapshot or an older look in its place. A look
-//     older than the snapshot is superseded by it. Looks that contradict one another on their order, a snapshot of
-//     unknown or future time, or a snapshot missing or not the one named give no preimage.
+//   - the revisions, the installation, the lab set and the clock: they are the installation's now, read last (after the
+//     evidence), not the ones the plan was made with (an unknown bound of the clock stays `null`, which the policy
+//     refuses); a lab set member of another alias than the installation's is no member;
+//   - the preimage: the stored planning snapshot the envelope names, taken no later than the request was made, stands
+//     for the slot only when it is strictly newer than every look at the PHYSICAL slot, whatever run made them and
+//     whatever order they were recorded in. Otherwise the latest look decides, and only when it is current and usable
+//     now (this installation and its revisions); a contradicted or unusable one gives no preimage, never the snapshot
+//     or an older look in its place. A snapshot of unknown time, or one missing or not the one named, gives none.
 // Without a fresh fact there is no admission: what is missing makes the policy refuse, and a step closes the attempt.
 // Nothing in the product constructs it yet (no executor, no route, slice 4b.2).
 
@@ -69,14 +70,23 @@ export interface M4aExecutionFacts {
    * (`FenceLostError`) or the store does not answer: nothing is decided on then.
    */
   readReserved(claim: Claim, runId: string): Promise<M4aSenderFacts | null>;
-  /** The same one read, with the alias of the installation as it is now (what a look is checked against). */
+  /**
+   * The same one read, with the installation it was made with (read last, after the evidence) and the stored plan of
+   * the run (what a scope derives its step from).
+   */
   readInstalled(claim: Claim, runId: string): Promise<M4aInstalledFacts | null>;
+  /** The installation as the control plane holds it now, read again (a look checks it after the receiver answered). */
+  installation(): Promise<M4aInstallation>;
 }
 
-/** The facts of the reserved attempt and the alias of the installation, from one read. */
+/** The facts of the reserved attempt, the installation and the stored plan of the run, from one read. */
 export interface M4aInstalledFacts {
-  readonly facts: M4aSenderFacts;
-  readonly targetAlias: string;
+  /** Null while nothing is reserved for the run. */
+  readonly facts: M4aSenderFacts | null;
+  /** The direction of the run's request. */
+  readonly direction: M4aSenderFacts['plan']['direction'];
+  readonly installation: M4aInstallation;
+  readonly runPlan: M4aExecutionRead['run']['plan'];
 }
 
 type ApprovalFact = M4aSenderFacts['approval'];
@@ -151,12 +161,17 @@ function usableLook(
   return { slot: look.slot, ownerAttemptId: look.ownerAttemptId, ledger: look.ledger };
 }
 
-async function preimageOf(
+/** The planning snapshot the envelope names and its time, when it may stand for the slot at all; otherwise null. */
+interface NamedSnapshot {
+  readonly takenAt: number;
+  readonly preimage: SlotFact | null;
+}
+
+async function namedSnapshotOf(
   read: M4aExecutionRead,
-  installation: M4aInstallation,
   evidence: M4aPlanningFactsSource,
-): Promise<SlotFact | null> {
-  const { plan } = read.request;
+): Promise<NamedSnapshot | null> {
+  const { plan, requestedAt } = read.request;
   const snapshot = await evidence.facts({
     direction: plan.direction,
     rollbackOfAttemptId: plan.binding.rollbackOfAttemptId,
@@ -170,26 +185,35 @@ async function preimageOf(
   ) {
     return null;
   }
-  // A snapshot of unknown age cannot be placed against a look: nothing stands for the slot then.
+  // A snapshot of unknown time cannot be placed against a look, and one taken after the request was made is not the
+  // one the request was planned on, whatever ID it carries: nothing stands for the slot then.
   const takenAt: unknown = snapshot.takenAt;
-  if (typeof takenAt !== 'number' || !Number.isSafeInteger(takenAt) || takenAt > read.now) {
+  if (typeof takenAt !== 'number' || !Number.isSafeInteger(takenAt) || takenAt > requestedAt) {
     return null;
   }
-  const look = read.slotObservation;
-  if (look !== null) {
-    if (!read.slotObservationCurrent) {
-      // The looks disagree on their order: which of them is the newest, and whether it is newer than the snapshot, is
-      // not known, so neither a look nor the snapshot stands for the slot.
-      return null;
-    }
-    if (look.observedAt >= takenAt) {
-      // A look not older than the snapshot decides, whatever run made it: one that is not usable now is no preimage,
-      // and neither the snapshot nor an older look stands in for it.
-      return usableLook(look, read, installation);
-    }
-    // A look older than the snapshot is superseded by it.
+  return { takenAt, preimage: snapshot.preimage === null ? null : { ...snapshot.preimage } };
+}
+
+/**
+ * The preimage, placed by time: the snapshot stands for the slot only when it is strictly newer than every look at the
+ * physical slot (the latest time a look was made, whatever order they were recorded in). Otherwise the latest look
+ * decides, and only when it is current and usable now; a contradicted or unusable one gives no preimage, never the
+ * snapshot or an older look in its place. Pure.
+ */
+function preimageOf(
+  read: M4aExecutionRead,
+  installation: M4aInstallation,
+  snapshot: NamedSnapshot | null,
+): SlotFact | null {
+  if (snapshot === null) {
+    return null;
   }
-  return snapshot.preimage === null ? null : { ...snapshot.preimage };
+  const latestAt = read.slotLatestObservedAt;
+  if (latestAt === null || snapshot.takenAt > latestAt) {
+    return snapshot.preimage;
+  }
+  const look = read.slotObservation;
+  return look === null ? null : usableLook(look, read, installation);
 }
 
 const boundOf = (value: number | null): number | null =>
@@ -204,20 +228,38 @@ export function m4aExecutionFacts(deps: M4aExecutionFactsDeps): M4aExecutionFact
     }
     const read = structuredClone(await deps.store.readExecution({ claim }));
     const { attempt, request, run } = read;
+    const plan = request.plan;
     if (
       attempt?.runId !== runId ||
       attempt.attemptId !== request.attemptId ||
       request.runId !== runId
     ) {
-      return null;
+      // Nothing is reserved for the run: no facts to send on, only which step its plan has.
+      return {
+        facts: null,
+        direction: plan.direction,
+        runPlan: run.plan,
+        installation: structuredClone(await deps.installation.current()),
+      };
     }
-    const plan = request.plan;
     const fields = Object.fromEntries(
       Object.entries(plan.binding).filter(([key]) => key !== 'envelopeHash'),
     ) as unknown as M4aEnvelopeFields;
+    const snapshot = await namedSnapshotOf(read, deps.evidence);
+    // The installation is read last, after every other await: what a step decides on is the installation as it is
+    // just before it acts, not as it was before the evidence was read.
     const installation = structuredClone(await deps.installation.current());
-    const preimage = await preimageOf(read, installation, deps.evidence);
+    const preimage = preimageOf(read, installation, snapshot);
+    // The lab set says something of this target only for the installation it was held for: a member of another alias
+    // than the installation's now is no member here (the policy refuses then).
+    const labSet: M4aSenderFacts['labSet'] =
+      installation.labSet.member?.targetAlias === installation.targetAlias
+        ? installation.labSet
+        : { revision: installation.labSet.revision, member: null };
     return {
+      installation,
+      direction: plan.direction,
+      runPlan: run.plan,
       facts: {
         plan,
         approval: approvalOf(read),
@@ -232,12 +274,11 @@ export function m4aExecutionFacts(deps: M4aExecutionFactsDeps): M4aExecutionFact
           destinationRevision: installation.destinationRevision,
           helperDigest: installation.helperDigest,
         },
-        labSet: installation.labSet,
+        labSet,
         preimage,
         guard: guardOf(read),
         clockUncertaintyMs: boundOf(installation.clockUncertaintyMs),
       },
-      targetAlias: installation.targetAlias,
     };
   };
   return {
@@ -245,25 +286,38 @@ export function m4aExecutionFacts(deps: M4aExecutionFactsDeps): M4aExecutionFact
     async readReserved(claim, runId) {
       return (await readInstalled(claim, runId))?.facts ?? null;
     },
+    async installation() {
+      return structuredClone(await deps.installation.current());
+    },
   };
 }
 
 /**
- * Whether a look may be asked for under these facts: the installation as the control plane holds it NOW (its alias,
- * epoch, host pin, access and destination revisions, helper) and the envelope hash computed again are the ones the
- * binding was sealed with. The admission generation may differ (a new admission of the same installation). Pure.
+ * Whether a look may be asked for under these facts: the identity of the installation as the control plane holds it
+ * NOW (alias, epoch, host pin, helper) and the envelope hash computed again are the ones the binding was sealed with.
+ * The access and destination revisions are the ones current now, not the admission's (ADR 0057: evidence uses the
+ * access that is current), and the admission generation may differ. Pure.
  */
-export function m4aLookIsCurrent(installed: M4aInstalledFacts): boolean {
-  const { facts, targetAlias } = installed;
+export function m4aLookIsCurrent(facts: M4aSenderFacts, installation: M4aInstallation): boolean {
   const { plan, current } = facts;
   const binding = plan.binding;
   return (
-    targetAlias === plan.targetAlias &&
-    current.targetEpoch === binding.targetEpoch &&
-    current.hostPin === binding.hostPin &&
-    current.accessRevision === binding.accessRevision &&
-    current.destinationRevision === binding.destinationRevision &&
-    current.helperDigest === binding.helperDigest &&
+    installation.targetAlias === plan.targetAlias &&
+    installation.targetEpoch === binding.targetEpoch &&
+    installation.hostPin === binding.hostPin &&
+    installation.helperDigest === binding.helperDigest &&
     current.envelopeHash === binding.envelopeHash
+  );
+}
+
+/** Whether the installation is still the one a look was made with: its identity and its current revisions. Pure. */
+export function m4aSameLookInstallation(a: M4aInstallation, b: M4aInstallation): boolean {
+  return (
+    a.targetAlias === b.targetAlias &&
+    a.targetEpoch === b.targetEpoch &&
+    a.hostPin === b.hostPin &&
+    a.helperDigest === b.helperDigest &&
+    a.accessRevision === b.accessRevision &&
+    a.destinationRevision === b.destinationRevision
   );
 }

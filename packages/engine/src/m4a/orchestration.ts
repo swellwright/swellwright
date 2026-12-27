@@ -508,6 +508,12 @@ export interface M4aExecutionRead {
    * when the looks disagree on their order; true when there is none.
    */
   readonly slotObservationCurrent: boolean;
+  /**
+   * The latest time any look at the physical slot was made, in any run, whatever order they were recorded in (the
+   * greatest `observedAt`, read under the slot lock); null when there is none. A snapshot that is to stand for the slot
+   * must be strictly newer than it.
+   */
+  readonly slotLatestObservedAt: number | null;
 }
 
 export interface M4aHeldObservationInput {
@@ -1293,6 +1299,7 @@ export async function m4aReadExecution(
   // older look, or two looks in the same millisecond, leave the slot without a current look).
   const slotObservationCurrent =
     slotObservation === null || !(await u.newerObservation(slotObservation, request.slot));
+  const slotLatestObservedAt = await u.latestObservedAt(request.targetEpoch, request.slot);
   return {
     now,
     run,
@@ -1303,6 +1310,7 @@ export async function m4aReadExecution(
     slotHead,
     slotObservation,
     slotObservationCurrent,
+    slotLatestObservedAt,
   };
 }
 

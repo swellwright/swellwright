@@ -453,6 +453,10 @@ export class MemoryM4aStore implements M4aStore {
               (o.slotSeq > observation.slotSeq || o.observedAt >= observation.observedAt),
           ),
         ),
+      latestObservedAt: (targetEpoch, slot) => {
+        const times = ofSlot(targetEpoch, slot).map((o) => o.observedAt);
+        return Promise.resolve(times.length === 0 ? null : Math.max(...times));
+      },
       evidence: (id) => read(s.evidence.get(id)),
       evidenceUsed: (id) =>
         Promise.resolve([...s.attempts.values()].some((a) => a.resolution?.evidenceId === id)),

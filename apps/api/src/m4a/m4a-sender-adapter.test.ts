@@ -127,7 +127,16 @@ function stand(options: { readonly read?: ReadPatch } = {}) {
   const snapshot = { value: snapshotOf() };
   /** A change of what the store read, from the moment a test sets it. */
   const patch: { read: ReadPatch | null } = { read: options.read ?? null };
-  const evidence = { facts: () => Promise.resolve(structuredClone(snapshot.value)) };
+  /** Runs while the stored planning evidence is being read: what changes meanwhile. */
+  const whileEvidence: { run: (() => void) | null } = { run: null };
+  const evidence = {
+    facts: async () => {
+      const value = structuredClone(snapshot.value);
+      await Promise.resolve();
+      whileEvidence.run?.();
+      return value;
+    },
+  };
   const store = new MemoryM4aOrchestrationStore(database, m4aRunPlanner(CONFIG, evidence), {
     hooks,
   });
@@ -145,7 +154,18 @@ function stand(options: { readonly read?: ReadPatch } = {}) {
     evidence,
   };
   const facts = m4aExecutionFacts(factsDeps);
-  return { emulator, clock, store, runs, facts, installation, snapshot, fault, patch };
+  return {
+    emulator,
+    clock,
+    store,
+    runs,
+    facts,
+    installation,
+    snapshot,
+    fault,
+    patch,
+    whileEvidence,
+  };
 }
 type Stand = ReturnType<typeof stand>;
 
@@ -268,14 +288,8 @@ function scopeOf(
   );
 }
 
-/** The run's create step, as an executor runs it through its scope. */
-const create = (scope: M4aSendScope): Promise<M4aDispatchStepOutput> =>
-  scope.dispatch({
-    stepKey: M4A_STEP_KEYS.create,
-    input: { targetAlias: D.targetAlias, slot: M4A_SLOT },
-    stepIndex: 0,
-    attempt: 1,
-  });
+/** The run's send step, as an executor runs it through its scope: the scope takes it from the stored plan. */
+const create = (scope: M4aSendScope): Promise<M4aDispatchStepOutput> => scope.dispatch();
 
 const verifyOf = (n: number, observationId = OTHER_ID): M4aVerifyRequest => ({
   attemptId: m4aIds(n).attempt,
@@ -554,27 +568,44 @@ describe('the facts an M4a step sends on', () => {
     const takenAt = (at: unknown) => {
       t.snapshot.value = { ...snapshotOf(), takenAt: at as number };
     };
-    // The snapshot was taken before the look: the look decides.
-    takenAt(look.observedAt - 1);
+    const requestedAt = (await t.store.getRequest(claim.runId))?.requestedAt;
+    assert.ok(requestedAt !== undefined && requestedAt < look.observedAt);
+    // The snapshot was taken before the look: the look decides; one not usable now is no preimage, and the snapshot does
+    // not stand in for it.
+    takenAt(requestedAt - MIN);
     assert.deepEqual(await preimage(), ofLook);
-    // The snapshot was taken after the look: it supersedes the look, even one that is not usable now.
-    takenAt(look.observedAt + 1);
-    assert.deepEqual(await preimage(), ofSnapshot);
     t.installation.value = { ...installationOf(), accessRevision: D.accessRevision + 1 };
-    assert.deepEqual(await preimage(), ofSnapshot);
-    // At the same time the look decides: one that is not usable now is no preimage, and the snapshot does not stand in.
-    takenAt(look.observedAt);
     assert.equal(await preimage(), null);
     t.installation.value = installationOf();
-    assert.deepEqual(await preimage(), ofLook);
-    // A time that is unknown, not one, or later than now: nothing stands for the slot.
-    for (const at of [undefined, null, Number.NaN, look.observedAt + 0.5, '0', t.clock() + 1]) {
+    // A snapshot of the same ID taken after the request was made is not the one it was planned on.
+    takenAt(requestedAt + 1);
+    assert.equal(await preimage(), null);
+    // A time that is unknown or not one: nothing stands for the slot.
+    for (const at of [undefined, null, Number.NaN, requestedAt - 0.5, '0']) {
       takenAt(at);
       assert.equal(await preimage(), null, String(at));
     }
-    // Looks that disagree on their order: neither one of them nor the snapshot.
-    takenAt(look.observedAt + 1);
-    t.patch.read = (read) => ({ ...read, slotObservationCurrent: false });
+    // The snapshot against every look at the physical slot: it stands only when strictly newer than the latest time a
+    // look was made, whatever order they were recorded in and even when they contradict one another.
+    takenAt(requestedAt);
+    const looks = (latestAt: number, current: boolean) => {
+      t.patch.read = (read) => ({
+        ...read,
+        slotObservation:
+          read.slotObservation === null
+            ? null
+            : { ...read.slotObservation, observedAt: latestAt - 5 },
+        slotObservationCurrent: current,
+        slotLatestObservedAt: latestAt,
+      });
+    };
+    looks(requestedAt - 1, false);
+    assert.deepEqual(await preimage(), ofSnapshot);
+    // Not strictly newer than the latest look (one of the same time, or a newer one recorded before the last): the
+    // looks decide, and contradicted ones give nothing.
+    looks(requestedAt, false);
+    assert.equal(await preimage(), null);
+    looks(requestedAt + 1, false);
     assert.equal(await preimage(), null);
   });
 });
@@ -727,16 +758,6 @@ describe('the send scope of one call of an executor', () => {
     // Another fence: the facts are refused to it, and the step sends nothing.
     const stale = scopeOf(t, { ...claim, fence: claim.fence + 1 }, plan, { records });
     await assert.rejects(create(stale), FenceLostError);
-    // Another step than the registered create or remove, or an input of another shape: nothing runs.
-    for (const run of [
-      { stepKey: M4A_STEP_KEYS.observe, input: { targetAlias: D.targetAlias, slot: M4A_SLOT } },
-      { stepKey: M4A_STEP_KEYS.create, input: { targetAlias: D.targetAlias } },
-    ]) {
-      await assert.rejects(
-        scopeOf(t, claim, plan, { records }).dispatch({ ...run, stepIndex: 0, attempt: 1 }),
-        InvalidDataError,
-      );
-    }
     assert.deepEqual([seen.claims, seen.abandons, seen.records], [0, 0, 0]);
     assert.equal((await t.store.getAttempt(ids.attempt))?.dispatch, null);
     // A claim whose answer is lost is not a refusal, and the scope makes no other transition after it.
@@ -795,6 +816,8 @@ describe('the send scope of one call of an executor', () => {
       };
     const cases: readonly (readonly [string, Change, ReadPatch?])[] = [
       ['target epoch', installed({ targetEpoch: D.targetEpoch + 1 })],
+      // Only the alias of the installation: its lab set still names the plan's target, which is not this one now.
+      ['installation alias', installed({ targetAlias: 'lab-other' })],
       ['access revision', installed({ accessRevision: D.accessRevision + 1 })],
       ['helper', installed({ helperDigest: 'e'.repeat(64) })],
       ['lab set', installed({ labSet: { ...labSet(), revision: D.labSetRevision + 1 } })],
@@ -831,6 +854,128 @@ describe('the send scope of one call of an executor', () => {
     const output = await create(scope);
     assert.equal(output.dispatch, 'sent');
     assert.equal((await t.store.getAttempt(ids.attempt))?.dispatch?.fence, claim.fence);
+  });
+
+  it('reads the installation after the evidence: a change while the evidence is read is what the send decides on', async () => {
+    const t = stand();
+    const { plan, claim, ids } = await reservedRun(t, 28);
+    const once = (change: () => void) => {
+      t.whileEvidence.run = () => {
+        t.whileEvidence.run = null;
+        change();
+      };
+    };
+    // One read: the installation it gives is the one after the evidence was read.
+    once(() => {
+      t.installation.value = { ...installationOf(), hostPin: `SHA256:${'C'.repeat(43)}` };
+    });
+    const read = await t.facts.readReserved(claim, claim.runId);
+    assert.equal(read?.current.hostPin, `SHA256:${'C'.repeat(43)}`);
+    t.installation.value = installationOf();
+    once(() => {
+      t.installation.value = { ...installationOf(), targetEpoch: D.targetEpoch + 1 };
+    });
+    const output = await create(scopeOf(t, claim, plan));
+    assert.deepEqual([output.dispatch, output.result.kind], ['abandoned', 'refused']);
+    assert.equal((await t.store.getAttempt(ids.attempt))?.dispatch?.kind, 'abandoned');
+    assert.equal(t.emulator.mutations().total, 0);
+  });
+
+  it('runs the send step of the stored plan: the caller cannot name another step, place or input', async () => {
+    const t = stand();
+    const { plan, claim, ids } = await reservedRun(t, 29);
+    const scope = scopeOf(t, claim, plan);
+    // What an old caller could ask for: the remove of an apply run, at another place, on another input. None of it is
+    // read: the create of the plan runs, and the reservation is not abandoned.
+    const output = await scope.dispatch({
+      stepKey: M4A_STEP_KEYS.remove,
+      input: { targetAlias: D.targetAlias, slot: M4A_SLOT, rollbackOfAttemptId: OTHER_ID },
+      stepIndex: 7,
+      attempt: 3,
+    } as never);
+    assert.deepEqual([output.dispatch, output.result.kind], ['sent', 'terminal']);
+    assert.equal((await t.store.getAttempt(ids.attempt))?.dispatch?.kind, 'claimed');
+    assert.equal(t.emulator.mutations().creates, 1);
+    // A stored plan without exactly one send step of its direction runs nothing.
+    const u = stand({
+      read: (read) => ({
+        ...read,
+        run: {
+          ...read.run,
+          plan: {
+            ...read.run.plan,
+            steps: read.run.plan.steps.filter((step) => step.key !== M4A_STEP_KEYS.create),
+          },
+        },
+      }),
+    });
+    const other = await reservedRun(u, 29);
+    await assert.rejects(create(scopeOf(u, other.claim, other.plan)), InvalidDataError);
+    assert.equal((await u.store.getAttempt(other.ids.attempt))?.dispatch, null);
+  });
+
+  it('claims nothing and asks the receiver nothing once the call is stopped, and a committed claim stays claimed', async () => {
+    // Aborted before it began: nothing is read, claimed or asked.
+    {
+      const t = stand();
+      const { plan, claim, ids } = await reservedRun(t, 36);
+      const { seen, records } = watched(t);
+      const { asked, receiver } = counted(t);
+      const controller = new AbortController();
+      controller.abort();
+      const scope = scopeOf(t, claim, plan, { records, receiver });
+      await assert.rejects(scope.dispatch({ signal: controller.signal }));
+      assert.deepEqual([seen.claims, seen.abandons, asked.creates], [0, 0, 0]);
+      assert.equal((await t.store.getAttempt(ids.attempt))?.dispatch, null);
+    }
+    // Aborted between the committed claim and the delivery: the receiver is asked nothing, and the attempt stays
+    // claimed with no readable answer (unknown), never abandoned.
+    {
+      const t = stand();
+      const { plan, claim, ids } = await reservedRun(t, 37);
+      const { seen, records } = watched(t);
+      const { asked, receiver } = counted(t);
+      const controller = new AbortController();
+      const stopping: M4aAdaptersDeps['records'] = {
+        ...records,
+        claimDispatch: async (request) => {
+          const answer = await records.claimDispatch(request);
+          controller.abort();
+          return answer;
+        },
+      };
+      const output = await scopeOf(t, claim, plan, { records: stopping, receiver }).dispatch({
+        signal: controller.signal,
+      });
+      assert.deepEqual([output.dispatch, output.result.kind], ['sent', 'unknown']);
+      assert.equal(asked.creates, 0);
+      assert.equal(seen.abandons, 0);
+      const attempt = await t.store.getAttempt(ids.attempt);
+      assert.equal(attempt?.dispatch?.kind, 'claimed');
+      assert.equal(attempt.sendResult?.answer, null);
+      assert.equal(t.emulator.mutations().total, 0);
+    }
+    // Closed while the claim was under way: no send, no abandonment, the claim stays.
+    {
+      const t = stand();
+      const { plan, claim, ids } = await reservedRun(t, 38);
+      const { asked, receiver } = counted(t);
+      const late: { scope: M4aSendScope | null } = { scope: null };
+      const closing: M4aAdaptersDeps['records'] = {
+        claimDispatch: async (request) => {
+          const answer = await t.store.claimDispatch(request);
+          late.scope?.close();
+          return answer;
+        },
+        abandonDispatch: (request) => t.store.abandonDispatch(request),
+        recordSendResult: (request) => t.store.recordSendResult(request),
+      };
+      late.scope = scopeOf(t, claim, plan, { records: closing, receiver });
+      const output = await late.scope.dispatch();
+      assert.equal(output.dispatch, 'claim_unknown');
+      assert.equal(asked.creates, 0);
+      assert.equal((await t.store.getAttempt(ids.attempt))?.dispatch?.kind, 'claimed');
+    }
   });
 });
 
@@ -909,8 +1054,16 @@ describe('the trusted source of an M4a observation', () => {
       ['target alias', installed({ targetAlias: 'lab-other' })],
       ['target epoch', installed({ targetEpoch: D.targetEpoch + 1 })],
       ['host pin', installed({ hostPin: `SHA256:${'B'.repeat(43)}` })],
-      ['access revision', installed({ accessRevision: D.accessRevision + 1 })],
-      ['destination revision', installed({ destinationRevision: D.destinationRevision + 1 })],
+      // Changed while the planning evidence was read: the installation is read after it, last before the look.
+      [
+        'host pin while the evidence is read',
+        (t) => {
+          t.whileEvidence.run = () => {
+            t.whileEvidence.run = null;
+            t.installation.value = { ...installationOf(), hostPin: `SHA256:${'B'.repeat(43)}` };
+          };
+        },
+      ],
       ['helper', installed({ helperDigest: 'e'.repeat(64) })],
       [
         'envelope',
@@ -947,6 +1100,59 @@ describe('the trusted source of an M4a observation', () => {
     t.emulator.clock.advance(SEC);
     t.installation.value = { ...installationOf(), admissionGeneration: D.admissionGeneration + 1 };
     recordedOf(await adaptersOf(t).verifyAndRecord(claim, verifyOf(24)));
+  });
+
+  it('writes nothing when the installation changed while the receiver was asked', async () => {
+    const changes: readonly (readonly [string, Partial<M4aInstallation>])[] = [
+      ['host pin', { hostPin: `SHA256:${'B'.repeat(43)}` }],
+      ['target alias', { targetAlias: 'lab-other' }],
+      ['target epoch', { targetEpoch: D.targetEpoch + 1 }],
+      ['helper', { helperDigest: 'e'.repeat(64) }],
+      ['access revision', { accessRevision: D.accessRevision + 1 }],
+      ['destination revision', { destinationRevision: D.destinationRevision + 1 }],
+    ];
+    for (const [label, change] of changes) {
+      const t = stand();
+      const { plan, claim, ids } = await reservedRun(t, 39);
+      assert.equal((await create(scopeOf(t, claim, plan))).dispatch, 'sent', label);
+      t.emulator.clock.advance(SEC);
+      const changing: M4aReceiverPort = {
+        ...t.emulator.port,
+        observe: async (request) => {
+          const answer = await t.emulator.port.observe(request);
+          t.installation.value = { ...installationOf(), ...change };
+          return answer;
+        },
+      };
+      const answer = await adaptersOf(t, { receiver: changing }).verifyAndRecord(
+        claim,
+        verifyOf(39),
+      );
+      assert.deepEqual(answer, { kind: 'not_current' }, label);
+      assert.deepEqual(await t.store.listObservations(ids.run), [], label);
+    }
+  });
+
+  it('looks with the access current now after a rotation, records it, and the success is settled on that look', async () => {
+    const t = stand();
+    const { plan, claim, ids } = await reservedRun(t, 40);
+    const scope = scopeOf(t, claim, plan);
+    const output = await create(scope);
+    assert.equal(output.result.kind, 'terminal');
+    // The access and the destination rotate between the receiver's terminal answer and the look.
+    const rotated = {
+      accessRevision: D.accessRevision + 1,
+      destinationRevision: D.destinationRevision + 1,
+    };
+    t.emulator.setAccess(rotated);
+    t.installation.value = { ...installationOf(), ...rotated };
+    const settled = await verifiedSuccess(t, claim, scope, output, 40);
+    assert.equal(settled.run.state, 'succeeded');
+    const [look] = await t.store.listObservations(ids.run);
+    assert.deepEqual(
+      [look?.accessRevision, look?.destinationRevision, look?.slot],
+      [rotated.accessRevision, rotated.destinationRevision, 'present_owned'],
+    );
   });
 
   it('takes no finding from a checkpoint, and an attempt the receiver never saw stays not proven', async () => {
@@ -990,7 +1196,7 @@ describe('the trusted source of an M4a observation', () => {
     assert.deepEqual([look.slot, look.noLateWriter], ['absent', 'not_proven']);
   });
 
-  it('looks once per observation ID: after its answer, after a lost answer, in another adapter, and for concurrent calls', async () => {
+  it('answers with the stored record of an observation ID: after its answer, after a lost answer, in another adapter', async () => {
     const t = stand();
     const { plan, claim, ids } = await reservedRun(t, 22);
     assert.equal((await create(scopeOf(t, claim, plan))).dispatch, 'sent');
@@ -1016,42 +1222,81 @@ describe('the trusted source of an M4a observation', () => {
     assert.equal(asked.observes, 2);
     recordedOf(await adapters.verifyAndRecord(claim, verifyOf(22, lostId)));
     assert.equal(asked.observes, 2);
-    // The write did not commit: the failure is passed on, and the next call writes the same sealed look (its time
-    // too), without asking the receiver again.
-    const unconfirmedId = m4aIds(22).key;
-    t.emulator.clock.advance(SEC);
-    const askedAt = t.clock();
-    t.fault.operation = 'recordHeldObservation';
-    t.fault.phase = 'before';
-    await assert.rejects(
-      adapters.verifyAndRecord(claim, verifyOf(22, unconfirmedId)),
-      M4aCommitUnknownError,
-    );
-    t.emulator.clock.advance(SEC);
-    const rewritten = recordedOf(
-      await adapters.verifyAndRecord(claim, verifyOf(22, unconfirmedId)),
-    );
-    assert.equal(rewritten.observedAt, askedAt);
-    assert.equal(asked.observes, 3);
-    // Two calls at once for one ID: one look, one record, the same answer for both.
-    const concurrentId = m4aIds(22).run;
-    const [a, b] = await Promise.all([
-      adapters.verifyAndRecord(claim, verifyOf(22, concurrentId)),
-      adapters.verifyAndRecord(claim, verifyOf(22, concurrentId)),
-    ]);
-    assert.deepEqual(recordedOf(a), recordedOf(b));
-    assert.equal(asked.observes, 4);
-    assert.equal((await t.store.listObservations(ids.run)).length, 4);
     // The same ID for another verification is a conflict, and nothing is asked for it.
     await assert.rejects(
       adapters.verifyAndRecord(claim, { ...verifyOf(22), purpose: 'verify_rollback' }),
       StateConflictError,
     );
     await assert.rejects(
-      adapters.verifyAndRecord(claim, { ...verifyOf(22, concurrentId), attemptId: OTHER_ID }),
+      adapters.verifyAndRecord(claim, { ...verifyOf(22, lostId), attemptId: OTHER_ID }),
       StateConflictError,
     );
-    assert.equal(asked.observes, 4);
+    assert.equal(asked.observes, 2);
+    assert.equal((await t.store.listObservations(ids.run)).length, 2);
+  });
+
+  it('makes a new honest look after a write that did not commit, under the hold of whoever asks then', async () => {
+    const t = stand();
+    const { plan, claim, ids } = await reservedRun(t, 41);
+    assert.equal((await create(scopeOf(t, claim, plan))).dispatch, 'sent');
+    const { asked, receiver } = counted(t);
+    // One composition for every call: nothing of a failed call is kept in it for a later one.
+    const adapters = adaptersOf(t, { receiver });
+    t.emulator.clock.advance(SEC);
+    const firstAsk = t.clock();
+    // The write did not commit: nothing is stored under the ID, so the failure is passed on and nothing is kept.
+    t.fault.operation = 'recordHeldObservation';
+    t.fault.phase = 'before';
+    await assert.rejects(adapters.verifyAndRecord(claim, verifyOf(41)), M4aCommitUnknownError);
+    assert.equal(asked.observes, 1);
+    assert.deepEqual(await t.store.listObservations(ids.run), []);
+    // Meanwhile the lease runs out and another worker takes the run over. Its call with the same ID asks the receiver
+    // again and records that look, dated at its own ask, under its own fence: the earlier answer is never written.
+    t.emulator.clock.advance(LEASE);
+    const got = await t.store.claimNextM4a({ workerId: 'm4a-worker-b', leaseMs: LEASE });
+    assert.equal(got?.kind, 'claimed');
+    const taken = got.claimed.claim;
+    assert.ok(taken.fence > claim.fence);
+    assert.equal((await t.runs.acquireLocks(taken, { now: t.clock(), ttlMs: LEASE })).ok, true);
+    const secondAsk = t.clock();
+    const look = recordedOf(await adapters.verifyAndRecord(taken, verifyOf(41)));
+    assert.equal(asked.observes, 2);
+    assert.ok(secondAsk > firstAsk);
+    assert.equal(look.observedAt, secondAsk);
+    // The holder that lost the run writes nothing: the one stored record is the answer of the ID.
+    const again = await adapters.verifyAndRecord(claim, verifyOf(41));
+    assert.deepEqual(again, { kind: 'recorded', observation: look, replayed: true });
+    assert.equal(asked.observes, 2);
+    assert.deepEqual(await t.store.listObservations(ids.run), [look]);
+  });
+
+  it('lets looks of one ID run at once: each asks the receiver, at most one is stored, and both answer with it', async () => {
+    const t = stand();
+    const { plan, claim, ids } = await reservedRun(t, 42);
+    assert.equal((await create(scopeOf(t, claim, plan))).dispatch, 'sent');
+    const gate: { open: () => void; looking: number } = { open: () => undefined, looking: 0 };
+    const opened = new Promise<void>((resolve) => {
+      gate.open = resolve;
+    });
+    const held: M4aReceiverPort = {
+      ...t.emulator.port,
+      observe: async (request) => {
+        gate.looking += 1;
+        await opened;
+        return t.emulator.port.observe(request);
+      },
+    };
+    t.emulator.clock.advance(SEC);
+    const a = adaptersOf(t, { receiver: held }).verifyAndRecord(claim, verifyOf(42));
+    await until(() => gate.looking === 1, 'the first look was never asked for');
+    // The second is asked for later, so the two looks differ in their time.
+    t.emulator.clock.advance(SEC);
+    const b = adaptersOf(t, { receiver: held }).verifyAndRecord(claim, verifyOf(42));
+    await until(() => gate.looking === 2, 'the second look was never asked for');
+    gate.open();
+    const [first, second] = await Promise.all([a, b]);
+    assert.deepEqual(recordedOf(first), recordedOf(second));
+    assert.deepEqual(await t.store.listObservations(ids.run), [recordedOf(first)]);
   });
 
   it('refuses an observation ID of another run before it looks', async () => {

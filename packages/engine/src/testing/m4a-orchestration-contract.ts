@@ -1542,6 +1542,7 @@ export function runM4aOrchestrationContract(
           assert.equal(before.attempt, null);
           assert.equal(before.slotObservation, null);
           assert.equal(before.slotObservationCurrent, true);
+          assert.equal(before.slotLatestObservedAt, null);
           await t.store.reserveForExecution({ claim, actor: OWNER });
           t.clock.time = T0 + 3 * MIN + 1;
           const reserved = await t.store.readExecution({ claim });
@@ -1620,6 +1621,9 @@ export function runM4aOrchestrationContract(
             const read = await t.store.readExecution({ claim });
             assert.deepEqual(read.slotObservation, late.record, label);
             assert.equal(read.slotObservationCurrent, false, label);
+            // The latest time a look was made, not the time of the look recorded last.
+            assert.equal(first.slotLatestObservedAt, at, label);
+            assert.equal(read.slotLatestObservedAt, at, label);
           });
         }
       });

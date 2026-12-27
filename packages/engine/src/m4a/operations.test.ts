@@ -139,6 +139,7 @@ function unitWith(
     lastSlotSeq: unused,
     observationAt: unused,
     newerObservation: () => Promise.resolve(false),
+    latestObservedAt: () => Promise.resolve(null),
     evidence: unused,
     evidenceUsed: unused,
     resolutionTaken: unused,

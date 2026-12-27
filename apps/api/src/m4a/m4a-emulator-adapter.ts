@@ -7,24 +7,29 @@
 //
 // What an observation says about a late writer and the ledger (`noLateWriter`, `ledger`) comes only from here: from the
 // live answer of the receiver, never from a step output read back from a checkpoint, a client or another caller. There
-// is no entry that saves an observation a caller gives. Before the receiver is asked, the installation as the control
-// plane holds it now (alias, epoch, host pin, access and destination revisions, helper) and the envelope hash computed
-// again must be the binding's: a look under a pin that is no longer trusted is not asked for, and nothing is recorded.
-// The time of the observation is read before the receiver is asked (a delayed answer does not look fresher than it is);
-// the record is bound to the run of the claim, the attempt and envelope of its binding, the installation and revisions
-// the look was made with, and its purpose; the seal carries the envelope hash, which the writer checks under its lock.
+// is no entry that saves an observation a caller gives.
 //
-// One observation ID, one look: the caller names it. Before anything is asked the record of that ID is read, of any
-// run: one of this run, attempt and purpose is the answer (a replay), any other is a conflict. Concurrent calls for one
-// ID share one look. After an answer of the store that was lost the very same sealed observation is written again,
-// never looked at and dated anew. The claim is copied when a call comes in, before anything is awaited. Only the
-// allowlist of `m4a-trusted-sources.test.ts` may name this factory or the issuer of the seal.
+// The installation is read last before the receiver is asked, after every other await, and again after it answered:
+// its identity (alias, epoch, host pin, helper) and the envelope hash computed again must be the binding's, and its
+// access and destination revisions are the ones current now (ADR 0057: evidence uses the access that is current, not
+// the admission's). They are what the look is made with and what is recorded; an installation that changed while the
+// receiver was asked makes the look `not_current`, and nothing is written.
+//
+// One observation ID names at most one stored record (the store enforces it). Before anything is asked the record of
+// that ID is read, of any run: one of this run, attempt and purpose is the answer (a replay), any other is a conflict.
+// Otherwise a fresh look is made, dated at its own ask time, and written under the hold it was made under. After a
+// write that fails (its answer lost, the hold gone, or a look made at the same time written first) the record is read
+// back by its ID the same way, or the failure is passed on: nothing sealed is kept for a later call, so no earlier
+// answer is ever written later or under another fence. The store's own check of the envelope hash against the request
+// under its lock refuses a look whose binding changed while the receiver was asked. A later call with the same ID makes
+// a new honest look of its own (a new look is not a re-dating). The claim and the request are copied when a call comes
+// in, before anything is awaited. Only the allowlist of `m4a-trusted-sources.test.ts` may name this factory or the
+// issuer of the seal.
 
 import { M4A_SLOT, type M4aObservationView } from '@swellwright/contracts';
 import {
   InvalidDataError,
   StateConflictError,
-  canonicalJson,
   type Claim,
   type M4aObservationRecord,
   type M4aOrchestrationStore,
@@ -32,10 +37,7 @@ import {
   type NewM4aObservation,
   type StepContext,
 } from '@swellwright/engine';
-import {
-  m4aIssueObservation,
-  type M4aSealedObservation,
-} from '@swellwright/engine/m4a-observation-issuer';
+import { m4aIssueObservation } from '@swellwright/engine/m4a-observation-issuer';
 import {
   M4aIdSchema,
   m4aObserveStep,
@@ -46,7 +48,11 @@ import {
   type M4aStepPorts,
 } from '@swellwright/steps';
 
-import { m4aLookIsCurrent, type M4aExecutionFacts } from './m4a-execution-facts.js';
+import {
+  m4aLookIsCurrent,
+  m4aSameLookInstallation,
+  type M4aExecutionFacts,
+} from './m4a-execution-facts.js';
 
 export type M4aVerifyPurpose = 'verify_apply' | 'verify_rollback';
 
@@ -68,7 +74,7 @@ export interface M4aVerifyRequest {
 }
 
 export type M4aVerification =
-  /** The observation is recorded (`replayed`: it was already, exactly so). */
+  /** The observation is recorded (`replayed`: it was already, under this ID). */
   | {
       readonly kind: 'recorded';
       readonly observation: M4aObservationRecord;
@@ -77,8 +83,8 @@ export type M4aVerification =
   /** The receiver gave no finding this call (refused, unknown, or about something else): nothing was written. */
   | { readonly kind: 'not_observed'; readonly result: M4aObserveResult }
   /**
-   * The installation or the envelope is no longer the one of the binding (another alias, epoch, host pin, revision,
-   * helper, or a binding that changed): the receiver was not asked, and nothing was written.
+   * The installation or the envelope is not the binding's (another alias, epoch, host pin, helper, or a binding that
+   * changed), or the installation changed while the receiver was asked: nothing was written.
    */
   | { readonly kind: 'not_current' };
 
@@ -110,95 +116,74 @@ function factsOnly(facts: M4aSenderFacts): M4aSenderPort {
   };
 }
 
-/** The recorded fields of a sealed observation: everything but the seal and the envelope it was made for. */
-function recordFieldsOf(sealed: M4aSealedObservation): NewM4aObservation {
-  return Object.fromEntries(
-    Object.entries(sealed).filter(([key]) => key !== 'seal' && key !== 'envelopeHash'),
-  ) as unknown as NewM4aObservation;
-}
-
-const same = (a: NewM4aObservation, b: M4aObservationRecord): boolean =>
-  canonicalJson({ ...a, eventSeq: 0, slotSeq: 0 }) ===
-  canonicalJson({ ...b, eventSeq: 0, slotSeq: 0 });
-
-/** Whose observation an ID is: the run, the attempt and the purpose. */
-interface Owner {
-  readonly runId: string;
-  readonly attemptId: string | null;
-  readonly purpose: string;
-}
-
-const sameOwner = (a: Owner, b: Owner): boolean =>
-  a.runId === b.runId && a.attemptId === b.attemptId && a.purpose === b.purpose;
-
 const conflict = (): StateConflictError =>
   new StateConflictError('The observation ID is used for another observation.');
 
 export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmulatorAdapter {
   // Bound once: what the caller does to its object of dependencies afterwards changes nothing here.
   const { receiver, facts: source, store, clock } = deps;
-  // The observations this process sealed and has not seen recorded yet, by their ID: after a lost answer the same one is
-  // written again, never a new look.
-  const unconfirmed = new Map<string, M4aSealedObservation>();
-  // The call under way for each ID, with its owner and hold: a concurrent call of the same shares its one look.
-  const inFlight = new Map<
-    string,
-    { readonly owner: Owner; readonly hold: string; readonly call: Promise<M4aVerification> }
-  >();
 
-  const record = async (claim: Claim, sealed: M4aSealedObservation): Promise<M4aVerification> => {
-    unconfirmed.set(sealed.observationId, sealed);
+  /**
+   * What is stored under the ID of the request, of any run: one of this run, attempt and purpose is the answer (a
+   * replay), any other is a conflict; `null` when nothing is.
+   */
+  const storedFor = async (
+    claim: Claim,
+    request: M4aVerifyRequest,
+  ): Promise<M4aVerification | null> => {
+    const stored = await store.getObservation(request.observationId);
+    if (stored === null) {
+      return null;
+    }
+    if (
+      stored.runId !== claim.runId ||
+      stored.attemptId !== request.attemptId ||
+      stored.purpose !== request.purpose
+    ) {
+      throw conflict();
+    }
+    return { kind: 'recorded', observation: stored, replayed: true };
+  };
+
+  /**
+   * Writes one fresh look under the hold it was made under. When the write fails, whatever the failure, the record of
+   * the ID is read back: a stored one of this run, attempt and purpose is the answer (a lost answer, or a look made at
+   * the same time that was written first), and otherwise the failure is passed on. Nothing is kept for a later call.
+   */
+  const record = async (
+    claim: Claim,
+    request: M4aVerifyRequest,
+    observation: NewM4aObservation,
+    envelopeHash: string,
+  ): Promise<M4aVerification> => {
     let written: Awaited<ReturnType<typeof store.recordHeldObservation>>;
     try {
-      written = await store.recordHeldObservation({ claim, observation: sealed });
+      written = await store.recordHeldObservation({
+        claim,
+        observation: m4aIssueObservation({ ...observation, envelopeHash }),
+      });
     } catch (error) {
-      if (error instanceof InvalidDataError || error instanceof StateConflictError) {
-        // A definite refusal of the store: nothing was written, and this observation will never be.
-        unconfirmed.delete(sealed.observationId);
-        throw error;
-      }
-      // The answer is lost or the hold is gone: the record is read back by its ID, never made again.
-      const found = await store.getObservation(sealed.observationId);
+      const found = await storedFor(claim, request);
       if (found === null) {
-        // Kept: the next call for this ID writes exactly this sealed observation again.
         throw error;
       }
-      unconfirmed.delete(sealed.observationId);
-      if (!same(recordFieldsOf(sealed), found)) {
-        throw conflict();
-      }
-      return { kind: 'recorded', observation: found, replayed: true };
+      return found;
     }
-    unconfirmed.delete(sealed.observationId);
     return { kind: 'recorded', observation: written.record, replayed: written.replayed };
   };
 
   const verify = async (claim: Claim, request: M4aVerifyRequest): Promise<M4aVerification> => {
-    const owner: Owner = {
-      runId: claim.runId,
-      attemptId: request.attemptId,
-      purpose: request.purpose,
-    };
-    const pending = unconfirmed.get(request.observationId);
-    if (pending !== undefined) {
-      if (!sameOwner(pending, owner)) {
-        throw conflict();
-      }
-      return record(claim, pending);
-    }
-    // The record of this ID, of any run, before anything is asked: one look per ID, whichever adapter made it.
-    const stored = await store.getObservation(request.observationId);
+    // The record of this ID, of any run, before anything is asked.
+    const stored = await storedFor(claim, request);
     if (stored !== null) {
-      if (!sameOwner(stored, owner)) {
-        throw conflict();
-      }
-      return { kind: 'recorded', observation: stored, replayed: true };
+      return stored;
     }
     const installed = await source.readInstalled(claim, claim.runId);
-    if (installed === null) {
+    const facts = installed?.facts ?? null;
+    if (installed === null || facts === null) {
       return notObserved({ kind: 'unknown' });
     }
-    const { facts } = installed;
+    const { installation } = installed;
     const { plan, current } = facts;
     if (
       plan.binding.runId !== claim.runId ||
@@ -207,8 +192,8 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
     ) {
       throw new InvalidDataError('The verification is not of the attempt reserved for the run.');
     }
-    if (!m4aLookIsCurrent(installed)) {
-      // The pin, a revision, the helper, the installation or the envelope is not the binding's now: nothing is asked.
+    if (!m4aLookIsCurrent(facts, installation)) {
+      // The identity of the installation or the envelope is not the binding's now: nothing is asked.
       return { kind: 'not_current' };
     }
     // Dated when it was asked for, before the receiver is: the receiver read the slot at some time after it.
@@ -237,9 +222,14 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
     if (!matches(view, request, askedAt, plan.targetAlias, current, finding)) {
       return notObserved({ kind: 'unknown' });
     }
+    // Read again after the answer: an installation that changed meanwhile is not the one the look was made with.
+    if (!m4aSameLookInstallation(installation, await source.installation())) {
+      return { kind: 'not_current' };
+    }
     return record(
       claim,
-      m4aIssueObservation({
+      request,
+      {
         observationId: request.observationId,
         runId: claim.runId,
         attemptId: request.attemptId,
@@ -247,6 +237,7 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
         observedAt: askedAt,
         targetAlias: plan.targetAlias,
         targetEpoch: finding.targetEpoch,
+        // The revisions current now, that the look was made with.
         accessRevision: current.accessRevision,
         destinationRevision: current.destinationRevision,
         slot: finding.slot,
@@ -255,9 +246,9 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
         // From the live answer of the receiver to this call, and from nowhere else.
         noLateWriter: finding.noLateWriter,
         ledger: finding.ledger,
-        // The envelope the look was made for, computed again and equal to the binding's: checked under the writer's lock.
-        envelopeHash: current.envelopeHash,
-      }),
+      },
+      // The envelope the look was made for, computed again and equal to the binding's: checked under the writer's lock.
+      current.envelopeHash,
     );
   };
 
@@ -285,34 +276,7 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
           new InvalidDataError('A verification names its attempt, its purpose and its own ID.'),
         );
       }
-      const owner: Owner = {
-        runId: claim.runId,
-        attemptId: request.attemptId,
-        purpose: request.purpose,
-      };
-      const hold = canonicalJson(claim);
-      const running = inFlight.get(request.observationId);
-      if (running !== undefined) {
-        if (!sameOwner(running.owner, owner)) {
-          return Promise.reject(conflict());
-        }
-        if (running.hold === hold) {
-          // The same look for the same hold is under way: this call shares it.
-          return running.call;
-        }
-      }
-      // Another hold of the same verification waits for the call under way, then reads what it left.
-      const before = running?.call.catch(() => undefined) ?? Promise.resolve(undefined);
-      const call = before.then(() => verify(claim, request));
-      const entry = { owner, hold, call };
-      inFlight.set(request.observationId, entry);
-      const done = (): void => {
-        if (inFlight.get(request.observationId) === entry) {
-          inFlight.delete(request.observationId);
-        }
-      };
-      void call.then(done, done);
-      return call;
+      return verify(claim, request);
     },
   });
 }
