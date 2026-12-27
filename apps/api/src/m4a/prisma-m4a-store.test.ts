@@ -37,7 +37,7 @@ import {
 import { AuditService } from '../audit/audit.service.js';
 import { RUN_LOCK_NAMESPACE } from '../engine/prisma-run-store.js';
 import { createApiFixture, databaseUrl } from '../test-support.js';
-import { PrismaM4aStore } from './m4a-test-support.js';
+import { PrismaM4aStore } from './m4a-records.test.support.js';
 import type { PrismaM4aAuditor } from './prisma-m4a-store.js';
 
 const skip = databaseUrl === undefined ? 'no PostgreSQL test database is configured' : false;

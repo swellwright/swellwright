@@ -54,10 +54,8 @@ COPY --from=manifests /manifests ./
 COPY pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
 RUN pnpm install --frozen-lockfile --ignore-scripts
 COPY . .
-# The tests are not shipped, and neither is what only the tests use: the M4a records' writers apart from the run
-# (`apps/api/src/m4a/m4a-test-support.ts`, ADR 0057). `apps/api/src/deployment.test.ts` holds this to the list.
 RUN pnpm run build \
- && find apps packages -path '*/dist/*' \( -name '*.test.*' -o -name 'm4a-test-support.*' \) -delete \
+ && find apps packages -path '*/dist/*' -name '*.test.*' -delete \
  && find artifacts -type d -name test -prune -exec rm -rf '{}' +
 
 # The packages the server needs at run time (the console is already built, its framework is not needed).

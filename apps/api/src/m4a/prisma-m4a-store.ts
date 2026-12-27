@@ -1,6 +1,6 @@
 // The M4a records over PostgreSQL (ADR 0057): the rules of the engine's `M4aUnit` operations over one transaction, held
 // to the same suite as the store in memory (`runM4aStoreContract`, through the tests' record-only store of
-// `m4a-test-support.ts`). The product reaches only `PrismaM4aRecords` (reads, the send's own commits, observations) and
+// `m4a-records.test.support.ts`). The product reaches only `PrismaM4aRecords` (reads, the send's own commits, observations) and
 // the orchestration over it. What the database holds by itself, whoever writes, is in the migrations
 // `20261227000000_m4a_records` and `20261228000000_m4a_send_results`: append-only tables (SELECT and INSERT for the
 // runtime, triggers against UPDATE, DELETE and TRUNCATE), the chain of guards per `(target_epoch, slot)`, the deferred
@@ -917,7 +917,7 @@ const isUniqueViolation = (error: unknown): boolean =>
  * The M4a records over PostgreSQL as the product may reach them (slice 4a): the reads, the send's own commits (the claim,
  * the abandonment, the winner's send result) and the observations. None of them moves a run or its guard, so none is a
  * way around the orchestration (`PrismaM4aOrchestrationStore`). The record-only writers of PR 3 that would leave the run
- * behind are not here: they are only the tests' (`m4a-test-support.ts`).
+ * behind are not here: they are only the tests' (`m4a-records.test.support.ts`).
  */
 export class PrismaM4aRecords implements M4aExecutionRecords {
   /**

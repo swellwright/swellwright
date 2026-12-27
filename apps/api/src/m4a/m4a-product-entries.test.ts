@@ -64,7 +64,7 @@ async function productImports(): Promise<{ readonly scanned: number; readonly im
         entry.name.endsWith('.js') &&
         !entry.name.endsWith('.test.js') &&
         entry.name !== 'test-support.js' &&
-        entry.name !== 'm4a-test-support.js'
+        entry.name !== 'm4a-records.test.support.js'
       ) {
         scanned += 1;
         imports.push(...importsOf(`${path}${entry.name}`, await readFile(child, 'utf8')));
@@ -100,7 +100,7 @@ const ORCHESTRATION_MODULE = 'm4a/prisma-m4a-orchestration.js';
 function violations(imports: readonly Import[]): string[] {
   const found: string[] = [];
   for (const { file, names, specifier } of imports) {
-    if (/(?:^|\/)m4a-test-support(?:\.js)?$/u.test(specifier)) {
+    if (/(?:^|\/)m4a-records\.test\.support(?:\.js)?$/u.test(specifier)) {
       found.push(`${file} imports the record-only writers`);
     }
     if (
@@ -149,8 +149,8 @@ describe('what the product reaches of M4a', () => {
   it('sees each way of reaching too far, and not a comment or an allowed import', () => {
     const of = (file: string, text: string) => violations(importsOf(file, text));
     for (const [file, text] of [
-      ['runs/x.js', "import { PrismaM4aStore } from '../m4a/m4a-test-support.js';"],
-      ['runs/x.js', "const m = await import('../m4a/m4a-test-support.js');"],
+      ['runs/x.js', "import { PrismaM4aStore } from '../m4a/m4a-records.test.support.js';"],
+      ['runs/x.js', "const m = await import('../m4a/m4a-records.test.support.js');"],
       ['runs/x.js', "import { m4aAuthorityFor } from '@swellwright/engine/testing';"],
       [
         'runs/x.js',
@@ -191,7 +191,7 @@ describe('what the product reaches of M4a', () => {
         'm4a/m4a-authority.js',
         "import { m4aIssueAuthority } from '@swellwright/engine/m4a-authority-issuer';",
       ],
-      ['runs/x.js', '// only the tests (`m4a-test-support.ts`) have them'],
+      ['runs/x.js', '// only the tests (`m4a-records.test.support.ts`) have them'],
       [
         'runs/x.js',
         "/* import { m4aIssueAuthority } from '@swellwright/engine/m4a-authority-issuer'; */",

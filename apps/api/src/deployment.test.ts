@@ -133,11 +133,11 @@ describe('the container image', () => {
     );
     const removed = (file: string): boolean => patterns.some((pattern) => pattern.test(file));
     // The record-only writers exist, and every file the compiler makes of them is removed with the tests.
-    assert.ok(existsSync(join(root, 'apps/api/src/m4a/m4a-test-support.ts')));
+    assert.ok(existsSync(join(root, 'apps/api/src/m4a/m4a-records.test.support.ts')));
     for (const file of [
-      'm4a-test-support.js',
-      'm4a-test-support.d.ts',
-      'm4a-test-support.js.map',
+      'm4a-records.test.support.js',
+      'm4a-records.test.support.d.ts',
+      'm4a-records.test.support.js.map',
       'prisma-m4a-store.test.js',
     ]) {
       assert.equal(removed(file), true, `${file} is not in the image`);
