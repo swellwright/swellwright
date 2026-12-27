@@ -22,6 +22,8 @@ import {
   m4aDecide,
   m4aAuthorityContext,
   m4aOneTime,
+  m4aReadExecution,
+  m4aRecordHeldObservation,
   m4aRequestRun,
   m4aReserveForExecution,
   m4aSettle,
@@ -31,6 +33,9 @@ import {
   type M4aClaimResult,
   type M4aDecideInput,
   type M4aDecideWrite,
+  type M4aExecutionRead,
+  type M4aExecutionReadInput,
+  type M4aHeldObservationInput,
   type M4aOrchestrationStore,
   type M4aReservation,
   type M4aReserveInput,
@@ -438,6 +443,8 @@ export class MemoryM4aStore implements M4aStore {
         ),
       lastSlotSeq: (targetEpoch, slot) =>
         Promise.resolve(Math.max(0, ...ofSlot(targetEpoch, slot).map((o) => o.slotSeq))),
+      observationAt: (targetEpoch, slot, slotSeq) =>
+        read(ofSlot(targetEpoch, slot).find((o) => o.slotSeq === slotSeq)),
       newerObservation: (observation, slot) =>
         Promise.resolve(
           ofSlot(observation.targetEpoch, slot).some(
@@ -446,6 +453,10 @@ export class MemoryM4aStore implements M4aStore {
               (o.slotSeq > observation.slotSeq || o.observedAt >= observation.observedAt),
           ),
         ),
+      latestObservedAt: (targetEpoch, slot) => {
+        const times = ofSlot(targetEpoch, slot).map((o) => o.observedAt);
+        return Promise.resolve(times.length === 0 ? null : Math.max(...times));
+      },
       evidence: (id) => read(s.evidence.get(id)),
       evidenceUsed: (id) =>
         Promise.resolve([...s.attempts.values()].some((a) => a.resolution?.evidenceId === id)),
@@ -626,6 +637,12 @@ export class MemoryM4aStore implements M4aStore {
 
   recordObservation(given: NewM4aObservation): Promise<M4aWrite<M4aObservationRecord>> {
     const input = m4aSnapshot(given);
+    // Over the database of the product, an observation is written only through `recordHeldObservation`: sealed by the
+    // trusted receiver adapter and under a live hold, never with the findings a caller gives (slice 4b).
+    const refused = this.refusedOrchestrated('recordObservation', input.runId);
+    if (refused !== null) {
+      return refused;
+    }
     return this.write(
       'recordObservation',
       { runId: input.runId, attemptId: input.attemptId },
@@ -715,6 +732,14 @@ export class MemoryM4aStore implements M4aStore {
       [...this.state.observations.values()]
         .filter((o) => o.runId === runId)
         .sort((a, b) => a.eventSeq - b.eventSeq),
+    );
+  }
+
+  getObservation(observationId: string): Promise<M4aObservationRecord | null> {
+    return this.lookup(
+      observationId,
+      'The observation ID',
+      () => this.state.observations.get(observationId) ?? null,
     );
   }
 
@@ -936,6 +961,26 @@ export class MemoryM4aOrchestrationStore extends MemoryM4aStore implements M4aOr
       { runId: input.runId, attemptId: this.attemptOf(input.runId) },
       m4aAuthorityContext(input.authority),
       (u) => m4aCancel(u, input),
+    );
+  }
+
+  readExecution(given: M4aExecutionReadInput): Promise<M4aExecutionRead> {
+    const input = m4aSnapshot(given);
+    return this.orchestrate(
+      'readExecution',
+      { runId: input.claim.runId, attemptId: this.attemptOf(input.claim.runId) },
+      null,
+      (u) => m4aReadExecution(u, input),
+    );
+  }
+
+  recordHeldObservation(given: M4aHeldObservationInput): Promise<M4aWrite<M4aObservationRecord>> {
+    const input = m4aSnapshot(given);
+    return this.orchestrate(
+      'recordHeldObservation',
+      { runId: input.claim.runId, attemptId: this.attemptOf(input.claim.runId) },
+      null,
+      (u) => m4aRecordHeldObservation(u, input),
     );
   }
 }

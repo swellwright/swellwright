@@ -32,7 +32,6 @@ import {
   StoreError,
   m4aAssertId,
   m4aGuardedWrite,
-  m4aRecordObservation,
   m4aRecordSendResult,
   m4aSnapshot,
   m4aStageDispatch,
@@ -59,8 +58,6 @@ import {
   type M4aSlotHead,
   type M4aStoreHooks,
   type M4aUnit,
-  type M4aWrite,
-  type NewM4aObservation,
   type NewM4aSendResult,
 } from '@swellwright/engine';
 import {
@@ -540,6 +537,10 @@ export function prismaM4aUnit(tx: Tx, audit: PrismaM4aAuditor, clock: M4aClock):
       });
       return last._max.slotSeq ?? 0;
     },
+    async observationAt(targetEpoch, slot, slotSeq) {
+      const row = await tx.m4aObservation.findFirst({ where: { targetEpoch, slot, slotSeq } });
+      return row === null ? null : toObservation(row);
+    },
     async newerObservation(observation, slot) {
       // Any other look at the physical slot recorded after it (its place, numbered under the slot lock) or made no
       // earlier than it (a late record of an older look does not become the latest one).
@@ -556,6 +557,13 @@ export function prismaM4aUnit(tx: Tx, audit: PrismaM4aAuditor, clock: M4aClock):
         select: { observationId: true },
       });
       return newer !== null;
+    },
+    async latestObservedAt(targetEpoch, slot) {
+      const latest = await tx.m4aObservation.aggregate({
+        where: { targetEpoch, slot },
+        _max: { observedAt: true },
+      });
+      return latest._max.observedAt === null ? null : latest._max.observedAt.getTime();
     },
     async resolutionTaken(resolutionId) {
       return (
@@ -914,10 +922,11 @@ const isUniqueViolation = (error: unknown): boolean =>
   error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
 
 /**
- * The M4a records over PostgreSQL as the product may reach them (slice 4a): the reads, the send's own commits (the claim,
- * the abandonment, the winner's send result) and the observations. None of them moves a run or its guard, so none is a
- * way around the orchestration (`PrismaM4aOrchestrationStore`). The record-only writers of PR 3 that would leave the run
- * behind are not here: they are only the tests' (`m4a-records.test.support.ts`).
+ * The M4a records over PostgreSQL as the product may reach them (slice 4a): the reads and the send's own commits (the
+ * claim, the abandonment, the winner's send result). None of them moves a run or its guard, so none is a way around the
+ * orchestration (`PrismaM4aOrchestrationStore`). The record-only writers of PR 3 that would leave the run behind, and the
+ * writer of an observation with findings the caller gives (slice 4b), are not here: they are only the tests'
+ * (`m4a-records.test.support.ts`).
  */
 export class PrismaM4aRecords implements M4aExecutionRecords {
   /**
@@ -1023,14 +1032,8 @@ export class PrismaM4aRecords implements M4aExecutionRecords {
       : { kind: 'recorded', replayed: stage === 'replayed' };
   }
 
-  recordObservation(given: NewM4aObservation): Promise<M4aWrite<M4aObservationRecord>> {
-    const input = m4aSnapshot(given);
-    return this.write(
-      'recordObservation',
-      { runId: input.runId, attemptId: input.attemptId },
-      (u) => m4aRecordObservation(u, input),
-    );
-  }
+  // An observation is written only through the orchestration's `recordHeldObservation` (slice 4b): sealed by the trusted
+  // receiver adapter, under a live hold. The writer with findings the caller gives is the tests' alone.
 
   // The reads take the canonical form of an identifier only, as the writes do: PostgreSQL compares UUIDs without case,
   // so another spelling would find the record and fold the identity.
@@ -1070,6 +1073,12 @@ export class PrismaM4aRecords implements M4aExecutionRecords {
       orderBy: { eventSeq: 'asc' },
     });
     return rows.map(toObservation);
+  }
+
+  async getObservation(observationId: string): Promise<M4aObservationRecord | null> {
+    m4aAssertId(observationId, 'The observation ID');
+    const row = await this.client.m4aObservation.findUnique({ where: { observationId } });
+    return row === null ? null : toObservation(row);
   }
 
   async getEvidence(evidenceId: string): Promise<M4aEvidenceRecord | null> {

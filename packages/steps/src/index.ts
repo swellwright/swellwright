@@ -57,6 +57,7 @@ export {
   M4aObserveStepOutputSchema,
   M4aRemoveStepInputSchema,
   M4aRollbackParamsSchema,
+  classifyM4aAnswer,
   m4aApplyWorkflow,
   m4aCreateStep,
   m4aObserveStep,

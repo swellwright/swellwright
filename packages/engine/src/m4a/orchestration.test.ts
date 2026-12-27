@@ -15,14 +15,16 @@ import {
   runM4aOrchestrationContract,
 } from '../testing/m4a-orchestration-contract.js';
 import { m4aClaimOf, m4aIds, m4aPlan, m4aRunBinding } from '../testing/m4a-store-contract.js';
+import { InvalidDataError } from '../store.js';
 import { MemoryM4aOrchestrationStore, MemoryM4aStore } from './memory-store.js';
+import { m4aIssueObservation, m4aUnsealObservation } from './observation-seal.js';
 import {
   M4aAuthorityError,
   m4aClaimNext,
   m4aIssueAuthority,
   type M4aRunUnit,
 } from './orchestration.js';
-import { M4A_AUDIT_ACTIONS, M4aRefusedError } from './records.js';
+import { M4A_AUDIT_ACTIONS, M4aRefusedError, type NewM4aObservation } from './records.js';
 import { M4aGenericEntryError } from './workflow.js';
 
 const T0 = Date.parse('2026-12-26T10:00:00.000Z');
@@ -449,5 +451,59 @@ describe('the issuer of a person’s M4a authority', () => {
     assert.equal('m4aIssueAuthority' in index, false);
     const entry = await import('../m4a-authority-issuer.js');
     assert.equal(entry.m4aIssueAuthority, m4aIssueAuthority);
+  });
+});
+
+describe('the seal of an M4a observation', () => {
+  const look = (): NewM4aObservation => ({
+    observationId: m4aIds(36).decisionKey,
+    runId: m4aIds(36).run,
+    attemptId: m4aIds(36).attempt,
+    purpose: 'verify_apply',
+    observedAt: T0,
+    targetAlias: 'lab-one',
+    targetEpoch: 3,
+    accessRevision: 4,
+    destinationRevision: 7,
+    slot: 'present_owned',
+    ownerAttemptId: m4aIds(36).attempt,
+    unrelatedEntries: 'unchanged',
+    noLateWriter: 'proven',
+    ledger: 'consistent',
+  });
+
+  it('is not in the public index of the engine: its issuer is behind its own entry, its check is not exported', async () => {
+    const index: Record<string, unknown> = await import('../index.js');
+    for (const name of ['m4aIssueObservation', 'm4aUnsealObservation']) {
+      assert.equal(name in index, false, name);
+    }
+    const entry: Record<string, unknown> = await import('../m4a-observation-issuer.js');
+    assert.equal(entry['m4aIssueObservation'], m4aIssueObservation);
+    assert.deepEqual(Object.keys(entry), ['m4aIssueObservation']);
+  });
+
+  const ENVELOPE = 'a'.repeat(64);
+
+  it('covers every field and the envelope, is a frozen copy, and is checked field for field', () => {
+    const given = { ...look(), envelopeHash: ENVELOPE };
+    const sealed = m4aIssueObservation(given);
+    assert.ok(Object.isFrozen(sealed));
+    assert.match(sealed.seal, /^[0-9a-f]{64}$/);
+    // A change of the caller's object afterwards is not what was sealed.
+    (given as { ledger: string }).ledger = 'missing';
+    assert.equal(sealed.ledger, 'consistent');
+    // The envelope is returned beside the observation, never as one of its recorded fields.
+    assert.deepEqual(m4aUnsealObservation(sealed), { observation: look(), envelopeHash: ENVELOPE });
+    for (const key of [...Object.keys(look()), 'envelopeHash'] as (keyof typeof sealed)[]) {
+      const changed = { ...sealed, [key]: key === 'observedAt' ? T0 + 1 : 'x' };
+      assert.throws(() => m4aUnsealObservation(changed), InvalidDataError, key);
+    }
+    for (const incomplete of [
+      { ...look(), envelopeHash: ENVELOPE, ledger: undefined },
+      look(),
+      { ...look(), envelopeHash: 7 },
+    ]) {
+      assert.throws(() => m4aIssueObservation(incomplete as never), InvalidDataError);
+    }
   });
 });

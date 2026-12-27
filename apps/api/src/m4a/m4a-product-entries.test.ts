@@ -1,7 +1,8 @@
 // What the product's code may reach of M4a (ADR 0057, slice 4a), read from the built modules of the API: the record-only
 // writers of PR 3 only in the tests, the orchestration only through its factory with the server's planner, the issuer of
-// a person's authority only from the module that issues it for a principal of the authentication guard, and none of the
-// engine's test helpers (they issue authorities for any session).
+// a person's authority only from the module that issues it for a principal of the authentication guard, the seal of an
+// observation only from the trusted receiver adapter (slice 4b), and none of the engine's test helpers (they issue
+// authorities for any session).
 
 import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
@@ -77,6 +78,9 @@ async function productImports(): Promise<{ readonly scanned: number; readonly im
 
 const ORCHESTRATION = /(?:^|\/)prisma-m4a-orchestration(?:\.js)?$/u;
 const ISSUER = '@swellwright/engine/m4a-authority-issuer';
+/** The seal of an observation: only the trusted receiver adapter makes one, from the live answer of the receiver. */
+const OBSERVATION_ISSUER = '@swellwright/engine/m4a-observation-issuer';
+const RECEIVER_ADAPTER = 'm4a/m4a-emulator-adapter.js';
 const RECORDS_UNIT = /(?:^|\/)prisma-m4a-store(?:\.js)?$/u;
 /** The engine's operations that write one M4a record apart from the run it belongs to. */
 const RECORD_WRITERS = new Set([
@@ -112,6 +116,12 @@ function violations(imports: readonly Import[]): string[] {
     if (specifier === ISSUER && file !== 'm4a/m4a-authority.js') {
       found.push(`${file} imports the issuer of an authority`);
     }
+    if (
+      (specifier === OBSERVATION_ISSUER || specifier.startsWith(`${OBSERVATION_ISSUER}/`)) &&
+      file !== RECEIVER_ADAPTER
+    ) {
+      found.push(`${file} imports the issuer of an observation`);
+    }
     if (ORCHESTRATION.test(specifier)) {
       if (names?.some((name) => name !== 'createPrismaM4aOrchestration') ?? true) {
         found.push(`${file} reaches the orchestration past its factory`);
@@ -143,6 +153,12 @@ describe('what the product reaches of M4a', () => {
     // The one issuer of an authority is there, and imports what it should.
     assert.ok(
       imports.some((entry) => entry.file === 'm4a/m4a-authority.js' && entry.specifier === ISSUER),
+    );
+    // And so is the one issuer of an observation.
+    assert.ok(
+      imports.some(
+        (entry) => entry.file === RECEIVER_ADAPTER && entry.specifier === OBSERVATION_ISSUER,
+      ),
     );
   });
 
@@ -179,6 +195,20 @@ describe('what the product reaches of M4a', () => {
         "import {\n  m4aAssertId, // it's allowed\n  m4aRecordOutcome, // this one is not\n} from '@swellwright/engine';",
       ],
       ['runs/x.js', "export * from '@swellwright/engine';"],
+      // The seal of an observation, anywhere but in the receiver adapter: findings a caller made up would pass as live.
+      [
+        'm4a/m4a-sender-adapter.js',
+        "import { m4aIssueObservation } from '@swellwright/engine/m4a-observation-issuer';",
+      ],
+      [
+        'm4a/m4a-execution-facts.js',
+        "const i = await import('@swellwright/engine/m4a-observation-issuer');",
+      ],
+      [
+        'runs/x.js',
+        "export { m4aIssueObservation } from '@swellwright/engine/m4a-observation-issuer';",
+      ],
+      ['runs/x.js', "import * as seal from '@swellwright/engine/m4a-observation-issuer';"],
     ] as const) {
       assert.equal(of(file, text).length, 1, text);
     }
@@ -203,6 +233,11 @@ describe('what the product reaches of M4a', () => {
       ],
       ['m4a/prisma-m4a-orchestration.js', "import { prismaM4aUnit } from './prisma-m4a-store.js';"],
       ['runs/x.js', "import { PrismaM4aRecords } from '../m4a/prisma-m4a-store.js';"],
+      [
+        RECEIVER_ADAPTER,
+        "import { m4aIssueObservation } from '@swellwright/engine/m4a-observation-issuer';",
+      ],
+      ['runs/x.js', "import type { M4aSealedObservation } from '@swellwright/engine';"],
     ] as const) {
       assert.deepEqual(of(file, text), [], text);
     }

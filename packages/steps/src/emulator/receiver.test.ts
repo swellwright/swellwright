@@ -460,6 +460,48 @@ describe('the M4a receiver emulator', () => {
       assert.deepEqual(refusal(await create(lostAck, second)).checks, ['approval_revoked']);
       assert.equal(lostAck.mutations().total, 0);
     });
+
+    it('refuses a delivery of the old queue after a restart, before any change of generation, as revoked', async () => {
+      const emulator = make();
+      const made = envelope(emulator, 'apply', 0x10);
+      emulator.planDeliveries({ delivery: 'held' });
+      assert.deepEqual(await create(emulator, made), { kind: 'unknown', uncertainty: 'send' });
+      const ack = emulator.revoke(made.claim.id);
+      assert.ok(ack.state === 'effective');
+      // The receiver dies and starts again; the delivery is still in the transport, and nothing re-armed anything.
+      emulator.crash();
+      emulator.restart();
+      assert.equal(emulator.admissionGeneration, M4A_EMULATOR_DEFAULTS.admissionGeneration);
+      assert.deepEqual(emulator.revocation(made.claim.id), ack);
+      const [answer] = emulator.deliverAll();
+      const refused = refusal(answer ?? null);
+      // Refused for the revocation and for nothing else: not for the restart, not for a generation.
+      assert.deepEqual([refused.cause, refused.checks], ['policy', ['approval_revoked']]);
+      assert.ok(answer?.kind === 'refused' && (answer.receiverSeq ?? 0) > ack.receiverSeq);
+      assert.equal(emulator.mutations().total, 0);
+    });
+
+    it('keeps a revocation effective, at its place in the order, through a disarm and a re-arm', async () => {
+      const emulator = make();
+      const made = envelope(emulator, 'apply', 0x10);
+      const ack = emulator.revoke(made.claim.id);
+      assert.ok(ack.state === 'effective');
+      assert.equal(emulator.disarm(), 'confirmed');
+      emulator.crash();
+      emulator.restart();
+      emulator.rearm();
+      assert.equal(emulator.admissionGeneration, M4A_EMULATOR_DEFAULTS.admissionGeneration + 1);
+      // The re-arm is a new generation, not a new ledger: the revocation and its receiver order stay.
+      assert.deepEqual(emulator.revocation(made.claim.id), ack);
+      // The same attempt and approval, sealed for the new generation: still revoked.
+      const again = envelope(emulator, 'apply', 0x10);
+      assert.equal(again.claim.id, made.claim.id);
+      assert.deepEqual(refusal(await create(emulator, again)).checks, ['approval_revoked']);
+      // And an attempt it never admitted is still not proven to have no late writer.
+      const unseen = envelope(emulator, 'apply', 0x40);
+      assert.equal(finding(await look(emulator, unseen)).noLateWriter, 'not_proven');
+      assert.equal(emulator.mutations().total, 0);
+    });
   });
 
   describe('late and lost delivery', () => {

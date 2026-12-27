@@ -1,7 +1,8 @@
 // The M4a orchestration over PostgreSQL (ADR 0057, Delivery slice 4a): the engine's transactions (`m4aRequestRun`,
-// `m4aDecide`, `m4aClaimNext`, `m4aReserveForExecution`, `m4aSettle`, `m4aCancel`) over one durable transaction each, in
-// which the rows of the run store (`runs`, `run_steps`, `run_events`, `resource_locks`) and the M4a records with their
-// strict audit change together or not at all. The locks are the run store's and the records' own advisory locks, in their
+// `m4aDecide`, `m4aClaimNext`, `m4aReserveForExecution`, `m4aSettle`, `m4aCancel`, and of slice 4b the holder's read
+// `m4aReadExecution` and its writer of a sealed observation `m4aRecordHeldObservation`) over one durable transaction
+// each, in which the rows of the run store (`runs`, `run_steps`, `run_events`, `resource_locks`) and the M4a records
+// with their strict audit change together or not at all. The locks are the run store's and the records' own advisory locks, in their
 // order: the run, the idempotency key, the slot, the resources of the plan, each before the first audit entry; a person's
 // transaction then reads the rows of its session and its user `FOR SHARE` (a sign-out, a revocation, a change of role or
 // credential epoch waits for it, and it for them) and the store's clock after that.
@@ -22,6 +23,8 @@ import {
   m4aClaimNext,
   m4aDecide,
   m4aOneTime,
+  m4aReadExecution,
+  m4aRecordHeldObservation,
   m4aRequestRun,
   m4aReserveForExecution,
   m4aSettle,
@@ -34,7 +37,12 @@ import {
   type M4aClock,
   type M4aDecideInput,
   type M4aDecideWrite,
+  type M4aExecutionRead,
+  type M4aExecutionReadInput,
+  type M4aHeldObservationInput,
+  type M4aObservationRecord,
   type M4aOrchestrationStore,
+  type M4aWrite,
   type M4aRequestContext,
   type M4aReservation,
   type M4aReserveInput,
@@ -391,6 +399,27 @@ export class PrismaM4aOrchestrationStore extends PrismaM4aRecords implements M4a
       { runId: input.runId, attemptId },
       m4aAuthorityContext(input.authority),
       (u) => m4aCancel(u, input),
+    );
+  }
+
+  async readExecution(given: M4aExecutionReadInput): Promise<M4aExecutionRead> {
+    const input = m4aSnapshot(given);
+    const attemptId = await this.attemptOf(input.claim.runId);
+    return this.orchestrate('readExecution', { runId: input.claim.runId, attemptId }, null, (u) =>
+      m4aReadExecution(u, input),
+    );
+  }
+
+  async recordHeldObservation(
+    given: M4aHeldObservationInput,
+  ): Promise<M4aWrite<M4aObservationRecord>> {
+    const input = m4aSnapshot(given);
+    const attemptId = await this.attemptOf(input.claim.runId);
+    return this.orchestrate(
+      'recordHeldObservation',
+      { runId: input.claim.runId, attemptId },
+      null,
+      (u) => m4aRecordHeldObservation(u, input),
     );
   }
 }

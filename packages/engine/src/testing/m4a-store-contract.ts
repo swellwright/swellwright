@@ -165,6 +165,7 @@ export function m4aTimedStore(store: M4aStore, clock: FakeClock): M4aTimedStore 
     getRevocation: (approvalId) => store.getRevocation(approvalId),
     getAttempt: (attemptId) => store.getAttempt(attemptId),
     listObservations: (runId) => store.listObservations(runId),
+    getObservation: (observationId) => store.getObservation(observationId),
     getEvidence: (evidenceId) => store.getEvidence(evidenceId),
     slotHead: (targetEpoch, slot) => store.slotHead(targetEpoch, slot),
   };
@@ -1008,6 +1009,49 @@ export function runM4aStoreContract(
           done.record.outcome.terminal,
         );
       });
+    });
+
+    it('verifies by no look that was recorded late: a newer look of the slot recorded first refutes it', async () => {
+      for (const [label, newerAt] of [
+        ['a newer look', T0 + 9 * MIN + 5],
+        // Two looks in the same millisecond cannot be ordered: neither is the latest.
+        ['a look of the same millisecond', T0 + 9 * MIN],
+      ] as const) {
+        await withStore(make, {}, async (t) => {
+          const { ids } = await approved(t, 1);
+          await t.store.reserve({ runId: ids.run, actor: OWNER, now: T0 + 3 * MIN });
+          await claim(t, 1, T0 + 3 * MIN);
+          // The later look is recorded first; the earlier one arrives after it, last in receipt order.
+          const newer = await t.store.recordObservation(
+            seen(1, 2, newerAt, { unrelatedEntries: 'changed' }),
+          );
+          const older = await t.store.recordObservation({
+            ...seen(1, 1, T0 + 9 * MIN),
+            now: T0 + 9 * MIN + 6,
+          });
+          assert.ok(older.record.slotSeq > newer.record.slotSeq, label);
+          const succeed = (observationId: string) =>
+            t.store.recordOutcome({
+              attemptId: ids.attempt,
+              outcome: 'succeeded',
+              failure: null,
+              uncertainty: null,
+              unverified: [],
+              verifiedByObservationId: observationId,
+              confirmation: null,
+              terminal: terminalOf(1, 'created', T0, 5),
+              now: T0 + 10 * MIN,
+            });
+          await assert.rejects(succeed(older.record.observationId), InvalidDataError, label);
+          assert.equal((await t.store.getAttempt(ids.attempt))?.outcome, null, label);
+          // Nor the newer one: a look recorded after it is not ordered before it by receipt alone.
+          await assert.rejects(succeed(newer.record.observationId), InvalidDataError, label);
+          // The control: a new look, made and recorded after both, verifies.
+          const fresh = await t.store.recordObservation(seen(1, 3, T0 + 9 * MIN + 10));
+          const done = await succeed(fresh.record.observationId);
+          assert.equal(done.record.outcome?.outcome, 'succeeded', label);
+        });
+      }
     });
 
     it('links one rollback to one successful create, and none to an unresolved or failed one', async () => {
