@@ -336,7 +336,7 @@ it(
       assert.equal(
         (await client.query<{ count: number }>(`SELECT count(*)::int AS count FROM ${history}`))
           .rows[0]?.count,
-        prefix.length + 3,
+        prefix.length + 4,
       );
       const { rows: rights } = await client.query<{ readable: boolean }>(
         `SELECT pg_catalog.has_column_privilege($1::name, $2::text, 'checksum', 'SELECT')
