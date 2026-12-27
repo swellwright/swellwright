@@ -28,3 +28,8 @@ export const ENGINE_CATALOGUE = Symbol('ENGINE_CATALOGUE');
 export const ENGINE_PORTS = Symbol('ENGINE_PORTS');
 /** What a test may change about the loop of the engine (`EngineTuning`); the production values come from the configuration. */
 export const ENGINE_TUNING = Symbol('ENGINE_TUNING');
+/**
+ * The M4a executor the loops of the engine are given (`M4aExecutionPort`, ADR 0057), or `undefined`: no configuration
+ * composes one, so the build stays disabled and no loop asks for M4a work. Only a test puts one in.
+ */
+export const M4A_EXECUTION = Symbol('M4A_EXECUTION');

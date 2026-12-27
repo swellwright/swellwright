@@ -87,8 +87,21 @@ export type M4aVerification =
    */
   | { readonly kind: 'not_current' };
 
+/** What the caller of a look gives besides its request: only its stop (slice 4b.2). */
+export interface M4aLookRun {
+  /**
+   * Stops the look: once aborted, the receiver is not asked and nothing is written (`not_observed`, unknown). A look
+   * whose write is already under way is not undone; the write stays under the hold it was made under.
+   */
+  readonly signal?: AbortSignal;
+}
+
 export interface M4aEmulatorAdapter {
-  verifyAndRecord(claim: Claim, request: M4aVerifyRequest): Promise<M4aVerification>;
+  verifyAndRecord(
+    claim: Claim,
+    request: M4aVerifyRequest,
+    run?: M4aLookRun,
+  ): Promise<M4aVerification>;
 }
 
 const DIRECTION_OF: Readonly<Record<M4aVerifyPurpose, 'apply' | 'rollback'>> = {
@@ -149,7 +162,26 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
     }
   };
 
-  const verify = async (claim: Claim, request: M4aVerifyRequest): Promise<M4aVerification> => {
+  const verify = async (
+    claim: Claim,
+    request: M4aVerifyRequest,
+    signal: AbortSignal,
+  ): Promise<M4aVerification> => {
+    // Read through a function: the signal may be aborted at any await below.
+    const stopped = (): boolean => signal.aborted;
+    if (stopped()) {
+      return notObserved({ kind: 'unknown' });
+    }
+    // The receiver behind the stop of the call, at the very boundary: a stopped look asks it nothing.
+    const guarded: M4aReceiverPort = Object.freeze({
+      mode: receiver.mode,
+      dispatchCreate: () => Promise.reject(new Error('A look at the slot sends nothing.')),
+      dispatchRemove: () => Promise.reject(new Error('A look at the slot sends nothing.')),
+      observe: (asked: Parameters<M4aReceiverPort['observe']>[0]) =>
+        signal.aborted
+          ? Promise.reject(new Error('The look was stopped before the receiver was asked.'))
+          : receiver.observe(asked),
+    });
     const installed = await source.readInstalled(claim, claim.runId);
     const facts = installed?.facts ?? null;
     if (installed === null || facts === null) {
@@ -173,8 +205,8 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
     // The look's own ID, fresh and random for this call: no caller names it, so no two looks share one.
     const observationId = uuidv7(askedAt);
     const ctx: StepContext<M4aStepPorts> = {
-      ports: { m4a: { receiver, sender: factsOnly(facts) } },
-      signal: new AbortController().signal,
+      ports: { m4a: { receiver: guarded, sender: factsOnly(facts) } },
+      signal,
       now: () => askedAt,
       runId: claim.runId,
       stepIndex: 1,
@@ -199,6 +231,10 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
     // Read again after the answer: an installation that changed meanwhile is not the one the look was made with.
     if (!m4aSameLookInstallation(installation, await source.installation())) {
       return { kind: 'not_current' };
+    }
+    if (stopped()) {
+      // Stopped after the answer: nothing is written, and the look is no evidence of anything.
+      return notObserved({ kind: 'unknown' });
     }
     return record(
       claim,
@@ -226,11 +262,17 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
   };
 
   return Object.freeze({
-    verifyAndRecord(given: Claim, asked: M4aVerifyRequest): Promise<M4aVerification> {
+    verifyAndRecord(
+      given: Claim,
+      asked: M4aVerifyRequest,
+      run: M4aLookRun = {},
+    ): Promise<M4aVerification> {
       // Copied before anything is awaited: what the caller does to its objects meanwhile is not this call.
       let claim: Claim;
       let request: M4aVerifyRequest;
+      let signal: AbortSignal;
       try {
+        signal = run.signal ?? new AbortController().signal;
         claim = Object.freeze({ runId: given.runId, workerId: given.workerId, fence: given.fence });
         // Only the attempt and the purpose: whatever else the caller's object carries is not read.
         request = structuredClone({ attemptId: asked.attemptId, purpose: asked.purpose });
@@ -245,7 +287,7 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
           new InvalidDataError('A verification names its attempt and its purpose.'),
         );
       }
-      return verify(claim, request);
+      return verify(claim, request, signal);
     },
   });
 }

@@ -345,6 +345,9 @@ export {
   Worker,
   WorkerCrash,
   type CrashPoint,
+  type M4aExecutionPort,
+  type M4aWorkerClaim,
   type RunOutcome,
+  type WorkerExecutionScope,
   type WorkerOptions,
 } from './worker.js';

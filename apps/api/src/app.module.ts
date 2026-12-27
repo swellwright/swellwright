@@ -2,7 +2,12 @@ import { type DynamicModule, Module, type OnApplicationShutdown, Inject } from '
 import { APP_GUARD } from '@nestjs/core';
 import type { DnsQuery } from '@swellwright/conventions';
 import { Database } from '@swellwright/db';
-import { type EnginePorts, StepRegistry, WorkflowRegistry } from '@swellwright/engine';
+import {
+  type EnginePorts,
+  type M4aExecutionPort,
+  StepRegistry,
+  WorkflowRegistry,
+} from '@swellwright/engine';
 
 import { ArtifactsController } from './artifacts/artifacts.controller.js';
 import { CatalogueService } from './artifacts/catalogue.service.js';
@@ -62,6 +67,7 @@ import {
   ENGINE_CATALOGUE,
   ENGINE_PORTS,
   ENGINE_TUNING,
+  M4A_EXECUTION,
   PASSWORD_HASHER,
   PLUGIN_NETWORK,
   RUN_STORE,
@@ -119,6 +125,11 @@ export interface EngineOptions {
   readonly steps?: StepRegistry<EnginePorts>;
   readonly workflows?: WorkflowRegistry<EnginePorts>;
   readonly tuning?: EngineTuning;
+  /**
+   * The M4a executor of a test (ADR 0057). Production composes none: no configuration names an M4a mode, so the build is
+   * disabled and no loop asks for M4a work.
+   */
+  readonly m4a?: M4aExecutionPort;
 }
 
 export interface AppOptions {
@@ -284,6 +295,7 @@ export class AppModule implements OnApplicationShutdown {
           inject: [VaultService],
         },
         { provide: ENGINE_TUNING, useValue: options.engine?.tuning ?? {} },
+        { provide: M4A_EXECUTION, useValue: options.engine?.m4a },
         EngineRunner,
         EngineRunsService,
         PluginRuntime,

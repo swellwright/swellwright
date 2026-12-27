@@ -118,6 +118,13 @@ export interface M4aSendScope {
    * caller's to keep. A call stopped before it began throws, and nothing is read, claimed or asked.
    */
   dispatch(run?: M4aDispatchRun): Promise<M4aDispatchStepOutput>;
+  /**
+   * Closes the attempt without a send, instead of running the step (slice 4b.2): the one transition of this scope, for a
+   * send step that an earlier holder began and never claimed, which is never begun again. Only `abandoned` proves that
+   * nothing was or will be sent; a call that throws has an unknown outcome. Refused (`not_owner`, nothing asked) once the
+   * scope ran its step or made its transition.
+   */
+  abandon(): Promise<M4aDispatchAbandon>;
   /** Writes the answer the step captured once more, when its record was not confirmed. Takes nothing from the caller. */
   retryRecord(): Promise<M4aRecordRetry>;
   /** Settles the attempt on the claim of the scope, with the token of its won claim when it has one. */
@@ -369,6 +376,25 @@ export function openM4aSendScope(
         installed.direction,
         installed.runPlan,
       );
+    },
+
+    async abandon(): Promise<M4aDispatchAbandon> {
+      if (!open) {
+        throw new ScopeClosedError();
+      }
+      if (ran || phase !== 'fresh') {
+        return { kind: 'not_owner' };
+      }
+      // The scope's one transition: its step can no longer run, and nothing else may be claimed or abandoned.
+      ran = true;
+      phase = 'done';
+      return records.abandonDispatch({
+        runId: bound.runId,
+        attemptId: bound.attemptId,
+        envelopeHash: bound.envelopeHash,
+        fence: bound.fence,
+        at: new Date(clock()).toISOString(),
+      });
     },
 
     async retryRecord(): Promise<M4aRecordRetry> {

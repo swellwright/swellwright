@@ -17,6 +17,7 @@ import type { M4aReceiverPort } from '@swellwright/steps';
 
 import {
   createM4aEmulatorAdapter,
+  type M4aLookRun,
   type M4aVerification,
   type M4aVerifyRequest,
 } from './m4a-emulator-adapter.js';
@@ -42,7 +43,11 @@ export interface M4aAdapters {
   /** A send scope for one call of an executor on `claim`, for the attempt reserved for its run. */
   openSendScope(claim: Claim, attempt: M4aScopeAttempt): M4aSendScope;
   /** The trusted look that verifies the attempt of the run of `claim`, recorded under its live hold. */
-  verifyAndRecord(claim: Claim, request: M4aVerifyRequest): Promise<M4aVerification>;
+  verifyAndRecord(
+    claim: Claim,
+    request: M4aVerifyRequest,
+    run?: M4aLookRun,
+  ): Promise<M4aVerification>;
 }
 
 export function createM4aAdapters(deps: M4aAdaptersDeps): M4aAdapters {
@@ -60,7 +65,10 @@ export function createM4aAdapters(deps: M4aAdaptersDeps): M4aAdapters {
   return Object.freeze({
     openSendScope: (claim: Claim, attempt: M4aScopeAttempt): M4aSendScope =>
       openM4aSendScope(claim, attempt, { receiver, records, orchestration, facts, clock }),
-    verifyAndRecord: (claim: Claim, request: M4aVerifyRequest): Promise<M4aVerification> =>
-      look.verifyAndRecord(claim, request),
+    verifyAndRecord: (
+      claim: Claim,
+      request: M4aVerifyRequest,
+      run?: M4aLookRun,
+    ): Promise<M4aVerification> => look.verifyAndRecord(claim, request, run),
   });
 }

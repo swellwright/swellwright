@@ -90,20 +90,66 @@ function haltable(
       if (typeof value !== 'function') {
         return value;
       }
-      return (...args: unknown[]): Promise<unknown> => {
-        if (halted()) {
-          return Promise.reject(new HaltedError());
-        }
-        const call = Promise.resolve(Reflect.apply(value, target, args) as unknown);
-        inflight.add(call);
-        const done = (): void => {
-          inflight.delete(call);
-        };
-        call.then(done, done);
-        return call;
-      };
+      return (...args: unknown[]): Promise<unknown> =>
+        tracked(halted, inflight, () => Reflect.apply(value, target, args) as unknown);
     },
   });
+}
+
+/** One call to a store: refused once the worker is halted, and kept in `inflight` until it comes back. */
+function tracked<T>(
+  halted: () => boolean,
+  inflight: Set<Promise<unknown>>,
+  work: () => T | Promise<T>,
+): Promise<T> {
+  if (halted()) {
+    return Promise.reject(new HaltedError());
+  }
+  let call: Promise<T>;
+  try {
+    call = Promise.resolve(work());
+  } catch (error) {
+    return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+  }
+  inflight.add(call);
+  const done = (): void => {
+    inflight.delete(call);
+  };
+  call.then(done, done);
+  return call;
+}
+
+/**
+ * What the worker gives the M4a executor for one call (ADR 0057, Delivery slice 4b.2): the stop of the worker and the way
+ * its store calls are made. The executor holds nothing of the worker beyond the call.
+ */
+export interface WorkerExecutionScope {
+  /**
+   * Aborted with a `ShutdownError` when the worker is told to stop. The executor ties it to the loss of its own fence: once
+   * either is aborted it makes no new call (no hand-back, no requeue, no clean-up), and its run is left to its lease.
+   */
+  readonly signal: AbortSignal;
+  /**
+   * Makes one call to a store or a port: refused once the worker gave up waiting for its work (`stop` with a timeout), and
+   * waited for by `stop` like the worker's own store calls.
+   */
+  call<T>(work: () => Promise<T>): Promise<T>;
+}
+
+/** What the worker says of itself to the M4a executor: its name and the length of a lease. Nothing else is the caller's. */
+export interface M4aWorkerClaim {
+  readonly workerId: string;
+  readonly leaseMs: number;
+}
+
+/**
+ * The M4a executor, as the worker reaches it (ADR 0057, Delivery slice 4b.2). Optional: a worker without it never asks
+ * for M4a work, which is how a disabled build runs. With it, every turn of the worker asks both queues, the M4a one and
+ * the ordinary one, and which goes first alternates, so one slot of concurrency serves both and neither starves the other.
+ */
+export interface M4aExecutionPort {
+  /** Claims one M4a run and works on it until it lets go of it; null when there is none to take. */
+  tryRunM4a(worker: M4aWorkerClaim, scope: WorkerExecutionScope): Promise<RunOutcome | null>;
 }
 
 /**
@@ -139,10 +185,18 @@ export interface WorkerOptions<Ports> {
    * is sealed). Asked at every poll; a run that waits with one of them is left for a worker that can.
    */
   readonly skipWaiting?: () => readonly string[];
+  /**
+   * The M4a executor (ADR 0057): without it the worker never asks for M4a work. A disabled build gives none.
+   */
+  readonly m4a?: M4aExecutionPort;
 }
 
 export type RunOutcome =
-  | { readonly kind: 'succeeded' | 'failed' | 'cancelled' | 'paused'; readonly runId: string }
+  | {
+      readonly kind:
+        'succeeded' | 'failed' | 'cancelled' | 'paused' | 'rolled_back' | 'rollback_partial';
+      readonly runId: string;
+    }
   | { readonly kind: 'waiting' | 'awaiting_input'; readonly runId: string; readonly reason: string }
   | { readonly kind: 'lost'; readonly runId: string; readonly reason: string }
   /** The worker was told to stop: the run was handed back at a step boundary, or left to its lease in the middle of a step. */
@@ -185,6 +239,9 @@ export class Worker<Ports> {
   private readonly crashHook: WorkerOptions<Ports>['crash'];
   private readonly onError: (error: unknown) => void;
   private readonly skipWaiting: () => readonly string[];
+  private readonly m4a: M4aExecutionPort | null;
+  /** Which queue the next turn asks first, when there is an M4a executor: it alternates, one turn after another. */
+  private m4aFirst = false;
 
   private loopDone: Promise<void> | null = null;
   /** Aborted by `stop`: the loop claims nothing more, and the signal of the step in hand is aborted with a `ShutdownError`. */
@@ -208,6 +265,7 @@ export class Worker<Ports> {
     this.heartbeatOn = options.heartbeat ?? true;
     this.crashHook = options.crash;
     this.skipWaiting = options.skipWaiting ?? (() => []);
+    this.m4a = options.m4a ?? null;
     const report = options.onError ?? (() => undefined);
     // A halted worker's own refusals are not news: the process asked for them.
     this.onError = (error) => {
@@ -231,7 +289,42 @@ export class Worker<Ports> {
     }
   }
 
+  /**
+   * One turn: the ordinary queue alone, or, with an M4a executor, both queues, the one asked first alternating. The other
+   * queue is asked only when the first had nothing and the worker was not told to stop meanwhile.
+   */
   private async claimAndExecute(): Promise<RunOutcome | null> {
+    const m4a = this.m4a;
+    if (m4a === null) {
+      return this.claimOrdinary();
+    }
+    this.m4aFirst = !this.m4aFirst;
+    const [first, second] = this.m4aFirst
+      ? [() => this.claimM4a(m4a), () => this.claimOrdinary()]
+      : [() => this.claimOrdinary(), () => this.claimM4a(m4a)];
+    const outcome = await first();
+    if (outcome !== null || this.isStopping()) {
+      return outcome;
+    }
+    return second();
+  }
+
+  /** The M4a executor's turn: it gets the worker's name, the lease, the stop signal and the halting store calls. */
+  private claimM4a(m4a: M4aExecutionPort): Promise<RunOutcome | null> {
+    if (this.isStopping()) {
+      return Promise.resolve(null);
+    }
+    return m4a.tryRunM4a(
+      { workerId: this.workerId, leaseMs: this.leaseMs },
+      {
+        signal: this.shutdown.signal,
+        call: <T>(work: () => Promise<T>): Promise<T> =>
+          tracked(() => this.halted, this.inflight, work),
+      },
+    );
+  }
+
+  private async claimOrdinary(): Promise<RunOutcome | null> {
     const claimed = await this.store.claimNext({
       workerId: this.workerId,
       now: this.now(),

@@ -57,7 +57,7 @@ import {
   type M4aStepPatch,
   type M4aStoreHooks,
 } from '@swellwright/engine';
-import { M4A_WORKFLOW_KEYS, type AuditAction } from '@swellwright/contracts';
+import { M4A_WORKFLOW_KEYS } from '@swellwright/contracts';
 import { Prisma, type Database } from '@swellwright/db';
 import {
   m4aRunPlanner,
@@ -87,9 +87,8 @@ function m4aStrictAuditor(audit: AuditService): PrismaM4aAuditor {
   return (fact, tx) =>
     audit.recordSequenced(
       {
-        // Not in the public catalogue until the routes of M4a exist (see `M4A_AUDIT_ACTIONS`): nothing in the product
-        // writes it yet, only the tests of this store do.
-        action: M4A_AUDIT_ACTIONS[fact.kind] as string as AuditAction,
+        // An action of the public catalogue, one per kind of fact (`M4A_AUDIT_ACTIONS`).
+        action: M4A_AUDIT_ACTIONS[fact.kind],
         outcome: 'success',
         actor: fact.actor,
         object: fact.object,

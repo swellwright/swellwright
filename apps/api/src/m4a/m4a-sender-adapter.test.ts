@@ -624,8 +624,16 @@ describe('the send scope of one call of an executor', () => {
     const { seen, records } = watched(t);
     const scope = scopeOf(t, claim, plan, { records });
     // Nothing of the step's ports is handed out: no sender port, no way to name an answer.
-    assert.deepEqual(Object.keys(scope).sort(), ['close', 'dispatch', 'retryRecord', 'settle']);
+    // `abandon` (slice 4b.2) takes nothing either: it closes the scope's own attempt, instead of running its step.
+    assert.deepEqual(Object.keys(scope).sort(), [
+      'abandon',
+      'close',
+      'dispatch',
+      'retryRecord',
+      'settle',
+    ]);
     assert.equal(scope.retryRecord.length, 0);
+    assert.equal(scope.abandon.length, 0);
     assert.equal(Object.isFrozen(scope), true);
     const output = await create(scope);
     assert.equal(output.dispatch, 'sent');
@@ -1448,5 +1456,64 @@ describe('the trusted source of an M4a observation', () => {
     );
     assert.equal(disabled.kind, 'not_observed');
     assert.deepEqual(await t.store.listObservations(ids.run), []);
+  });
+
+  it('asks the receiver nothing and writes no look once its call is stopped (slice 4b.2)', async () => {
+    const t = stand();
+    const { plan, claim, ids } = await reservedRun(t, 61);
+    assert.equal((await create(scopeOf(t, claim, plan))).dispatch, 'sent');
+    t.emulator.clock.advance(SEC);
+    const { asked, receiver } = counted(t);
+    // Stopped before: the receiver is not asked.
+    const before = new AbortController();
+    before.abort();
+    const early = await adaptersOf(t, { receiver }).verifyAndRecord(claim, verifyOf(61), {
+      signal: before.signal,
+    });
+    assert.equal(early.kind, 'not_observed');
+    assert.equal(asked.observes, 0);
+    // Stopped while the receiver answers: its answer is not written.
+    const during = new AbortController();
+    const stopping: M4aReceiverPort = {
+      ...receiver,
+      observe: async (request) => {
+        const answer = await receiver.observe(request);
+        during.abort();
+        return answer;
+      },
+    };
+    const late = await adaptersOf(t, { receiver: stopping }).verifyAndRecord(claim, verifyOf(61), {
+      signal: during.signal,
+    });
+    assert.equal(late.kind, 'not_observed');
+    assert.equal(asked.observes, 1);
+    assert.deepEqual(await t.store.listObservations(ids.run), []);
+  });
+});
+
+describe('the abandonment of a send scope (slice 4b.2)', () => {
+  it('closes its own attempt unsent once, instead of its step, and never after its step', async () => {
+    const t = stand();
+    const { plan, claim, ids } = await reservedRun(t, 62);
+    const { seen, records } = watched(t);
+    const scope = scopeOf(t, claim, plan, { records });
+    assert.equal((await scope.abandon()).kind, 'abandoned');
+    assert.equal((await t.store.getAttempt(ids.attempt))?.dispatch?.kind, 'abandoned');
+    // One transition: neither a second abandonment nor the step follows.
+    assert.equal((await scope.abandon()).kind, 'not_owner');
+    await assert.rejects(create(scope), StateConflictError);
+    assert.deepEqual([seen.abandons, seen.claims], [1, 0]);
+    assert.equal(t.emulator.mutations().total, 0);
+
+    const other = stand();
+    const sent = await reservedRun(other, 63);
+    const watching = watched(other);
+    const ran = scopeOf(other, sent.claim, sent.plan, { records: watching.records });
+    assert.equal((await create(ran)).dispatch, 'sent');
+    assert.equal((await ran.abandon()).kind, 'not_owner');
+    assert.equal(watching.seen.abandons, 0);
+    // A closed scope abandons nothing.
+    ran.close();
+    await assert.rejects(ran.abandon());
   });
 });

@@ -4,6 +4,7 @@ import { describe, it } from 'node:test';
 import type { z } from 'zod';
 
 import {
+  AUDIT_ACTIONS,
   buildOpenApi,
   CreateM4aRunRequestSchema,
   ERROR_CODES,
@@ -2013,16 +2014,38 @@ describe('M4a and the registry', () => {
     assert.equal(new Set(M4A_RUN_STATES).size, 13);
   });
 
-  it('registers no route and changes neither the error codes nor the API document yet', () => {
+  it('registers no route and no error code; the API document names M4a only in the catalogue of audit actions', () => {
     assert.ok(!routes.some((route) => /m4a|marker/iu.test(`${route.operationId} ${route.path}`)));
     for (const code of M4A_ERROR_CODES) {
       assert.ok(!(ERROR_CODES as readonly string[]).includes(code), code);
     }
-    const document = JSON.stringify(buildOpenApi());
-    assert.ok(
-      !/m4a/iu.test(document),
-      'the API document does not mention M4a before the routes exist',
+    // The executor writes the first M4a records of the product (slice 4b.2): their audit actions are in the catalogue.
+    const actions = AUDIT_ACTIONS.filter((action) => action.startsWith('m4a.'));
+    assert.deepEqual([...actions].sort(), [
+      'm4a.approval.granted',
+      'm4a.approval.rejected',
+      'm4a.attempt.reserved',
+      'm4a.attempt.resolved',
+      'm4a.resolution.recorded',
+      'm4a.revocation.effective',
+      'm4a.revocation.requested',
+      'm4a.run.cancel_requested',
+      'm4a.run.requested',
+    ]);
+    const openApi = buildOpenApi() as { components: { schemas: Record<string, unknown> } };
+    assert.deepEqual(openApi.components.schemas['AuditAction'], {
+      type: 'string',
+      enum: [...AUDIT_ACTIONS],
+    });
+    // Anywhere else, the document still does not mention M4a before its routes exist.
+    const others = Object.fromEntries(
+      Object.entries(openApi.components.schemas).filter(([name]) => name !== 'AuditAction'),
     );
+    const rest = JSON.stringify({
+      ...openApi,
+      components: { ...openApi.components, schemas: others },
+    });
+    assert.ok(!/m4a/iu.test(rest), 'the API document names M4a only among the audit actions');
   });
 });
 
