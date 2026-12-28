@@ -83,7 +83,7 @@ export type M4aExecutionStore = Pick<
   'claimNextM4a' | 'reserveForExecution' | 'readExecution' | 'settle' | 'recordHeldObservation'
 > &
   Pick<M4aExecutionRecords, 'claimDispatch' | 'abandonDispatch' | 'recordSendResult'> &
-  Pick<M4aRecordReads, 'getObservation'>;
+  Pick<M4aRecordReads, 'getObservation' | 'getAttempt'>;
 
 /** The holder writes of the run store the executor makes, and its read of the steps. */
 export type M4aExecutionRuns = Pick<
@@ -116,6 +116,8 @@ export interface M4aExecutorPorts {
     M4aOrchestrationStore,
     'claimNextM4a' | 'reserveForExecution' | 'readExecution'
   >;
+  /** The read of an attempt by its ID: a settlement whose commit is unknown is read back by it. */
+  readonly reads: Pick<M4aRecordReads, 'getAttempt'>;
   readonly runs: M4aExecutionRuns;
 }
 
@@ -147,6 +149,9 @@ export function m4aExecutionPorts(
         reserveForExecution: (input) => store.reserveForExecution(input),
         readExecution: (input) => store.readExecution(input),
       } satisfies M4aExecutorPorts['orchestration']),
+      reads: Object.freeze({
+        getAttempt: (attemptId) => store.getAttempt(attemptId),
+      } satisfies M4aExecutorPorts['reads']),
       runs: Object.freeze({
         acquireLocks: (claim, input) => runs.acquireLocks(claim, input),
         renewLease: (claim, input) => runs.renewLease(claim, input),
@@ -789,22 +794,22 @@ class M4aCall {
         throw new LetGo('state_unexpected');
       }
       const { outcome, basis } = outcomeOf(attemptId, direction, answer, seen);
-      if (outcome.outcome !== 'lost') {
-        // The identity of the installation, read again immediately before the settlement: one that left the binding's
-        // since the look can verify nothing (not checked inside the settlement's transaction: ADR 0057, Delivery).
-        const installed = await this.call(() => this.deps.installation.current());
-        if (!m4aIsBindingInstallation(read.request.plan, installed)) {
-          return this.settle(scope, lostOf(attemptId, 'effect'));
-        }
-      }
       try {
-        return await this.settle(scope, outcome, undefined, basis);
+        // Not lost: the identity of the installation is read again before every write of the settlement.
+        return await this.settle(
+          scope,
+          outcome,
+          undefined,
+          basis,
+          outcome.outcome === 'lost' ? undefined : read.request.plan,
+        );
       } catch (error) {
-        // A positive settlement the store refused on this look (a newer look, or one no longer current) is no proof:
-        // the run is left for a new look, or `lost` past the window, as when the look failed.
+        // A positive settlement the store refused on this look (a newer look, or one no longer current), or one whose
+        // last read of the installation failed, is no proof: the run is left for a new look, or `lost` past the window,
+        // as when the look failed.
         if (
           !(error instanceof LetGo) ||
-          error.reason !== 'settlement_refused' ||
+          (error.reason !== 'settlement_refused' && error.reason !== 'verification_unavailable') ||
           outcome.outcome === 'lost'
         ) {
           throw error;
@@ -882,12 +887,19 @@ class M4aCall {
   /**
    * The settlement through the scope of the call (its token on the fence of its claim, none after a takeover). An unknown
    * acknowledgement is answered by the identical settlement again, which the store replays; a refusal is definite.
+   *
+   * With `bound` (a positive or partial outcome), the identity of the installation is read again immediately before
+   * EVERY write: one that left the binding's verifies nothing. Before the first write that is `lost`; after an unknown
+   * commit the attempt is read back by its ID first, and only an attempt with no outcome is settled `lost` (guard held).
+   * A failed read of the installation is `verification_unavailable`. This is a check before the transaction, not inside
+   * it (ADR 0057, Delivery).
    */
   private async settle(
     scope: M4aSendScope,
     outcome: NewM4aOutcome,
     failedStep?: M4aScopeSettleInput['failedStep'],
     basisObservationId?: string,
+    bound?: M4aExecutionRead['request']['plan'],
   ): Promise<RunOutcome> {
     const input: M4aScopeSettleInput = {
       outcome,
@@ -895,6 +907,23 @@ class M4aCall {
       ...(basisObservationId === undefined ? {} : { basisObservationId }),
     };
     for (let turn = 0; ; turn += 1) {
+      if (bound !== undefined && !(await this.isBindingInstallation(bound))) {
+        if (turn > 0) {
+          let back: Awaited<ReturnType<M4aExecutorPorts['reads']['getAttempt']>>;
+          try {
+            back = await this.call(() => this.deps.reads.getAttempt(outcome.attemptId));
+          } catch (error) {
+            if (error instanceof Stopped) {
+              throw error;
+            }
+            throw new LetGo('settlement_unknown');
+          }
+          if (back?.outcome != null) {
+            return settledAs(this.runId, back.outcome.outcome);
+          }
+        }
+        return this.settle(scope, lostOf(outcome.attemptId, 'effect'));
+      }
       let written: M4aSettleWrite;
       try {
         written = await this.call(() => scope.settle(input));
@@ -912,6 +941,34 @@ class M4aCall {
       }
       return outcomeOfRun(this.runId, written);
     }
+  }
+
+  /** The identity of the installation now is the plan's binding; a read that fails is no proof, a stop is a stop. */
+  private async isBindingInstallation(plan: M4aExecutionRead['request']['plan']): Promise<boolean> {
+    let installed: Awaited<ReturnType<M4aInstallationSource['current']>>;
+    try {
+      installed = await this.call(() => this.deps.installation.current());
+    } catch (error) {
+      if (error instanceof FenceLostError || error instanceof Stopped || this.stopped()) {
+        throw error instanceof FenceLostError || error instanceof Stopped ? error : new Stopped();
+      }
+      throw new LetGo('verification_unavailable');
+    }
+    return m4aIsBindingInstallation(plan, installed);
+  }
+}
+
+/** The worker's outcome of an attempt read back with its outcome recorded. */
+function settledAs(runId: string, outcome: NewM4aOutcome['outcome']): RunOutcome {
+  switch (outcome) {
+    case 'succeeded':
+    case 'rolled_back':
+    case 'rollback_partial':
+      return { kind: outcome, runId };
+    case 'lost':
+      return { kind: 'awaiting_input', runId, reason: M4A_LOST_WAITING };
+    default:
+      return { kind: 'lost', runId, reason: 'state_unexpected' };
   }
 }
 

@@ -260,6 +260,7 @@ function storeOf(t: Stand, patch: Partial<M4aExecutionStore> = {}): M4aExecution
     abandonDispatch: (request) => s.abandonDispatch(request),
     recordSendResult: (request) => s.recordSendResult(request),
     getObservation: (observationId) => s.getObservation(observationId),
+    getAttempt: (attemptId) => s.getAttempt(attemptId),
     ...patch,
   };
 }
@@ -1099,6 +1100,46 @@ function suite(backend: Backend, skip: string | false): void {
       },
     );
 
+    its(
+      'asks the receiver nothing when the control plane’s clock reached the end of the lease its last proof read',
+      async (t) => {
+        const { asked, receiver } = counted(t);
+        const claimed = { yes: false };
+        const store = storeOf(t, {
+          claimDispatch: async (request) => {
+            const answer = await t.store.claimDispatch(request);
+            claimed.yes = true;
+            return answer;
+          },
+          readExecution: async (input) => {
+            if (!claimed.yes) {
+              return t.store.readExecution(input);
+            }
+            claimed.yes = false;
+            const until = (await t.runs.getRun(input.claim.runId))?.leaseExpiresAt;
+            assert.ok(typeof until === 'number');
+            // The last proof reads its hold with 1 ms left; the clock reaches the end while its answer comes back.
+            t.emulator.clock.advance(until - 1 - t.clock());
+            const read = await t.store.readExecution(input);
+            t.emulator.clock.advance(1);
+            return read;
+          },
+        });
+        // Hardly any local time passes: only the control plane's clock says the lease ended.
+        const port = executionOf(t, receiver, { store, monotonic: () => 0 });
+        assert.ok(port !== null);
+        const { ids } = await approvedRun(t, 44);
+        assert.deepEqual(await port.tryRunM4a(worker, lifeOf()), {
+          kind: 'lost',
+          runId: ids.run,
+          reason: 'hold_lost',
+        });
+        assert.deepEqual(asked, { creates: 0, removes: 0, observes: 0 });
+        assert.equal((await t.store.getAttempt(ids.attempt))?.sendResult, null);
+        assert.equal(t.emulator.mutations().total, 0);
+      },
+    );
+
     for (const at of ['send', 'look'] as const) {
       its(
         `reads no evidence and no installation once stopped while the first read of its ${at} was on its way`,
@@ -1262,6 +1303,83 @@ function suite(backend: Backend, skip: string | false): void {
         await assertLostHeld(t, ids.run, ids.attempt);
         assert.deepEqual(asked, { creates: 1, removes: 0, observes: 1 });
         assert.equal((await t.store.listObservations(ids.run)).length, 1);
+      },
+    );
+
+    for (const phase of ['before', 'after'] as const) {
+      its(
+        `reads the installation again before a retried settlement whose first commit was lost ${phase} it`,
+        async (t) => {
+          const { asked, receiver } = counted(t);
+          const first = { yes: true };
+          const store = storeOf(t, {
+            settle: async (input) => {
+              if (input.outcome.outcome !== 'succeeded' || !first.yes) {
+                return t.store.settle(input);
+              }
+              first.yes = false;
+              if (phase === 'after') {
+                await t.store.settle(input);
+              }
+              // The answer is lost, and the installation leaves the binding before the retry.
+              otherEpoch(t);
+              throw new Error('the answer of the store was lost');
+            },
+          });
+          const port = executionOf(t, receiver, { store });
+          assert.ok(port !== null);
+          const { ids } = await approvedRun(t, phase === 'before' ? 45 : 46);
+          const outcome = await port.tryRunM4a(worker, lifeOf());
+          if (phase === 'before') {
+            // Nothing was recorded: the retry records no success, the attempt is lost with its guard held.
+            assert.equal(outcome?.kind, 'awaiting_input');
+            await assertLostHeld(t, ids.run, ids.attempt);
+          } else {
+            // The first commit landed: read back, it stands.
+            assert.deepEqual(outcome, { kind: 'succeeded', runId: ids.run });
+            assert.equal((await t.store.getAttempt(ids.attempt))?.outcome?.outcome, 'succeeded');
+          }
+          assert.deepEqual(asked, { creates: 1, removes: 0, observes: 1 });
+        },
+      );
+    }
+
+    its(
+      'takes a failed last read of the installation as no proof: left inside the window, lost with the guard held past it',
+      async (t) => {
+        const { asked, receiver } = counted(t);
+        // The read of the installation right after a look was recorded is the one before the settlement: it fails.
+        const armed = { now: false };
+        const store = storeOf(t, {
+          recordHeldObservation: async (input) => {
+            const written = await t.store.recordHeldObservation(input);
+            armed.now = true;
+            return written;
+          },
+        });
+        const installation: M4aExecutionDeps['installation'] = {
+          current: () => {
+            if (armed.now) {
+              armed.now = false;
+              return Promise.reject(new Error('the configuration could not be read'));
+            }
+            return t.installation.current();
+          },
+        };
+        const port = executionOf(t, receiver, { store, installation });
+        assert.ok(port !== null);
+        const { ids } = await approvedRun(t, 47);
+        assert.deepEqual(await port.tryRunM4a(worker, lifeOf()), {
+          kind: 'lost',
+          runId: ids.run,
+          reason: 'verification_unavailable',
+        });
+        assert.equal((await t.store.getAttempt(ids.attempt))?.outcome, null);
+        t.emulator.clock.advance(LEASE + SEC);
+        const outcome = await port.tryRunM4a({ ...worker, workerId: 'm4a-exec-b' }, lifeOf());
+        assert.equal(outcome?.kind, 'awaiting_input');
+        await assertLostHeld(t, ids.run, ids.attempt);
+        assert.deepEqual(asked, { creates: 1, removes: 0, observes: 2 });
       },
     );
 

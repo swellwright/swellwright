@@ -85,9 +85,16 @@ export interface M4aExecutionFacts {
   /**
    * Proves that `claim` is the live hold of its run now: one fresh read under it, which throws `FenceLostError` when the
    * lease ran out or another holder took the run (a send checks it immediately before the receiver is asked). Answers
-   * how long the lease still ran as read: its end less the store's clock of that read, in milliseconds.
+   * the end of the lease as read (`until`, on the store's clock) and how long it still ran then (`leftMs`: that end less
+   * the store's clock of the read).
    */
-  holds(claim: Claim, signal?: AbortSignal): Promise<number>;
+  holds(claim: Claim, signal?: AbortSignal): Promise<M4aHold>;
+}
+
+/** A hold as one read proved it: the end of its lease and how long it still ran at that read. */
+export interface M4aHold {
+  readonly until: number;
+  readonly leftMs: number;
 }
 
 /** The facts of the reserved attempt, the installation and the stored plan of the run, from one read. */
@@ -319,8 +326,8 @@ export function m4aExecutionFacts(deps: M4aExecutionFactsDeps): M4aExecutionFact
           claim: { runId: given.runId, workerId: given.workerId, fence: given.fence },
         }),
       );
-      const until = read.run.leaseExpiresAt;
-      return until === null ? 0 : Math.max(0, until - read.now);
+      const until = read.run.leaseExpiresAt ?? read.now;
+      return { until, leftMs: Math.max(0, until - read.now) };
     },
   };
 }

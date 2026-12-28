@@ -489,7 +489,8 @@ Slice 4b.2 (2026-12-28; execution stays disabled in every build, no route, no ho
   out or another holder took the run, so a claim whose acknowledgement came late is no hold), and checks the stop
   again. That read answers the lease time left as it read it (the end of the lease less the store's clock); the scope
   measures, on a local monotonic clock from before it asked, how long the answer took, and asks the receiver nothing
-  when that reached the time left (a proof that came back late proves nothing). Otherwise the receiver is not asked; the attempt stays claimed without a result and the next holder settles it
+  when that reached the time left (a proof that came back late proves nothing), or when the control plane's clock has
+  reached the end of the lease that read returned. Otherwise the receiver is not asked; the attempt stays claimed without a result and the next holder settles it
   `lost`, guard held. A scope whose receiver was never asked records nothing, not even "no answer". This check narrows
   the window between the check and the send; the receiver's own admission checks remain the last line.
 - The look: every positive settlement stands on a look this call made, asked strictly after the claim of the send on
@@ -505,9 +506,11 @@ Slice 4b.2 (2026-12-28; execution stays disabled in every build, no route, no ho
   it looked, can never verify the attempt: `lost`, guard held. Any other failure (no answer, only a revision moved, a
   look not written, a positive settlement the store refused) leaves the run for a new look while the send is younger
   than the window of evidence (`M4A_EVIDENCE_MAX_AGE_SECONDS`, 300 s) on the store's clock, and is `lost`, guard held,
-  once it is older and this call still got no proof. Immediately before a positive or `rollback_partial` settlement the
-  executor reads the installation once more; an identity that left the binding's since the look is `lost`, guard held.
-  This is a check before the transaction, not inside it: there is no durable installation state yet.
+  once it is older and this call still got no proof. Immediately before every write of a positive or `rollback_partial`
+  settlement, retries included, the executor reads the installation once more. An identity that left the binding's
+  since the look is `lost`, guard held; after a write whose commit is unknown the attempt is first read back by its ID,
+  and only one with no recorded outcome is settled `lost`. A failed read of the installation is no proof, handled like
+  a failed look. This is a check before the transaction, not inside it: there is no durable installation state yet.
 - Stop, fence and halt: the worker's stop and the loss of the call's fence (a refused renewal) abort one signal. Once it
   is aborted the call makes no new store call and asks the receiver nothing (the look takes the signal too: a stopped
   look asks nothing, and an answer that arrives after the stop is not written); there is no hand-back, requeue or

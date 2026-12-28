@@ -247,7 +247,8 @@ export function openM4aSendScope(
    * proved live by a fresh read under it (which throws `FenceLostError` once the lease ran out or another holder took the
    * run: a claim whose acknowledgement came late is no hold), the answer of that read came back, on the local monotonic
    * clock measured from before it was asked, before the lease time it read ran out (a proof that came back late proves
-   * nothing), and the call is still not stopped. Otherwise the receiver is not asked. The attempt it claimed stays
+   * nothing), the control plane's clock is still before the end of the lease it read, and the call is still not
+   * stopped. Otherwise the receiver is not asked. The attempt it claimed stays
    * claimed (unknown, then lost), never abandoned for the stop. This check narrows the window; the receiver's own
    * admission checks remain the last line.
    */
@@ -256,11 +257,13 @@ export function openM4aSendScope(
       throw new StoppedError();
     }
     const started = monotonic();
-    const left = await track(() => facts.holds(held, signal ?? undefined));
+    const hold = await track(() => facts.holds(held, signal ?? undefined));
     if (stopped()) {
       throw new StoppedError();
     }
-    if (monotonic() - started >= left) {
+    // Both: the time the answer took on the local monotonic clock, and the control plane's clock against the end of
+    // the lease it read (the store's clock can pass that end while the answer is still on its way).
+    if (monotonic() - started >= hold.leftMs || clock() >= hold.until) {
       throw new FenceLostError(
         bound.runId,
         'The proof of the hold came back after its lease ran out.',
