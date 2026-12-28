@@ -643,22 +643,44 @@ The reads of slice 5 (PR 5a, 2026-12-28):
 - `GET /runs/{id}` and `GET /runs/{id}/events` are registered (OpenAPI 0.35.0), for any session or token that holds
   `runs:read`; no write route and no M4a error code is registered yet (PR 5b). A read is one RepeatableRead
   transaction, made read-only before its first statement, over the committed rows only
-  (`apps/api/src/m4a/m4a-read-model.ts`): not the run store, the orchestration, `readExecution` or the executor. It asks no receiver, takes
-  no advisory or resource lock of its own and writes nothing, not even an audit entry (the shared authentication and permission guards keep their own
-  bookkeeping). Every field is selected and mapped by name and the result is parsed with the contract's schema; a stored
-  record that does not fit answers 500 `internal_error` with the fixed text, and the server log names only the paths of
-  the contract that failed. An unknown run, a run of the engine that is not an M4a run and an ID that is not in its
-  lower-case form answer the same 404.
+  (`apps/api/src/m4a/m4a-read-model.ts`), with the bounds of the stores' transactions (`maxWait` 10 s, `timeout` 30 s;
+  Prisma's default of 5 s expired over a slow link): not the run store, the orchestration, `readExecution` or the
+  executor. It asks no receiver, takes no advisory or resource lock of its own and writes nothing, not even an audit
+  entry (the shared authentication and permission guards keep their own bookkeeping). Both reads start from the M4a
+  request, so an unknown run and a run of the engine that is not an M4a run take the same calls and answer the same 404,
+  as does an ID that is not in its lower-case form. Every field is selected and mapped by name and the result is parsed
+  with the contract's schema; a stored record that does not fit answers 500 `internal_error` with the fixed text, and
+  the server log names only the paths of the contract that failed. Any other failure inside a read (of the database or
+  its driver) is replaced at the read's boundary by a fixed error that keeps only the class of the error and its Prisma
+  code (`M4aReadFailure`, for example `PrismaClientKnownRequestError P2028`): neither the answer nor the server log has
+  the driver's message, stack or details. HTTP answers (404, 503) pass unchanged; the global exception filter is not
+  changed.
 - What the view adds to the schema's checks: a run that is `queued`, `running`, `paused`, `succeeded`,
   `rollback_requested`, `rolling_back`, `rolled_back` or `rollback_partial` without a granted decision, or that still
   waits for a decision that was recorded, is not shown (500). `dispatchedAt` is the committed claim of the send and
   nothing else; an admission comes only from the outcome that recorded the receiver's terminal answer. A pending
   revocation leaves the approval `approved` (or `stale`); only an effective one makes it `revoked`, and it releases no
-  guard. An approval that was not used by a claim and whose time ran out is `stale` with the reasons of the reservation
-  (`m4aApprovalLapsed`, the engine's one rule), judged at the API's clock when the read starts. At most 50 observations
-  are shown, oldest first: those that an outcome (its verifying look, or the newest look of the attempt before a partial
-  rollback) or a resolution rests on, and the newest of the others. `rollbackRunId` is the latest rollback requested, by
-  the order of their audit entries.
+  guard; its event must be a revocation that says `effective`, or the view is not shown. Reservation and the claim of
+  a send are not admission ("Late dispatch" above): a granted approval whose time ran out is `stale` with the reasons of
+  the reservation (`m4aApprovalLapsed`, the engine's one rule, judged at the API's clock when the read starts) until an
+  admission is proven, that is, while its attempt has no outcome with the receiver's record of an admission. The
+  outcomes that cannot exist without that record (`succeeded`, `rolled_back`, `rollback_partial`: the CHECK
+  `m4a_outcomes_send_check` and the contract tie them to it) carry it; a claimed send without an outcome, a refusal after
+  the claim, a cancel before the send and a `lost` attempt, resolved or not, do not, so their approval goes stale at its
+  deadline. At most 50 observations are shown: those that an outcome (its verifying look, or the newest look of the
+  attempt before a partial rollback) or a resolution rests on, and the newest of the others by the order of their
+  events; they are listed oldest first by `observedAt`, and by the order of their events at the same time.
+  `rollbackRunId` is the latest rollback requested, by the order of their audit entries.
+- The two reads that would otherwise scan a whole table have an index each (migration
+  `20261228120000_m4a_read_indexes`, two plain b-tree indexes and nothing else): `m4a_observations (run_id, event_seq)`
+  for the observations of a run and the look a partial rollback stands on, and `m4a_requests (rollback_of_run_id)` for
+  the latest rollback of an apply run. The exact M4a catalog that the migration coordinator demands and the runtime
+  attests has them, as plain and not unique; a database with the send results and without them is the layout
+  `pre_m4a_read_indexes`, which the coordinator upgrades and nothing else admits.
+- Accepted limit: the public numbers are counted on every read, over the run's own events, so a read costs time linear in
+  the history of that one run. That history grows only by what people and the executor do with the run (a request, a
+  decision, a revocation, a send, observations, an outcome, a resolution), never by reads, and no public number is
+  stored.
 - The public events are the eleven kinds of the contract; everything else in a run's timeline (claims, leases, steps,
   locks, the end of a run) is the engine's own and leaves no gap: the events are numbered from 1 in stored order after
   that filter and before `after` and the page, which reads `limit + 1` rows (`after` 0 and `limit` 100 by default, 200
@@ -667,9 +689,12 @@ The reads of slice 5 (PR 5a, 2026-12-28):
   event are copied by name from its kind's list: `run.created` shows only the risk of the run row (the writer stores the
   workflow, the plan hash and the number of steps), `run.cancel_requested` shows nothing (the writer stores the number
   of its audit entry).
-- Tested without a database: the projection against every example of the contract, the dense cursor over a history
-  with the engine's events, the transaction envelope and that nothing else is called, the error envelope over HTTP and
-  that the application serves the routes behind authentication. Over PostgreSQL (`m4a-reads.test.ts`, runs numbered from
+- Tested without a database: the projection against every example of the contract, the staleness of an approval in
+  each state of its attempt, the dense cursor over a history with the engine's events, the transaction envelope and its
+  bounds, that both reads start from the request and that nothing else is called, the order and the choice of the
+  observations through the read itself, the error envelope over HTTP with what the server logs of a failing database,
+  and that the application serves the routes behind authentication; the catalog, the layouts and the history of the new
+  migration in `packages/db`. Over PostgreSQL (`m4a-reads.test.ts`, runs numbered from
   `2 * M4A_SHARED_RUNS`): a run the executor finished on the emulator, a decision committed on another connection
   between two statements of a read, sessions, a pending sign-in, tokens with and without the grant, a bad Bearer next to
   a valid cookie, the one 404, and that reads change no row.

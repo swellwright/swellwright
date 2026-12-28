@@ -109,18 +109,19 @@ it(
 /** Build the old catalog and checksum history with pinned Prisma and the unedited SQL prefix. */
 async function deployPredecessor(
   owner: URL,
-  through: 'records' | 'copy' | 'snapshot' | 'launch' | 'secrets',
+  through: 'send' | 'records' | 'copy' | 'snapshot' | 'launch' | 'secrets',
 ): Promise<string[]> {
   const names = await shippedMigrations();
-  assert.equal(names.at(-1), '20261228000000_m4a_send_results');
-  assert.equal(names.at(-2), '20261227000000_m4a_records');
-  assert.equal(names.at(-3), '20261201000000_artifact_copy_attempts');
-  assert.equal(names.at(-4), '20261129160000_panel_snapshot_equality');
-  assert.equal(names.at(-5), '20261128140000_command_launch_attempts');
-  assert.equal(names.at(-6), '20261126140000_secret_destinations');
+  assert.equal(names.at(-1), '20261228120000_m4a_read_indexes');
+  assert.equal(names.at(-2), '20261228000000_m4a_send_results');
+  assert.equal(names.at(-3), '20261227000000_m4a_records');
+  assert.equal(names.at(-4), '20261201000000_artifact_copy_attempts');
+  assert.equal(names.at(-5), '20261129160000_panel_snapshot_equality');
+  assert.equal(names.at(-6), '20261128140000_command_launch_attempts');
+  assert.equal(names.at(-7), '20261126140000_secret_destinations');
   const prefix = names.slice(
     0,
-    { records: -1, copy: -2, snapshot: -3, launch: -4, secrets: -5 }[through],
+    { send: -1, records: -2, copy: -3, snapshot: -4, launch: -5, secrets: -6 }[through],
   );
   const root = await mkdtemp(join(tmpdir(), 'sw-coordinator-predecessor-'));
   const prisma = new URL('../prisma/', import.meta.url);
@@ -985,6 +986,87 @@ it(
         await login.end();
       }
       await runCoordinator(owner, runtime);
+    } finally {
+      try {
+        if (created) await client.query(`DROP SCHEMA ${quoted} CASCADE`);
+      } finally {
+        await client.end();
+      }
+    }
+  },
+);
+
+it(
+  'upgrades the send-results predecessor with the two indexes of the reads, and nothing else',
+  { skip: requiresPostgres },
+  async () => {
+    assert.ok(ownerUrl && runtimeUrl);
+    const owner = new URL(ownerUrl);
+    const runtime = new URL(runtimeUrl);
+    const schema = `sw_test_m4a_reads_${randomBytes(6).toString('hex')}`;
+    owner.searchParams.set('schema', schema);
+    runtime.searchParams.set('schema', schema);
+    const client = new pg.Client({ connectionString: owner.href, connectionTimeoutMillis: 3_000 });
+    const quoted = aclIdentifier(schema);
+    const history = `${quoted}."_prisma_migrations"`;
+    const READ_INDEXES = ['m4a_observations_run_event_idx', 'm4a_requests_rollback_of_run_idx'];
+    /** The indexes of the reads that the schema holds, with their columns and whether they are unique. */
+    const readIndexes = async () =>
+      (
+        await client.query<{ name: string; unique: boolean; columns: string[] }>(
+          `SELECT ic.relname::text AS name, i.indisunique AS unique,
+                  ARRAY(SELECT a.attname::text
+                          FROM pg_catalog.unnest(i.indkey::int2[]) WITH ORDINALITY k(attnum, ord)
+                          JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                         ORDER BY k.ord) AS columns
+             FROM pg_catalog.pg_index i
+             JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+            WHERE ic.relnamespace = $1::regnamespace AND ic.relname = ANY ($2::text[])
+            ORDER BY ic.relname`,
+          [schema, READ_INDEXES],
+        )
+      ).rows;
+    await client.connect();
+    let created = false;
+    try {
+      await client.query(`CREATE SCHEMA ${quoted}`);
+      created = true;
+      const prefix = await deployPredecessor(owner, 'send');
+      assert.equal(prefix.at(-1), '20261228000000_m4a_send_results');
+      assert.deepEqual(await readIndexes(), []);
+      // One index of the reads made ahead of its migration is a layout nobody shipped (neither shape holds).
+      await client.query(
+        `CREATE INDEX m4a_requests_rollback_of_run_idx ON ${quoted}.m4a_requests (rollback_of_run_id)`,
+      );
+      try {
+        await assert.rejects(
+          runCoordinator(owner, runtime, () => {
+            assert.fail('Rejected preflight reached deploy.');
+          }),
+          { code: 'PREFLIGHT' },
+        );
+      } finally {
+        await client.query(`DROP INDEX ${quoted}.m4a_requests_rollback_of_run_idx`);
+      }
+      await runCoordinator(owner, runtime);
+      assert.deepEqual(await readIndexes(), [
+        { name: 'm4a_observations_run_event_idx', unique: false, columns: ['run_id', 'event_seq'] },
+        {
+          name: 'm4a_requests_rollback_of_run_idx',
+          unique: false,
+          columns: ['rollback_of_run_id'],
+        },
+      ]);
+      const applied = await client.query<{ migration_name: string }>(
+        `SELECT migration_name FROM ${history} ORDER BY migration_name`,
+      );
+      assert.deepEqual(
+        applied.rows.map(({ migration_name }) => migration_name),
+        await shippedMigrations(),
+      );
+      // A second run finds the managed layout and changes nothing.
+      await runCoordinator(owner, runtime);
+      assert.equal((await readIndexes()).length, 2);
     } finally {
       try {
         if (created) await client.query(`DROP SCHEMA ${quoted} CASCADE`);

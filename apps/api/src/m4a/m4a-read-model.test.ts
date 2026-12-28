@@ -8,7 +8,7 @@ import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { NotFoundException } from '@nestjs/common';
+import { NotFoundException, type LoggerService } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import {
@@ -20,6 +20,7 @@ import {
   type M4aEventPage,
   type M4aRunView,
 } from '@swellwright/contracts';
+import { Prisma } from '@swellwright/db';
 import { ZodError } from 'zod';
 
 import { createApp } from '../bootstrap.js';
@@ -57,6 +58,29 @@ const refusedAsBroken = (error: unknown): boolean => {
 };
 
 const project = (rows: RunRows, now = NOW): M4aRunView => projectM4aRun(rows, now);
+
+/** `count` looks of the slot that prove nothing, one a second from `start`, recorded from the event `from` on. */
+const inspections = (count: number, from: number, start = '2026-12-26T11:00:00Z') =>
+  Array.from({ length: count }, (_, index) =>
+    observationRow(
+      {
+        id: `0193f5a0-7b3c-7000-8000-${(0xc000 + index).toString(16).padStart(12, '0')}`,
+        attemptId: null,
+        purpose: 'inspect',
+        observedAt: new Date(Date.parse(start) + index * 1000).toISOString(),
+        targetAlias: 'lab-one',
+        targetEpoch: 3,
+        accessRevision: 4,
+        destinationRevision: 7,
+        slot: 'unknown',
+        ownerAttemptId: null,
+        unrelatedEntries: 'unknown',
+        noLateWriter: 'not_proven',
+        ledger: 'unreadable',
+      },
+      from + index,
+    ),
+  );
 
 describe('the view of a stored M4a run', () => {
   it('gives back each example of the contract from the rows it was stored as', () => {
@@ -117,11 +141,61 @@ describe('the view of a stored M4a run', () => {
       assert.equal(late.revocation?.state, 'pending');
     });
 
-    it('stays approved once a send was possible, however late it is', () => {
-      for (const view of [runs.succeeded, runs.lost, runs.lostResolved, runs.rollbackPartial]) {
-        const approval = project(rowsOf(view), at('2026-12-27T00:00:00Z')).approval;
-        assert.equal(approval?.state, 'approved', view.id);
-        assert.deepEqual(approval.staleReasons, []);
+    // ADR 0057, "Late dispatch": reservation and the claim of a send are not admission; only the receiver's record of
+    // one ends the time in which the approval can still go stale.
+    const LATE = at('2026-12-27T00:00:00Z');
+    const LATE_REASONS = ['approval_age_exceeded', 'window_closed', 'evidence_expired'];
+    /** A send was claimed and the receiver answered for it: refused (no admission), or admitted and then failed. */
+    const failedAfterClaim = (admitted: boolean): RunRows => {
+      const rows = rowsOf(runs.succeeded);
+      rows.run = { ...rows.run, state: 'failed' };
+      rows.outcome = rows.outcome && {
+        ...rows.outcome,
+        outcome: 'failed',
+        failure: admitted ? 'terminal_accounted' : 'definite_rejection',
+        admittedAt: admitted ? rows.outcome.admittedAt : null,
+        admissionReceiverSeq: admitted ? rows.outcome.admissionReceiverSeq : null,
+        verifiedByObservationId: null,
+      };
+      rows.required = [];
+      rows.requiredIds = [];
+      return rows;
+    };
+    const claimedOnly = (): RunRows => {
+      const rows = rowsOf(runs.revocationPending);
+      rows.revocation = null;
+      rows.run = { ...rows.run, state: 'running' };
+      rows.dispatch = { kind: 'claimed', at: new Date('2026-12-26T10:03:10Z') };
+      return rows;
+    };
+
+    it('goes stale after its deadline while no admission is proven, a claimed send included', () => {
+      for (const [name, rows] of [
+        ['claimed, no outcome', claimedOnly()],
+        ['refused after the claim', failedAfterClaim(false)],
+        ['lost', rowsOf(runs.lost)],
+        ['lost and resolved', rowsOf(runs.lostResolved)],
+      ] as const) {
+        assert.equal(project(rows).approval?.state, 'approved', `${name}, in time`);
+        const late = project(rows, LATE);
+        assert.equal(late.approval?.state, 'stale', name);
+        assert.deepEqual(late.approval.staleReasons, LATE_REASONS, name);
+        assert.equal(late.attempt?.admission, null, name);
+        assert.notEqual(late.attempt.dispatchedAt, null, name);
+      }
+    });
+
+    it('stays approved after its deadline once an admission is proven', () => {
+      for (const [name, rows] of [
+        ['succeeded', rowsOf(runs.succeeded)],
+        ['rolled back', rowsOf(runs.rolledBack)],
+        ['partly rolled back', rowsOf(runs.rollbackPartial)],
+        ['admitted, then failed', failedAfterClaim(true)],
+      ] as const) {
+        const late = project(rows, LATE);
+        assert.equal(late.approval?.state, 'approved', name);
+        assert.deepEqual(late.approval.staleReasons, [], name);
+        assert.notEqual(late.attempt?.admission, null, name);
       }
     });
 
@@ -232,28 +306,6 @@ describe('the view of a stored M4a run', () => {
   });
 
   describe('the observations', () => {
-    const inspections = (count: number, from: number) =>
-      Array.from({ length: count }, (_, index) =>
-        observationRow(
-          {
-            id: `0193f5a0-7b3c-7000-8000-${(0xc000 + index).toString(16).padStart(12, '0')}`,
-            attemptId: null,
-            purpose: 'inspect',
-            observedAt: new Date(Date.parse('2026-12-26T11:00:00Z') + index * 1000).toISOString(),
-            targetAlias: 'lab-one',
-            targetEpoch: 3,
-            accessRevision: 4,
-            destinationRevision: 7,
-            slot: 'unknown',
-            ownerAttemptId: null,
-            unrelatedEntries: 'unknown',
-            noLateWriter: 'not_proven',
-            ledger: 'unreadable',
-          },
-          from + index,
-        ),
-      );
-
     it('shows at most 50, oldest first, and always the one a resolution rests on', () => {
       const rows = rowsOf(runs.lostResolved);
       const later = inspections(60, 200);
@@ -277,6 +329,38 @@ describe('the view of a stored M4a run', () => {
         assert.equal(shown.length, 50);
         assert.equal(shown[0]?.id, view.observations[0]?.id);
       }
+    });
+
+    it('shows them oldest first by when they were made, and picks the newest 50 by their records', () => {
+      const rows = rowsOf(runs.lostResolved);
+      // Recorded in one order, made in the opposite one (a look is dated from when it was asked for).
+      const later = inspections(60, 200).map((row, index) => ({
+        ...row,
+        observedAt: new Date(Date.parse('2026-12-26T12:00:00Z') - index * 1000),
+      }));
+      rows.newest = [...later].reverse().slice(0, 50);
+      const view = project(rows);
+      assert.equal(view.observations.length, 50);
+      const kept = later.slice(11);
+      assert.deepEqual(
+        view.observations.map((seen) => seen.id),
+        [
+          runs.lostResolved.resolution?.observationId,
+          ...[...kept].reverse().map((row) => row.observationId),
+        ],
+      );
+      // At the same time, the record decides.
+      const tied = rowsOf(runs.lostResolved);
+      tied.newest = inspections(3, 200).map((row) => ({
+        ...row,
+        observedAt: new Date('2026-12-26T12:00:00Z'),
+      }));
+      assert.deepEqual(
+        project(tied)
+          .observations.slice(1)
+          .map((seen) => seen.id),
+        tied.newest.map((row) => row.observationId),
+      );
     });
 
     it('refuses a record that rests on an observation the run does not have', () => {
@@ -474,10 +558,9 @@ describe('a read of an M4a run', () => {
     seed(db, runs.succeeded);
     await read(db).run(runs.succeeded.id);
     await read(db).events(runs.succeeded.id, {});
-    assert.deepEqual(db.transactions, [
-      { isolationLevel: 'RepeatableRead' },
-      { isolationLevel: 'RepeatableRead' },
-    ]);
+    // The bounds of the stores' transactions: Prisma's default of 5 s is not enough for a read over a slow link.
+    const envelope = { isolationLevel: 'RepeatableRead', maxWait: 10_000, timeout: 30_000 };
+    assert.deepEqual(db.transactions, [envelope, envelope]);
     const statements = db.calls.filter((call) => call.startsWith('SET'));
     assert.deepEqual(statements, ['SET TRANSACTION READ ONLY', 'SET TRANSACTION READ ONLY']);
     assert.equal(db.calls[0], 'SET TRANSACTION READ ONLY');
@@ -502,8 +585,83 @@ describe('a read of an M4a run', () => {
     await model.run(runs.awaitingApproval.id);
     await model.events(runs.awaitingApproval.id, {});
     assert.equal(marks.length, 2);
-    assert.deepEqual(db.calls.slice(0, 2), ['SET TRANSACTION READ ONLY', 'run.findUnique']);
+    assert.deepEqual(db.calls.slice(0, 2), ['SET TRANSACTION READ ONLY', 'm4aRequest.findUnique']);
     assert.equal(marks[0], 2);
+  });
+
+  it('starts both reads from the request, so an unknown run and a run of the engine take the same calls', async () => {
+    const db = new FakeDatabase();
+    seed(db, runs.succeeded);
+    const engineRun = { ...rowsOf(runs.awaitingApproval).run, workflowKey: 'other.workflow.v1' };
+    db.tables.run.push(engineRun);
+    const callsOf = async (read: (model: M4aReadModel) => Promise<unknown>) => {
+      const one = new FakeDatabase();
+      one.tables.run.push(...db.tables.run);
+      one.tables.m4aRequest.push(...db.tables.m4aRequest);
+      await assert.rejects(read(new M4aReadModel(one.database, () => NOW)), NotFoundException);
+      return one.calls;
+    };
+    for (const read of [
+      (id: string) => (model: M4aReadModel) => model.run(id),
+      (id: string) => (model: M4aReadModel) => model.events(id, {}),
+    ]) {
+      const unknown = await callsOf(read('0193f5a0-7b3c-7000-8000-00000000dead'));
+      const engine = await callsOf(read(engineRun.id));
+      assert.deepEqual(engine, unknown);
+      assert.deepEqual(unknown, ['SET TRANSACTION READ ONLY', 'm4aRequest.findUnique']);
+    }
+  });
+
+  it('looks for the proof of a partial rollback among the observations of its run, by the index of the run', async () => {
+    const db = new FakeDatabase();
+    seed(db, runs.rollbackPartial);
+    await read(db).run(runs.rollbackPartial.id);
+    const looks = db.reads.filter(({ call }) => call.startsWith('m4aObservation.'));
+    assert.ok(looks.length > 0);
+    for (const { call, args } of looks) {
+      assert.equal(args.where?.['runId'], runs.rollbackPartial.id, call);
+    }
+    const basis = looks.find(({ call }) => call === 'm4aObservation.findFirst');
+    assert.deepEqual(basis?.args.orderBy, { eventSeq: 'desc' });
+  });
+
+  it('refuses an effective revocation whose event does not say it is effective', async () => {
+    const db = new FakeDatabase();
+    const rows = seed(db, runs.revokedBeforeAdmission);
+    const shown = await read(db).run(runs.revokedBeforeAdmission.id);
+    assert.equal(shown.approval?.revocation?.state, 'effective');
+    const event = db.tables.runEvent.find(
+      (row) =>
+        row['seq'] === rows.effect?.eventSeq && row['runId'] === runs.revokedBeforeAdmission.id,
+    );
+    assert.ok(event !== undefined);
+    assert.deepEqual(event['data'], { state: 'effective' });
+    for (const data of [{ state: 'pending' }, {}, null]) {
+      event['data'] = data;
+      await assert.rejects(read(db).run(runs.revokedBeforeAdmission.id), refusedAsBroken);
+    }
+  });
+
+  it('keeps the observation a verified outcome or a resolution rests on, when it is older than the newest 50', async () => {
+    for (const [view, kept] of [
+      [runs.succeeded, runs.succeeded.attempt?.verifiedByObservationId],
+      [runs.lostResolved, runs.lostResolved.resolution?.observationId],
+    ] as const) {
+      assert.ok(typeof kept === 'string');
+      const db = new FakeDatabase();
+      seed(db, view);
+      const later = inspections(60, 500);
+      db.tables.m4aObservation.push(...later.map((row) => ({ ...row, runId: view.id })));
+      const shown = await read(db).run(view.id);
+      assert.equal(shown.observations.length, 50, view.id);
+      assert.equal(shown.observations[0]?.id, kept, view.id);
+      // The others are the newest 49 by their records, oldest first.
+      assert.deepEqual(
+        shown.observations.slice(1).map((seen) => seen.id),
+        later.slice(11).map((row) => row.observationId),
+        view.id,
+      );
+    }
   });
 
   it('numbers the public events from 1 without gaps, whatever the engine wrote between them', async () => {
@@ -643,7 +801,24 @@ describe('a read of an M4a run', () => {
 
 const config = loadConfig({ SW_LOG_LEVEL: 'silent', NODE_ENV: 'test' }, '0.0.0-test');
 
-async function readsApp(db: FakeDatabase): Promise<{ base: string; close: () => Promise<void> }> {
+/** A logger that keeps every line it is given, whatever its level. */
+function capturingLogger(): { logger: LoggerService; lines: string[] } {
+  const lines: string[] = [];
+  const keep = (...parts: unknown[]): void => {
+    lines.push(
+      parts.map((part) => (part instanceof Error ? (part.stack ?? '') : String(part))).join(' '),
+    );
+  };
+  return {
+    lines,
+    logger: { log: keep, error: keep, warn: keep, debug: keep, verbose: keep, fatal: keep },
+  };
+}
+
+async function readsApp(
+  db: FakeDatabase,
+  logger: LoggerService | false = false,
+): Promise<{ base: string; close: () => Promise<void> }> {
   const app = await NestFactory.create<NestExpressApplication>(
     {
       module: class ReadsModule {},
@@ -652,7 +827,7 @@ async function readsApp(db: FakeDatabase): Promise<{ base: string; close: () => 
     },
     // Nest declares its options as classes and documents a plain object as the way to pass them.
     // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment
-    { logger: false },
+    { logger },
   );
   app.use(requestContext);
   app.setGlobalPrefix(API_PREFIX);
@@ -719,21 +894,38 @@ describe('the reads of an M4a run over HTTP', () => {
     }
   });
 
-  it('answers 500 with the fixed text, and nothing of the driver, when the database fails', async () => {
+  it('answers 500 with the fixed text, and logs nothing of the driver but its class and code, when the database fails', async () => {
+    const MARK = 'sw-marker-7f3a node.example.org';
     const view = `/runs/${runs.succeeded.id}`;
     const page = `/runs/${runs.succeeded.id}/events`;
-    const cases: [string, string[]][] = [
-      ['run.findUnique', [view, page]],
-      ['m4aAttempt.findUnique', [view]],
-      ['runEvent.findMany', [page]],
+    const known = (): Error => {
+      const error = new Prisma.PrismaClientKnownRequestError(`Transaction expired: ${MARK}`, {
+        code: 'P2028',
+        clientVersion: '0.0.0-test',
+        meta: { detail: MARK },
+      });
+      error.stack = `PrismaClientKnownRequestError: ${MARK}\n    at driver (${MARK}:1:1)`;
+      return error;
+    };
+    const plain = (): Error => {
+      const error = new Error(`driver: connection to ${MARK} reset`);
+      error.stack = `Error: ${MARK}\n    at socket (${MARK}:1:1)`;
+      return error;
+    };
+    const cases: [string, () => Error, string, string[]][] = [
+      ['m4aRequest.findUnique', known, 'PrismaClientKnownRequestError P2028', [view, page]],
+      ['m4aAttempt.findUnique', plain, 'Error', [view]],
+      ['runEvent.findMany', known, 'PrismaClientKnownRequestError P2028', [page]],
     ];
-    for (const [call, paths] of cases) {
+    for (const [call, make, kept, paths] of cases) {
       const db = new FakeDatabase();
       seed(db, runs.succeeded);
-      db.failing = { call, error: new Error('driver: connection to node.example.org reset') };
-      const app = await readsApp(db);
+      db.failing = { call, error: make() };
+      const { logger, lines } = capturingLogger();
+      const app = await readsApp(db, logger);
       try {
         for (const path of paths) {
+          lines.length = 0;
           const res = await fetch(`${app.base}${path}`);
           assert.equal(res.status, 500, `${call} ${path}`);
           const text = await res.text();
@@ -742,11 +934,42 @@ describe('the reads of an M4a run over HTTP', () => {
             { code: body.error.code, message: body.error.message, details: body.error.details },
             { code: 'internal_error', message: 'Internal error.', details: undefined },
           );
-          assert.ok(!text.includes('example.org') && !text.includes('driver'), `${call} ${path}`);
+          assert.ok(!text.includes('sw-marker') && !text.includes('driver'), `${call} ${path}`);
+          const log = lines.join('\n');
+          assert.ok(log.length > 0, 'the failure is logged');
+          assert.ok(!log.includes('sw-marker') && !log.includes('example.org'), log);
+          assert.ok(
+            log.includes(`The database failed during a read of an M4a run (${kept}).`),
+            log,
+          );
         }
       } finally {
         await app.close();
       }
+    }
+  });
+
+  it('passes a broken record and a missing run through unchanged', async () => {
+    const db = new FakeDatabase();
+    seed(db, runs.succeeded);
+    const request = db.tables.m4aRequest[0] ?? {};
+    request['plan'] = { not: 'a plan' };
+    const { logger, lines } = capturingLogger();
+    const app = await readsApp(db, logger);
+    try {
+      const broken = await fetch(`${app.base}/runs/${runs.succeeded.id}`);
+      assert.equal(broken.status, 500);
+      assert.ok(
+        lines.join('\n').includes('A stored M4a run does not match the contract: the plan'),
+      );
+      const missing = await fetch(`${app.base}/runs/0193f5a0-7b3c-7000-8000-00000000dead`);
+      assert.equal(missing.status, 404);
+      assert.equal(
+        ApiErrorSchema.parse(await missing.json()).error.message,
+        'There is no such run.',
+      );
+    } finally {
+      await app.close();
     }
   });
 

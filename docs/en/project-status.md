@@ -99,7 +99,11 @@ installation through the commit, which the product does not have, so there it wr
 and resolves nothing (a look of the slot can still be recorded, which only refutes).
 Two read routes exist (PR 5a, OpenAPI 0.35.0): `GET /runs/{id}` and `GET /runs/{id}/events`
 show an M4a run and its public events from committed records, in one read-only snapshot, to a
-session or token with `runs:read`; they ask no receiver and write nothing. No route starts,
+session or token with `runs:read`; they ask no receiver and write nothing. An approval whose
+time ran out shows as stale until the receiver's record of an admission is proven (a claimed
+send alone is not one), and a database failure is logged as a fixed error with only its class
+and Prisma code. A migration (`20261228120000_m4a_read_indexes`) adds two plain indexes for
+these reads and nothing else. No route starts,
 approves, revokes, cancels or rolls back a run, and there is no screen or real receiver; no
 action has been run and no host was contacted: the emulator proves nothing about a server, its
 clock or a restore.

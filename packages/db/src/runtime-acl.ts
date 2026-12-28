@@ -8,6 +8,7 @@ import {
   M4A_CTES,
   M4A_RECORDS_SHAPE,
   M4A_ROUTINE,
+  M4A_SEND_RESULTS_SHAPE,
   M4A_SHAPE,
   M4A_TABLES,
   M4A_TRIGGER_TYPES,
@@ -681,6 +682,7 @@ const COORDINATOR = `/* acl: coordinator */
     ${COPY_SHAPE} AS copy_shape,
     (SELECT count(*)::int FROM m4a_relations) AS m4a_tables,
     ${M4A_SHAPE} AS m4a_shape,
+    ${M4A_SEND_RESULTS_SHAPE} AS m4a_send_results_shape,
     ${M4A_RECORDS_SHAPE} AS m4a_records_shape,
     ((SELECT count(*) FROM columns) = 8 AND NOT EXISTS (
       SELECT 1 FROM expected e LEFT JOIN columns c USING (name)
@@ -987,9 +989,13 @@ export type ManagedMigrationLayout =
   | 'pre_artifact_copy_attempts'
   | 'pre_m4a_records'
   | 'pre_m4a_send_results'
+  | 'pre_m4a_read_indexes'
   | 'managed';
 
-/** What `20261228000000_m4a_send_results` added as a table: absent exactly in the layouts before `managed`. */
+/**
+ * What `20261228000000_m4a_send_results` added as a table: absent exactly in the layouts before `pre_m4a_read_indexes`
+ * (which the indexes of the reads alone tell from `managed`).
+ */
 const SEND_RESULT_TABLES: readonly string[] = M4A_TABLES.filter(
   (name) => !m4aTablesOf('records').includes(name),
 );
@@ -1037,6 +1043,7 @@ export async function assertRuntimeMigrationScope(
     copy_shape: boolean;
     m4a_tables: number;
     m4a_shape: boolean;
+    m4a_send_results_shape: boolean;
     m4a_records_shape: boolean;
     history_shape: boolean;
   }>(COORDINATOR, [schema]);
@@ -1069,19 +1076,23 @@ export async function assertRuntimeMigrationScope(
     scope.copy_tables !== (copyHeld ? COPY_TABLES.length : 0) ||
     (copyHeld && !scope.copy_shape) ||
     scope.m4a_tables !== m4aTables ||
-    // The send results come only on top of the exact records, and the records only as their migration left them.
-    (sendHeld && !scope.m4a_shape) ||
+    // The send results come only on top of the exact records, and the records only as their migration left them; with
+    // the send results the catalog is either exactly as their migration left it or exactly the current one, with the
+    // indexes of the reads (the two shapes differ in those indexes, so at most one of them holds).
+    (sendHeld && !scope.m4a_shape && !scope.m4a_send_results_shape) ||
     (m4aHeld && !sendHeld && !scope.m4a_records_shape) ||
     scope.revision_columns !== (scope.equality_column ? 3 : 0) ||
     !sameNames(scope.enums, COORDINATOR_ENUMS) ||
     (scope.equality_column && !scope.launch_column) ||
     (copyHeld && !scope.equality_column) ||
     (m4aHeld && !copyHeld) ||
-    (phase === 'reconcile' && !sendHeld)
+    (phase === 'reconcile' && !(sendHeld && scope.m4a_shape))
   )
     throw reject();
   return sendHeld
-    ? 'managed'
+    ? scope.m4a_shape
+      ? 'managed'
+      : 'pre_m4a_read_indexes'
     : m4aHeld
       ? 'pre_m4a_send_results'
       : copyHeld

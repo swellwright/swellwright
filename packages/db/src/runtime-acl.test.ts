@@ -95,6 +95,7 @@ function fixture() {
     copy_shape: true,
     m4a_tables: M4A_TABLES.length as number,
     m4a_shape: true,
+    m4a_send_results_shape: false,
     m4a_records_shape: false,
     history_shape: true,
   };
@@ -104,18 +105,29 @@ function fixture() {
       if (index >= 0) objects.splice(index, 1);
     }
   };
+  /** The indexes of the reads are not in the inventory (it lists no index): only the shape of the catalog tells. */
+  const withoutReadIndexes = () => {
+    coordinator = { ...coordinator, m4a_shape: false, m4a_send_results_shape: true };
+  };
   const withoutSendResults = () => {
     drop(SEND_RESULT_OBJECTS);
     coordinator = {
       ...coordinator,
       m4a_tables: M4A_TABLES.length - 1,
       m4a_shape: false,
+      m4a_send_results_shape: false,
       m4a_records_shape: true,
     };
   };
   const withoutM4aRecords = () => {
     drop(M4A_OBJECTS);
-    coordinator = { ...coordinator, m4a_tables: 0, m4a_shape: false, m4a_records_shape: false };
+    coordinator = {
+      ...coordinator,
+      m4a_tables: 0,
+      m4a_shape: false,
+      m4a_send_results_shape: false,
+      m4a_records_shape: false,
+    };
   };
   let reads = 0;
   const client = {
@@ -145,7 +157,9 @@ function fixture() {
     refuseDefaults: () => {
       unsafeDefaults = true;
     },
-    /** The catalog before the newest migration: the M4a records as they were, without the send results. */
+    /** The catalog before the newest migration: the send results as they were, without the indexes of the reads. */
+    withoutReadIndexes,
+    /** The catalog before that: the M4a records as they were, without the send results. */
     withoutSendResults,
     /** The catalog before the M4a records. */
     withoutM4aRecords,
@@ -182,7 +196,16 @@ it('accepts a genuinely empty scope only for preflight, and a complete owned cat
     await assertRuntimeMigrationScope(full.client, schema, role, 'reconcile'),
     'managed',
   );
-  // Every predecessor layout lacks the send results; none of them is accepted for reconcile.
+  // Every predecessor layout lacks the indexes of the reads; none of them is accepted for reconcile.
+  full.withoutReadIndexes();
+  assert.equal(
+    await assertRuntimeMigrationScope(full.client, schema, role, 'preflight'),
+    'pre_m4a_read_indexes',
+  );
+  await assert.rejects(assertRuntimeMigrationScope(full.client, schema, role, 'reconcile'), {
+    reason: 'unexpected_catalog',
+  });
+  // The ones before it lack the send results as well.
   full.withoutSendResults();
   assert.equal(
     await assertRuntimeMigrationScope(full.client, schema, role, 'preflight'),
@@ -355,6 +378,17 @@ it('refuses half-present, drifted or unprotected M4a records before Prisma', asy
     (f: ReturnType<typeof fixture>) => {
       f.withoutSendResults();
       f.objects.push({ kind: 'trigger', name: 'm4a_send_results_append_only', valid: true });
+    },
+    // With the send results, neither the current shape nor the one their migration left (an index of the reads that is
+    // missing, unique, on other columns, or one too many).
+    (f: ReturnType<typeof fixture>) => {
+      f.withoutReadIndexes();
+      f.coordinator({ m4a_send_results_shape: false });
+    },
+    // The send-results shape without the send-result table is the records' drift, not a layout.
+    (f: ReturnType<typeof fixture>) => {
+      f.withoutSendResults();
+      f.coordinator({ m4a_records_shape: false, m4a_send_results_shape: true });
     },
   ]) {
     const f = fixture();

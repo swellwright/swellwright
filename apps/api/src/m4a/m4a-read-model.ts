@@ -1,12 +1,13 @@
 // The read side of the M4a runs (ADR 0057, Delivery PR 5a): `GET /runs/{id}` and `GET /runs/{id}/events`. Everything a
 // read shows comes from what the database committed, read in one snapshot (a RepeatableRead, read-only transaction), so
 // the run, its approval, its attempt, its observations and the numbers of its events always belong to the same moment.
-// A read asks no receiver, takes no lock and writes nothing; it does not go through the run store, the orchestration or
-// the executor. Every field is selected and mapped by name, and the result is checked against the contract before it is
-// returned: a stored record that does not fit answers 500, and neither its values nor the issues of the check leave the
-// server (the message names only the field of the contract).
+// A read asks no receiver, takes no advisory or resource lock and writes nothing; it does not go through the run store,
+// the orchestration or the executor. Every field is selected and mapped by name, and the result is checked against the
+// contract before it is returned: a stored record that does not fit answers 500, and neither its values nor the issues
+// of the check leave the server (the message names only the field of the contract). A failure of the database is
+// replaced at the boundary of the read by a fixed error that keeps only its class and Prisma code.
 
-import { NotFoundException } from '@nestjs/common';
+import { HttpException, NotFoundException } from '@nestjs/common';
 import {
   M4A_EVENTS_PAGE_DEFAULT,
   M4A_UNVERIFIED,
@@ -75,6 +76,12 @@ const GRANTED_STATES: ReadonlySet<string> = new Set([
   'succeeded',
   'rollback_requested',
   'rolling_back',
+  'rolled_back',
+  'rollback_partial',
+]);
+/** The outcomes that stand on the receiver's record of an admission and cannot be stored without it. */
+const ADMITTED_OUTCOMES: ReadonlySet<string> = new Set([
+  'succeeded',
   'rolled_back',
   'rollback_partial',
 ]);
@@ -255,30 +262,52 @@ export interface M4aRunRows {
 
 /**
  * The public number of the stored event `raw`: how many public events of the run come up to it. The event itself must be
- * of the kind that the record says it wrote, so that a number shown always points at the event it names.
+ * of the kind that the record says it wrote (and, for an effective revocation, say that it is effective), so that a number
+ * shown always points at the event it names.
  */
-async function publicSeqOf(tx: Tx, runId: string, raw: number, type: PublicType): Promise<number> {
-  const event = await tx.runEvent.findFirst({ where: { runId, seq: raw }, select: { type: true } });
+async function publicSeqOf(
+  tx: Tx,
+  runId: string,
+  raw: number,
+  type: PublicType,
+  state?: string,
+): Promise<number> {
+  const event = await tx.runEvent.findFirst({
+    where: { runId, seq: raw },
+    select: { type: true, data: true },
+  });
   if (event?.type !== type) {
     throw new M4aReadError(`the event of a record is not ${type}`);
+  }
+  if (state !== undefined) {
+    const data = event.data;
+    const said =
+      typeof data === 'object' && data !== null && !Array.isArray(data) ? data['state'] : undefined;
+    if (said !== state) {
+      throw new M4aReadError(`the event ${type} of a record does not say ${state}`);
+    }
   }
   return tx.runEvent.count({ where: { runId, type: PUBLIC_TYPES, seq: { lte: raw } } });
 }
 
-/** The rows of the run, or null when there is no such M4a run. `between` runs after the first read (a test's seam). */
+/**
+ * The rows of the run, or null when there is no such M4a run. The first read is of the request, so that an unknown ID and
+ * a run of the engine that is not an M4a run take the same calls. `between` runs after it (a test's seam).
+ */
 export async function readM4aRunRows(
   tx: Tx,
   runId: string,
   between: () => Promise<void>,
 ): Promise<M4aRunRows | null> {
-  const run = await tx.run.findUnique({ where: { id: runId }, select: RUN });
-  if (run === null) {
-    return null;
-  }
-  await between();
   const request = await tx.m4aRequest.findUnique({ where: { runId }, select: REQUEST });
   if (request === null) {
     return null;
+  }
+  await between();
+  const run = await tx.run.findUnique({ where: { id: runId }, select: RUN });
+  if (run === null) {
+    // A key of the request names the run: in one snapshot, a request without its run is a broken record.
+    throw new M4aReadError('the request has no run');
   }
   const decision = await tx.m4aDecision.findUnique({ where: { runId }, select: DECISION });
   const revocation = await tx.m4aRevocation.findUnique({
@@ -312,11 +341,12 @@ export async function readM4aRunRows(
           where: { evidenceId: resolution.evidenceId },
           select: EVIDENCE,
         });
-  // A partial rollback stands on the newest look of its attempt before its outcome (the settlement's basis).
+  // A partial rollback stands on the newest look of its attempt before its outcome (the settlement's basis). The look
+  // is of this run, so the read goes by the index of the run's observations in the order of their events.
   const basis =
     outcome?.outcome === 'rollback_partial'
       ? await tx.m4aObservation.findFirst({
-          where: { attemptId: request.attemptId, eventSeq: { lt: outcome.eventSeq } },
+          where: { runId, attemptId: request.attemptId, eventSeq: { lt: outcome.eventSeq } },
           orderBy: { eventSeq: 'desc' },
           select: { observationId: true },
         })
@@ -362,7 +392,7 @@ export async function readM4aRunRows(
   const revokedEventSeq =
     effect === null
       ? null
-      : await publicSeqOf(tx, runId, effect.eventSeq, 'm4a.approval.revocation');
+      : await publicSeqOf(tx, runId, effect.eventSeq, 'm4a.approval.revocation', 'effective');
   return {
     run,
     request,
@@ -398,14 +428,14 @@ export async function readM4aEventRows(
   limit: number,
   between: () => Promise<void>,
 ): Promise<M4aEventRows | null> {
-  const run = await tx.run.findUnique({ where: { id: runId }, select: { risk: true } });
-  if (run === null) {
-    return null;
-  }
-  await between();
   const request = await tx.m4aRequest.findUnique({ where: { runId }, select: { runId: true } });
   if (request === null) {
     return null;
+  }
+  await between();
+  const run = await tx.run.findUnique({ where: { id: runId }, select: { risk: true } });
+  if (run === null) {
+    throw new M4aReadError('the request has no run');
   }
   // The public events are numbered from 1 in their stored order after the engine's own are left out, so the number of
   // an event is its place among them: a page past `after` skips exactly `after` of them.
@@ -487,8 +517,9 @@ function observationView(row: M4aObservationRow): M4aObservationView {
 }
 
 /**
- * At most 50 observations, oldest first: those an outcome or a resolution rests on, and the newest of the others. (The
- * cast fields are checked by the contract with the whole view.)
+ * At most 50 observations: those an outcome or a resolution rests on, and the newest of the others by the order they
+ * were recorded in. They are shown oldest first, as the contract has it: by when each was made, and at the same time by
+ * the order they were recorded in. (The cast fields are checked by the contract with the whole view.)
  */
 function shownObservations(rows: M4aRunRows): M4aObservationView[] {
   const required = new Map(rows.required.map((row) => [row.observationId, row]));
@@ -499,7 +530,9 @@ function shownObservations(rows: M4aRunRows): M4aObservationView[] {
   }
   const others = rows.newest.filter((row) => !required.has(row.observationId));
   const shown = [...required.values(), ...others.slice(0, OBSERVATIONS_SHOWN - required.size)];
-  return shown.sort((a, b) => a.eventSeq - b.eventSeq).map(observationView);
+  return shown
+    .sort((a, b) => a.observedAt.getTime() - b.observedAt.getTime() || a.eventSeq - b.eventSeq)
+    .map(observationView);
 }
 
 /** The view of the run at `now` (the time an approval is judged stale at). */
@@ -538,6 +571,12 @@ export function projectM4aRun(rows: M4aRunRows, now: number): M4aRunView {
   }
 
   const sent = dispatch?.kind === 'claimed';
+  // Reservation and the claim of a send are not admission (ADR 0057, "Late dispatch"): until the receiver's record of an
+  // admission is proven, a granted approval can still go stale. Only the outcome holds that record, and the outcomes that
+  // cannot exist without one (`succeeded`, `rolled_back`, `rollback_partial`: a CHECK of `m4a_outcomes` and the contract
+  // tie them to it) always carry it; a refusal, a cancel and a loss never do.
+  const admitted =
+    outcome !== null && (outcome.admittedAt !== null || ADMITTED_OUTCOMES.has(outcome.outcome));
   let state: M4aApprovalState = 'pending';
   let staleReasons: M4aStaleReason[] = [];
   if (decision?.decision === 'rejected') {
@@ -546,8 +585,7 @@ export function projectM4aRun(rows: M4aRunRows, now: number): M4aRunView {
     if (effect !== null) {
       state = 'revoked';
     } else {
-      // Once a send was possible the approval was used in time; before that, one whose time ran out is stale.
-      staleReasons = sent
+      staleReasons = admitted
         ? []
         : m4aApprovalLapsed(
             {
@@ -735,16 +773,66 @@ export class M4aReadModel {
     return projectM4aEventPage(rows, after, limit);
   }
 
-  /** One RepeatableRead transaction, made read-only before its first read: one snapshot, and no way to write in it. */
-  private snapshot<T>(work: (tx: Tx) => Promise<T>): Promise<T> {
-    return requireDatabase(this.database).client.$transaction(
-      async (tx) => {
-        await tx.$executeRaw`SET TRANSACTION READ ONLY`;
-        return work(tx);
-      },
-      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
-    );
+  /**
+   * One RepeatableRead transaction, made read-only before its first read: one snapshot, and no way to write in it. It has
+   * the bounds of the stores' transactions (Prisma's default of 5 s is too short for a read over a slow link). A failure
+   * of the database leaves it as a fixed error (`M4aReadFailure`).
+   */
+  private async snapshot<T>(work: (tx: Tx) => Promise<T>): Promise<T> {
+    const database = requireDatabase(this.database);
+    try {
+      return await database.client.$transaction(
+        async (tx) => {
+          await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+          return work(tx);
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, ...READ_TX },
+      );
+    } catch (error) {
+      throw readBoundary(error);
+    }
   }
+}
+
+/** The bounds of a read's transaction: those of the run store and the M4a stores. */
+const READ_TX = { maxWait: 10_000, timeout: 30_000 } as const;
+
+/**
+ * A failure of the database during a read. It answers 500 like any unexpected error, and what the server logs of it is
+ * this fixed text with the class of the error and its Prisma code: never the driver's message, its stack or its details,
+ * which can name hosts, tables, statements or stored values.
+ */
+export class M4aReadFailure extends Error {
+  constructor(kind: string) {
+    super(`The database failed during a read of an M4a run (${kind}).`);
+    this.name = 'M4aReadFailure';
+    // The stack of this error is only its message: where it was made is the boundary below, and says nothing more.
+    this.stack = `${this.name}: ${this.message}`;
+  }
+}
+
+const NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/u;
+const PRISMA_CODE = /^P\d{4}$/u;
+
+/**
+ * What a read lets through of an error: an HTTP answer (404, 503) and a stored record that does not fit (`M4aReadError`,
+ * whose message names only the contract) as they are; anything else as an `M4aReadFailure` that keeps the class name and
+ * the Prisma code (`P2028`) of the error, both checked against their form, and nothing else of it.
+ */
+function readBoundary(error: unknown): Error {
+  if (error instanceof HttpException || error instanceof M4aReadError) {
+    return error;
+  }
+  let kind = 'unknown';
+  if (error instanceof Error) {
+    const name = error.constructor.name;
+    kind = NAME.test(name) ? name : 'Error';
+    const code: unknown = (error as { code?: unknown }).code;
+    if (typeof code === 'string' && PRISMA_CODE.test(code)) {
+      kind = `${kind} ${code}`;
+    }
+  }
+  return new M4aReadFailure(kind);
 }
 
 function canonical(id: string): string {

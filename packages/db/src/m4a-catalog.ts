@@ -1,6 +1,7 @@
-// The exact catalog of the M4a records (ADR 0057, migrations `20261227000000_m4a_records` and
-// `20261228000000_m4a_send_results`, see `M4aCatalogVersion`): every column, every CHECK as
-// PostgreSQL 17 deparses it, every primary key, unique index and foreign key (with its referenced columns, actions and
+// The exact catalog of the M4a records (ADR 0057, migrations `20261227000000_m4a_records`,
+// `20261228000000_m4a_send_results` and `20261228120000_m4a_read_indexes`, see `M4aCatalogVersion`): every column, every
+// CHECK as PostgreSQL 17 deparses it, every primary key, index (unique or, for the reads, not) and foreign key (with its
+// referenced columns, actions and
 // deferrability), the append-only triggers, the triggers that bind a record to its own audit event, the bodies of their
 // two routines, and the internal triggers through which PostgreSQL enforces the foreign keys (all enabled: a key whose
 // triggers are disabled checks nothing). The migration coordinator demands it of a schema that holds the tables, and the
@@ -27,10 +28,21 @@ export const M4A_TABLES = [
 
 /**
  * The versions of the catalog that a database may hold: `records` as `20261227000000_m4a_records` left it (the twelve
- * tables, which the migration coordinator admits as the layout `pre_m4a_send_results`), `current` with
- * `20261228000000_m4a_send_results` on top. The runtime attests `current` only.
+ * tables, which the migration coordinator admits as the layout `pre_m4a_send_results`), `send_results` with
+ * `20261228000000_m4a_send_results` on top (the layout `pre_m4a_read_indexes`), and `current` with
+ * `20261228120000_m4a_read_indexes` on top of that. The runtime attests `current` only.
  */
-export type M4aCatalogVersion = 'records' | 'current';
+export type M4aCatalogVersion = 'records' | 'send_results' | 'current';
+
+/**
+ * The version an object first appears in, as the expected rows carry it: 1 for `records`, 2 for what the send results
+ * added, 3 for the indexes of the reads. A shape of a version compares the rows of that version and before.
+ */
+const VERSION_NUMBER: Readonly<Record<M4aCatalogVersion, number>> = {
+  records: 1,
+  send_results: 2,
+  current: 3,
+};
 
 /** The objects that `20261228000000_m4a_send_results` added (a table, a column as `table.column`, constraints, an index). */
 const SEND_RESULT_OBJECTS: ReadonlySet<string> = new Set([
@@ -43,9 +55,23 @@ const SEND_RESULT_OBJECTS: ReadonlySet<string> = new Set([
   'm4a_send_results_check',
 ]);
 
+/** The objects that `20261228120000_m4a_read_indexes` added: two indexes, nothing else. */
+const READ_INDEX_OBJECTS: ReadonlySet<string> = new Set([
+  'm4a_observations_run_event_idx',
+  'm4a_requests_rollback_of_run_idx',
+]);
+
+/** The version number an object (of the table `table`, named as in the sets above) first appears in. */
+const sinceOf = (table: string, name: string): number =>
+  SEND_RESULT_OBJECTS.has(table) || SEND_RESULT_OBJECTS.has(name)
+    ? VERSION_NUMBER.send_results
+    : READ_INDEX_OBJECTS.has(name)
+      ? VERSION_NUMBER.current
+      : VERSION_NUMBER.records;
+
 /** Whether an object (named as in `SEND_RESULT_OBJECTS`, of the table `table`) is in the catalog of `version`. */
 const held = (version: M4aCatalogVersion, table: string, name: string): boolean =>
-  version === 'current' || (!SEND_RESULT_OBJECTS.has(table) && !SEND_RESULT_OBJECTS.has(name));
+  sinceOf(table, name) <= VERSION_NUMBER[version];
 
 /** The tables of each version. */
 export const m4aTablesOf = (version: M4aCatalogVersion): readonly string[] =>
@@ -297,14 +323,37 @@ const COLUMNS: Readonly<Record<(typeof M4A_TABLES)[number], readonly Column[]>> 
   ],
 };
 
-/** `[table, index, primary, columns]`: every index of the tables is a plain unique btree. */
-type Index = readonly [table: string, name: string, primary: boolean, columns: readonly string[]];
-const pk = (table: string, ...columns: string[]): Index => [table, `${table}_pkey`, true, columns];
+/**
+ * `[table, index, primary, columns, unique]`: every index of the tables is a plain btree; all are unique but the two
+ * indexes of the reads, which only find rows.
+ */
+type Index = readonly [
+  table: string,
+  name: string,
+  primary: boolean,
+  columns: readonly string[],
+  unique: boolean,
+];
+const pk = (table: string, ...columns: string[]): Index => [
+  table,
+  `${table}_pkey`,
+  true,
+  columns,
+  true,
+];
 const uq = (table: string, name: string, ...columns: string[]): Index => [
   table,
   name,
   false,
   columns,
+  true,
+];
+const ix = (table: string, name: string, ...columns: string[]): Index => [
+  table,
+  name,
+  false,
+  columns,
+  false,
 ];
 
 const INDEXES: readonly Index[] = [
@@ -425,6 +474,9 @@ const INDEXES: readonly Index[] = [
   ),
   uq('m4a_guard_releases', 'm4a_guard_releases_kind_key', 'attempt_id', 'kind'),
   pk('m4a_send_results', 'attempt_id'),
+  // `20261228120000_m4a_read_indexes`.
+  ix('m4a_observations', 'm4a_observations_run_event_idx', 'run_id', 'event_seq'),
+  ix('m4a_requests', 'm4a_requests_rollback_of_run_idx', 'rollback_of_run_id'),
 ];
 
 /** `[table, name, columns, referenced table, referenced columns, referenced index, deferred]`; all RESTRICT, MATCH SIMPLE. */
@@ -1170,12 +1222,7 @@ const TYPE_SQL: Record<string, string> = {
   varchar: "'pg_catalog.varchar'::pg_catalog.regtype::oid",
 };
 
-/**
- * The version an object first appears in, as the expected rows carry it: 1 for `records`, 2 for what the send results
- * added. A shape of a version compares the rows of that version and before.
- */
-const VERSION_NUMBER: Readonly<Record<M4aCatalogVersion, number>> = { records: 1, current: 2 };
-const since = (table: string, name: string): string => (held('records', table, name) ? '1' : '2');
+const since = (table: string, name: string): string => String(sinceOf(table, name));
 
 function columnRow(table: string, [name, type, required]: Column): string {
   const varchar = type.startsWith('v');
@@ -1208,7 +1255,7 @@ export function m4aCountsOf(version: M4aCatalogVersion): {
     tables: tables.length,
     columns,
     indexes,
-    // Primary keys, foreign keys and CHECKs: the unique indexes that are not keys have no constraint row.
+    // Primary keys, foreign keys and CHECKs: the indexes that are not keys (unique or not) have no constraint row.
     constraints: tables.length + foreignKeys + checks,
     triggers:
       tables.length * 2 + M4A_AUDITED_TABLES.filter((table) => tables.includes(table)).length,
@@ -1280,10 +1327,10 @@ export const M4A_CTES = `
       JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
       JOIN pg_catalog.pg_opclass o ON o.oid = k.opcls
   ),
-  m4a_expected_indexes(rel, name, primary_key, cols, since) AS (
+  m4a_expected_indexes(rel, name, primary_key, cols, is_unique, since) AS (
     VALUES ${INDEXES.map(
-      ([table, name, primary, columns]) =>
-        `(${lit(table)}, ${lit(name)}, ${String(primary)}, ${arr(columns)}, ${since(table, name)})`,
+      ([table, name, primary, columns, unique]) =>
+        `(${lit(table)}, ${lit(name)}, ${String(primary)}, ${arr(columns)}, ${String(unique)}, ${since(table, name)})`,
     ).join(',\n           ')}
   ),
   m4a_constraints AS (
@@ -1380,7 +1427,7 @@ export function m4aShapeOf(version: M4aCatalogVersion): string {
       AND NOT EXISTS (
         SELECT 1 FROM m4a_indexes i
           LEFT JOIN m4a_expected_indexes e ON e.rel = i.rel AND e.name = i.name AND e.since <= ${v}
-         WHERE e.name IS NULL OR NOT i.plain OR NOT i.indisunique
+         WHERE e.name IS NULL OR NOT i.plain OR i.indisunique IS DISTINCT FROM e.is_unique
             OR i.indisprimary IS DISTINCT FROM e.primary_key
             OR i.indnkeyatts <> cardinality(e.cols) OR i.indnatts <> i.indnkeyatts
             OR ARRAY(SELECT k.col FROM m4a_index_keys k WHERE k.indexrelid = i.indexrelid ORDER BY k.ord)
@@ -1415,6 +1462,8 @@ export function m4aShapeOf(version: M4aCatalogVersion): string {
 
 /** The shape of the current catalog: what the runtime attests and the coordinator demands of the layout `managed`. */
 export const M4A_SHAPE = m4aShapeOf('current');
+/** The shape that `20261228000000_m4a_send_results` left: the layout `pre_m4a_read_indexes`. */
+export const M4A_SEND_RESULTS_SHAPE = m4aShapeOf('send_results');
 /** The shape that `20261227000000_m4a_records` left: the layout `pre_m4a_send_results`. */
 export const M4A_RECORDS_SHAPE = m4aShapeOf('records');
 

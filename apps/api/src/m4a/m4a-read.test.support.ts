@@ -267,7 +267,8 @@ function matches(row: Row, where: Row | undefined): boolean {
   return true;
 }
 
-interface Args {
+/** The arguments of a read, as the fake database sees them. */
+export interface FakeReadArgs {
   readonly where?: Row;
   readonly select?: Readonly<Record<string, boolean>>;
   readonly orderBy?: Readonly<Record<string, 'asc' | 'desc'>>;
@@ -275,7 +276,7 @@ interface Args {
   readonly take?: number;
 }
 
-function picked(row: Row, select: Args['select']): Row {
+function picked(row: Row, select: FakeReadArgs['select']): Row {
   if (select === undefined) {
     throw new Error('Every read of the model names its fields.');
   }
@@ -291,7 +292,7 @@ function picked(row: Row, select: Args['select']): Row {
   );
 }
 
-function query(rows: readonly Row[], args: Args): Row[] {
+function query(rows: readonly Row[], args: FakeReadArgs): Row[] {
   let found = rows.filter((row) => matches(row, args.where));
   const [[field, direction] = []] = Object.entries(args.orderBy ?? {});
   if (field !== undefined) {
@@ -315,6 +316,8 @@ export class FakeDatabase {
   ) as Record<Model, Row[]>;
   /** Every call in a transaction, in order: `model.method` or the raw statement. */
   readonly calls: string[] = [];
+  /** Every read with its arguments, in order. */
+  readonly reads: { readonly call: string; readonly args: FakeReadArgs }[] = [];
   /** The options of each transaction. */
   readonly transactions: unknown[] = [];
   /** Calls outside a transaction, and refused calls: none is expected. */
@@ -375,8 +378,9 @@ export class FakeDatabase {
             this.refused.push(`${model}.${String(method)}`);
             return () => Promise.reject(new Error(`${model}.${String(method)} is not a read.`));
           }
-          return (args: Args) => {
+          return (args: FakeReadArgs) => {
             this.calls.push(`${model}.${method}`);
+            this.reads.push({ call: `${model}.${method}`, args });
             if (this.failing?.call === `${model}.${method}`) {
               return Promise.reject(this.failing.error);
             }
