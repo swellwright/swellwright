@@ -24,7 +24,13 @@ import {
   type RunStore,
   type WorkerExecutionScope,
 } from '@swellwright/engine';
-import { m4aAuthorityFor, m4aIds, m4aRunIdsOf, m4aSessionRow } from '@swellwright/engine/testing';
+import {
+  M4A_SHARED_RUNS,
+  m4aAuthorityFor,
+  m4aIds,
+  m4aRunIdsOf,
+  m4aSessionRow,
+} from '@swellwright/engine/testing';
 import {
   DISABLED_M4A_RECEIVER,
   m4aRunPlanner,
@@ -366,15 +372,25 @@ function lifeOf(controller = new AbortController()): WorkerExecutionScope {
 
 const worker = { workerId: 'm4a-exec-a', leaseMs: LEASE } as const;
 
+/**
+ * The identities of the executor's n-th run. Its PostgreSQL suite runs at the same time as the files of the shared
+ * contracts, on one database, and a claim tries the advisory lock of `hashtext(runId)`, which no schema separates: the
+ * executor numbers its runs from `M4A_SHARED_RUNS` up, where no shared contract numbers one.
+ */
+function idsOf(n: number) {
+  assert.ok(Number.isSafeInteger(n) && n >= 0 && n < M4A_SHARED_RUNS, `run ${String(n)}`);
+  return { ids: m4aIds(M4A_SHARED_RUNS + n), runIds: m4aRunIdsOf(M4A_SHARED_RUNS + n) };
+}
+
 /** The n-th apply (or the rollback of `rollbackOf`), requested and approved by another owner; not claimed. */
 async function approvedRun(t: Stand, n: number, rollbackOf?: string) {
-  const ids = m4aIds(n);
+  const { ids, runIds } = idsOf(n);
   const written = await t.store.requestRun({
     request:
       rollbackOf === undefined
         ? { idempotencyKey: ids.key }
         : { idempotencyKey: ids.key, sourceAttemptId: rollbackOf },
-    ids: m4aRunIdsOf(n),
+    ids: runIds,
     authority: m4aAuthorityFor('request', ids.key, REQUESTER_SESSION, REQUESTER),
   });
   const plan = written.request.plan;
@@ -926,7 +942,7 @@ function suite(backend: Backend, skip: string | false): void {
         await t.runs.beginStep(claim, 1, { now: t.clock() });
         await t.runs.checkpointStep(claim, 1, {
           now: t.clock(),
-          output: { observationId: m4aIds(17).decisionKey },
+          output: { observationId: idsOf(17).ids.decisionKey },
           undo: [],
         });
         assert.deepEqual(
@@ -1686,6 +1702,28 @@ function spied<T extends object>(port: T, state: { readonly halted: boolean }, l
     ]),
   ) as T;
 }
+
+describe('the run numbers of the executor’s tests', () => {
+  it('lie apart from those of the shared contracts, whose PostgreSQL files share the database with it', () => {
+    const tail = (id: string): number => Number.parseInt(id.slice(-12), 16);
+    // Every identity of a shared contract's run lies below this, and every one of the executor's at or above it.
+    const floor = M4A_SHARED_RUNS * 0x100;
+    for (const n of [0, 1, 47, M4A_SHARED_RUNS - 1]) {
+      const { ids, runIds } = idsOf(n);
+      for (const id of [ids.run, ids.attempt, ids.approval, ids.key, ids.decisionKey]) {
+        assert.ok(tail(id) >= floor, `${String(n)}: ${id}`);
+      }
+      assert.deepEqual(runIds, {
+        runId: ids.run,
+        attemptId: ids.attempt,
+        approvalId: ids.approval,
+      });
+    }
+    assert.ok(tail(m4aIds(M4A_SHARED_RUNS - 1).decisionKey) < floor);
+    assert.throws(() => idsOf(M4A_SHARED_RUNS));
+    assert.throws(() => idsOf(-1));
+  });
+});
 
 suite('memory', false);
 // The same scenarios over the product's stores; PostgreSQL is not reached without a test database.

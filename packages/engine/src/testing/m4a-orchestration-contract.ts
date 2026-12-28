@@ -54,7 +54,14 @@ import {
   type RunStore,
 } from '../store.js';
 import { FakeClock } from './fixtures.js';
-import { m4aClaimOf, m4aIds, m4aPlan, m4aTerminalOf, m4aTestId } from './m4a-store-contract.js';
+import {
+  M4A_SHARED_RUNS,
+  m4aClaimOf,
+  m4aIds,
+  m4aPlan,
+  m4aTerminalOf,
+  m4aTestId,
+} from './m4a-store-contract.js';
 
 export interface M4aOrchestrationTestOptions {
   /** Asked before every strict audit entry: true makes the auditor fail. */
@@ -223,7 +230,8 @@ export function m4aTestPlanner(): M4aTestPlanner {
         return Promise.reject(new M4aRefusedError('m4a_disabled', { reason: 'build_disabled' }));
       }
       const n = runNumberOf(ids);
-      if (n === null) {
+      // Only the shared contracts' numbers: those above belong to other PostgreSQL files (`M4A_SHARED_RUNS`).
+      if (n === null || n >= M4A_SHARED_RUNS) {
         return Promise.reject(
           new InvalidDataError('The test planner plans only the synthetic runs.'),
         );
