@@ -4,9 +4,11 @@
 // `index.html` and never reaches `dev/`); `m4a-preview.ts` and the tests import it.
 import {
   M4A_FIXTURES,
+  M4aEventSchema,
   M4aRunViewSchema,
   type M4aApprovalView,
   type M4aAttemptView,
+  type M4aEvent,
   type M4aEventPage,
   type M4aRunView,
 } from '@swellwright/contracts';
@@ -116,6 +118,19 @@ export const disabledModeRun: M4aRunView = withId(
   0x1006,
 );
 
+/** A rollback whose last look could not tell whether the slot is empty: nothing says that the marker is gone. */
+export const rollbackPartialSlotOpenRun: M4aRunView = withId(
+  {
+    ...runs.rollbackPartial,
+    attempt: {
+      ...must(runs.rollbackPartial.attempt),
+      unverified: ['slot_absent', 'unrelated_entries_unchanged'],
+    },
+    observations: runs.rollbackPartial.observations.map((look) => ({ ...look, slot: 'unknown' })),
+  },
+  0x1008,
+);
+
 /** A failure that was accounted for at its end. The contract needs more for it than the fixtures have, so it is not parsed. */
 export const accountedAttempt: M4aAttemptView = {
   ...lostAttempt,
@@ -123,6 +138,148 @@ export const accountedAttempt: M4aAttemptView = {
   failure: 'terminal_accounted',
   uncertainty: null,
 };
+
+/** An event before it is numbered. */
+type Draft = M4aEvent extends infer E ? (E extends M4aEvent ? Omit<E, 'seq'> : never) : never;
+
+/**
+ * The events of a run, as its own facts say they happened: only the kinds the run has a record of, in the order of
+ * their times, numbered from 1 without a gap. A run never gets an event for something it did not do.
+ */
+function eventsOf(run: M4aRunView): M4aEvent[] {
+  const drafts: Draft[] = [{ at: run.createdAt, type: 'run.created', data: { risk: 'high' } }];
+  const { approval, attempt } = run;
+  if (approval !== null) {
+    drafts.push({ at: approval.requestedAt, type: 'run.request_approval', data: {} });
+    if (approval.decidedAt !== null) {
+      drafts.push(
+        approval.state === 'rejected'
+          ? { at: approval.decidedAt, type: 'run.reject', data: {} }
+          : { at: approval.decidedAt, type: 'run.approve', data: { step_up: approval.stepUp } },
+      );
+    }
+    if (approval.reservedAt !== null) {
+      drafts.push({
+        at: approval.reservedAt,
+        type: 'm4a.attempt.reserved',
+        data: { guard: 'held' },
+      });
+    }
+    const { revocation } = approval;
+    if (revocation !== null) {
+      drafts.push({
+        at: revocation.requestedAt,
+        type: 'm4a.approval.revocation',
+        data: { state: 'pending' },
+      });
+      if (revocation.state === 'effective' && revocation.effectiveAt !== null) {
+        drafts.push({
+          at: revocation.effectiveAt,
+          type: 'm4a.approval.revocation',
+          data: { state: 'effective' },
+        });
+      }
+    }
+  }
+  if (attempt?.dispatchedAt !== null && attempt?.dispatchedAt !== undefined) {
+    drafts.push({ at: attempt.dispatchedAt, type: 'm4a.attempt.dispatched', data: {} });
+  }
+  if (run.cancelRequestedAt !== null) {
+    drafts.push({ at: run.cancelRequestedAt, type: 'run.cancel_requested', data: {} });
+  }
+  for (const look of run.observations) {
+    drafts.push({
+      at: look.observedAt,
+      type: 'm4a.observation.recorded',
+      data: {
+        purpose: look.purpose,
+        slot: look.slot,
+        no_late_writer: look.noLateWriter,
+        ledger: look.ledger,
+      },
+    });
+  }
+  const outcome = attempt?.outcome ?? null;
+  const settledAt = attempt?.resolvedAt ?? null;
+  if (attempt !== null && outcome !== null && settledAt !== null) {
+    const { failure, uncertainty } = attempt;
+    const runState =
+      outcome === 'failed'
+        ? failure === 'cancelled_before_send'
+          ? 'cancelled'
+          : 'failed'
+        : outcome === 'lost'
+          ? 'awaiting_input'
+          : outcome;
+    drafts.push({
+      at: settledAt,
+      type: 'm4a.attempt.resolved',
+      data: {
+        outcome,
+        guard: outcome === 'lost' ? 'held' : 'released',
+        run_state: runState,
+        ...(uncertainty === null ? {} : { uncertainty }),
+        ...(failure === null ? {} : { failure }),
+      },
+    });
+  }
+  if (run.resolution !== null) {
+    drafts.push({
+      at: run.resolution.resolvedAt,
+      type: 'm4a.resolution.recorded',
+      data: { kind: 'proven_no_effect', guard: 'released', run_state: 'awaiting_input' },
+    });
+  }
+  // Times are ISO instants in one form, so the text sorts as the time does; a tie keeps the order above.
+  const ordered = drafts
+    .map((draft, index) => ({ draft, index }))
+    .sort((a, b) =>
+      a.draft.at < b.draft.at ? -1 : a.draft.at > b.draft.at ? 1 : a.index - b.index,
+    );
+  return ordered.map(({ draft }, index) => M4aEventSchema.parse({ ...draft, seq: index + 1 }));
+}
+
+/** The events of every run of the preview, by the ID of the run. */
+export const SCENARIO_EVENTS = new Map<string, readonly M4aEvent[]>();
+
+/**
+ * A run as the preview serves it: its event count and the numbers of the events it points at are the ones of the
+ * events it is served with, so the run and its log tell one story.
+ */
+function served(run: M4aRunView): M4aRunView {
+  const events = eventsOf(run);
+  const seqOf = (type: M4aEvent['type'], state?: string): number | null =>
+    events.find(
+      (event) =>
+        event.type === type &&
+        (state === undefined || (event.data as { state?: string }).state === state),
+    )?.seq ?? null;
+  const { approval } = run;
+  const view: M4aRunView = {
+    ...run,
+    latestEventSeq: events.length,
+    approval:
+      approval === null
+        ? null
+        : {
+            ...approval,
+            reservedEventSeq: approval.reservedAt === null ? null : seqOf('m4a.attempt.reserved'),
+            revocation:
+              approval.revocation === null
+                ? null
+                : {
+                    ...approval.revocation,
+                    recordedEventSeq:
+                      approval.revocation.state === 'effective'
+                        ? seqOf('m4a.approval.revocation', 'effective')
+                        : null,
+                  },
+          },
+  };
+  const parsed = M4aRunViewSchema.parse(view);
+  SCENARIO_EVENTS.set(parsed.id, events);
+  return parsed;
+}
 
 /** Every run of the preview, by a name for the index page. All of them parse as runs of the contract. */
 export const SCENARIOS: Readonly<Record<string, M4aRunView>> = Object.fromEntries(
@@ -134,30 +291,23 @@ export const SCENARIOS: Readonly<Record<string, M4aRunView>> = Object.fromEntrie
     succeededWithoutRollback: succeededWithoutRollbackRun,
     rolledBack: runs.rolledBack,
     rollbackPartial: runs.rollbackPartial,
+    rollbackPartialSlotOpen: rollbackPartialSlotOpenRun,
     lost: runs.lost,
     lostResolved: runs.lostResolved,
     lostRollbackResolved: runs.lostRollbackResolved,
     revocationPending: runs.revocationPending,
-    revokedBeforeAdmission: runs.revokedBeforeAdmission,
+    // The contract's fixture shares its ID with the pending one: the preview serves them under two.
+    revokedBeforeAdmission: withId(runs.revokedBeforeAdmission, 0x1007),
     cancelledBeforeSend: runs.cancelledBeforeSend,
     staleApproval: runs.staleApproval,
     staleWithPendingRevocation: staleWithPendingRevocationRun,
     rejected: rejectedRun,
     disabledMode: disabledModeRun,
-  }).map(([name, run]) => [name, M4aRunViewSchema.parse(run)]),
+  }).map(([name, run]) => [name, served(run)]),
 );
 
-/** The events of a synthetic run: the fixture's log for the lost run, a short one for every other. */
+/** The events of a synthetic run after `after`, in one page. */
 export function scenarioEvents(run: M4aRunView, after: number): M4aEventPage {
-  const all =
-    run.id === runs.lost.id
-      ? M4A_FIXTURES.events.lost.events
-      : Array.from({ length: run.latestEventSeq }, (_, index) => ({
-          seq: index + 1,
-          at: '2026-12-26T10:00:00Z',
-          type: 'run.request_approval' as const,
-          data: {},
-        }));
-  const events = all.filter((event) => event.seq > after);
+  const events = (SCENARIO_EVENTS.get(run.id) ?? []).filter((event) => event.seq > after);
   return { events, nextAfter: events.at(-1)?.seq ?? after, hasMore: false };
 }

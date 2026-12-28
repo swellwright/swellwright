@@ -294,6 +294,13 @@ async function getJson<T>(path: string, schema: { parse: (data: unknown) => T })
   return schema.parse(body);
 }
 
+export interface SendOptions {
+  /** Stops the call: it then fails with the abort of the signal and does not count as the API being unreachable. */
+  readonly signal?: AbortSignal;
+  /** A 401, 403 or 404 fails as an `ApiRequestError` of that status even when the body is no error envelope. */
+  readonly refusalByStatus?: boolean;
+}
+
 /**
  * A call that can fail with the error envelope. The session cookie travels by itself (same origin).
  * `schema` is undefined for a response without a body.
@@ -303,7 +310,14 @@ export async function send<T>(
   path: string,
   body: unknown,
   schema: { parse: (data: unknown) => T } | undefined,
+  options: SendOptions = {},
 ): Promise<T> {
+  const { signal } = options;
+  /** A 401, 403 or 404 is a refusal by its status alone, when the caller asked for that. */
+  const refusedByStatus = (status: number): boolean =>
+    options.refusalByStatus === true && (status === 401 || status === 403 || status === 404);
+  const refusal = (status: number): ApiRequestError =>
+    new ApiRequestError(status, 'unknown', 'The API refused the request.', undefined);
   let response: Response;
   try {
     response = await fetch(`${BASE}${path}`, {
@@ -313,8 +327,13 @@ export async function send<T>(
         ...(body === undefined ? {} : { 'content-type': 'application/json' }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      ...(signal === undefined ? {} : { signal }),
     });
-  } catch {
+  } catch (error) {
+    // The caller stopped this call: that says nothing about the API.
+    if (signal?.aborted === true) {
+      throw error;
+    }
     reportApiUnreachable();
     throw new ApiUnreachableError();
   }
@@ -325,7 +344,17 @@ export async function send<T>(
   let json: unknown;
   try {
     json = await response.json();
-  } catch {
+  } catch (error) {
+    if (signal?.aborted === true) {
+      throw error;
+    }
+    if (refusedByStatus(response.status)) {
+      // A refusal is a refusal even when what came back is no JSON (a proxy page, an empty body).
+      if (response.status === 401 && path !== '/auth/me' && path !== '/auth/logout') {
+        unauthorizedListener?.();
+      }
+      throw refusal(response.status);
+    }
     reportApiUnreachable();
     throw new ApiUnreachableError();
   }
@@ -336,6 +365,9 @@ export async function send<T>(
   if (!response.ok) {
     const parsed = ApiErrorSchema.safeParse(json);
     if (!parsed.success) {
+      if (refusedByStatus(response.status)) {
+        throw refusal(response.status);
+      }
       throw new ApiUnreachableError();
     }
     const retry = Number(response.headers.get('retry-after'));
@@ -736,16 +768,24 @@ export const cancelCommandRun = (id: string): Promise<CommandRunView> =>
  * this and `listM4aRunEvents` are the whole client of M4a, and neither sends a body. `id` is the canonical lower-case
  * UUID; the server answers any other spelling with the same 404 as an unknown run.
  */
-export const getM4aRun = (id: string): Promise<M4aRunView> =>
-  send('GET', `/runs/${encodeURIComponent(id)}`, undefined, M4aRunViewSchema);
+export const getM4aRun = (id: string, signal?: AbortSignal): Promise<M4aRunView> =>
+  send('GET', `/runs/${encodeURIComponent(id)}`, undefined, M4aRunViewSchema, {
+    refusalByStatus: true,
+    ...(signal === undefined ? {} : { signal }),
+  });
 
 /** The events of an M4a run with a number above `after` (0 starts at the first), oldest first (`runs:read`). */
-export const listM4aRunEvents = (id: string, after: number): Promise<M4aEventPage> =>
+export const listM4aRunEvents = (
+  id: string,
+  after: number,
+  signal?: AbortSignal,
+): Promise<M4aEventPage> =>
   send(
     'GET',
     `/runs/${encodeURIComponent(id)}/events${queryString({ after })}`,
     undefined,
     M4aEventPageSchema,
+    { refusalByStatus: true, ...(signal === undefined ? {} : { signal }) },
   );
 
 /** The catalogue of built-in artifacts (`servers:read`), each file checked against its manifest. */

@@ -39,6 +39,7 @@ export const m4a = {
     forbiddenTitle: 'Not allowed',
     stale: 'The last refresh failed. What is shown may be out of date.',
     invalidFeed: 'The server answered with data that does not fit the contract. It was not used.',
+    timeout: 'The server did not answer in time.',
   },
 
   /** The one statement at the top of a run. Keyed by `HeadlineKey` of the model. */
@@ -56,7 +57,7 @@ export const m4a = {
     applySucceeded: 'Creation of the marker is confirmed by a fresh observation.',
     rollbackVerified: 'Removal of the marker is confirmed by a fresh observation.',
     rollbackPartial:
-      'The marker is gone, but part of the check could not be made. The rollback is not complete.',
+      'The rollback is only partly confirmed. The checks listed under Still open could not be made.',
     failedRejected: 'The attempt failed: it was refused before it could have any effect.',
     failedAccounted: 'The attempt failed. Everything it did is accounted for.',
     cancelledBeforeSend: 'Cancelled before anything could be sent.',
@@ -71,14 +72,14 @@ export const m4a = {
   notice: {
     cancelRequested:
       'A cancel was requested. It is only a request: it does not show that anything stopped, and it does not change a lost outcome.',
-    revocationPending:
-      'A revocation was requested. There is no confirmation yet, so the approval is still in force until the receiver records it.',
+    revocationPending: 'A revocation was asked for. It is not confirmed as in effect.',
     revocationEffective:
       'The revocation took effect. It forbids any new admission; it does not undo an operation that was already admitted, and it does not release the slot.',
     guardHeld:
       'The slot is blocked until an owner resolves the attempt on evidence. Waiting, cancelling or restarting does not release it.',
     rollbackFollows: 'A rollback run is linked to this run.',
-    rollbackOf: 'This run undoes another run.',
+    rollbackOf:
+      'This run is linked to a source run. Nothing here shows that the source run was changed.',
   },
 
   state: {
@@ -94,7 +95,7 @@ export const m4a = {
     rollback_requested: 'Rollback requested',
     rolling_back: 'Rolling back',
     rolled_back: 'Rolled back',
-    rollback_partial: 'Partly rolled back',
+    rollback_partial: 'Rollback only partly confirmed',
   },
 
   direction: {
@@ -153,14 +154,14 @@ export const m4a = {
   },
 
   revocation: {
-    pending: 'Requested; no confirmation yet',
+    pending: 'Asked for; not confirmed as in effect',
     effective: 'In effect',
   },
 
   phase: {
     reserved: 'Reserved: nothing is known to have been sent',
     dispatched: 'A send became possible',
-    resolved: 'Resolved',
+    resolved: 'Outcome recorded',
   },
 
   outcome: {
@@ -168,7 +169,7 @@ export const m4a = {
     failed: 'Failed',
     lost: 'Lost: the outcome is unknown',
     rolled_back: 'Rolled back, confirmed by an observation',
-    rollback_partial: 'Partly rolled back',
+    rollback_partial: 'Rollback only partly confirmed',
   },
 
   failure: {
@@ -262,9 +263,9 @@ export const m4a = {
     approvalRevocation: 'Revocation',
     attemptReserved: 'Approval reserved for an attempt',
     attemptDispatched: 'A send became possible',
-    attemptResolved: 'Attempt resolved',
+    attemptResolved: 'Outcome recorded',
     observationRecorded: 'Observation recorded',
-    resolutionRecorded: 'Lost attempt released',
+    resolutionRecorded: 'Slot guard released',
   },
 
   eventField: {
@@ -280,7 +281,7 @@ export const m4a = {
     slot: 'Slot',
     lateWriter: 'Late writer',
     ledger: 'Ledger',
-    resolution: 'Release',
+    resolution: 'Guard release',
   },
 
   risk: {
@@ -297,8 +298,8 @@ export const m4a = {
     risk: 'Risk',
     expectation: 'Expects',
     verification: 'Checked by',
-    inverse: 'Undone by',
-    none: 'Nothing: this is the undo',
+    inverse: 'Inverse action',
+    none: 'None: this plan is itself the inverse action',
     exclusions: 'Left alone on purpose',
     planHash: 'Plan hash',
     envelopeHash: 'Envelope hash',
@@ -309,7 +310,7 @@ export const m4a = {
   approval: {
     title: 'Approval',
     subtitle:
-      'The decision of a person. A request for revocation changes nothing until it is in effect.',
+      'The decision of a person. A revocation that is only asked for is not confirmed as in effect.',
     none: 'No approval has been requested yet.',
     state: 'State',
     staleReasons: 'Why it is out of date',
@@ -347,9 +348,9 @@ export const m4a = {
     admissionRecorded: 'Recorded at {{at}} (receiver clock), place {{seq}} in the receiver order',
     admissionNotConfirmed: 'Not confirmed',
     admissionNotSent: 'Nothing was sent',
-    resolvedAt: 'Resolved at',
+    resolvedAt: 'Outcome recorded at',
     verifiedBy: 'Confirmed by observation',
-    rollbackOf: 'Undoes attempt',
+    rollbackOf: 'Linked source attempt',
   },
 
   observations: {
@@ -371,7 +372,7 @@ export const m4a = {
   },
 
   resolution: {
-    title: 'Release of a lost attempt',
+    title: 'Release of the slot guard',
     subtitle:
       'An owner released the guard on evidence that the server holds. The attempt stays lost.',
     kind: 'Decision',
@@ -384,8 +385,8 @@ export const m4a = {
 
   links: {
     title: 'Linked runs',
-    rollbackOf: 'This run undoes',
-    rollbackRun: 'Rollback run',
+    rollbackOf: 'Linked source run',
+    rollbackRun: 'Linked rollback run',
     open: 'Open this run',
   },
 

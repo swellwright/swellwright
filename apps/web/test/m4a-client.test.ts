@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import { M4A_FIXTURES } from '@swellwright/contracts';
 
-import { ApiRequestError, getM4aRun, listM4aRunEvents } from '../src/api.js';
+import { ApiRequestError, ApiUnreachableError, getM4aRun, listM4aRunEvents } from '../src/api.js';
 import { RunWatch } from '../src/m4a/run-watch.js';
 
 const { runs, events, errors } = M4A_FIXTURES;
@@ -38,6 +38,17 @@ function stubFetch(
     );
   };
   return seen;
+}
+
+/** Waits until the watch has no request under way. */
+async function settled(watch: RunWatch): Promise<void> {
+  for (let turn = 0; turn < 100; turn += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    if (!watch.getSnapshot().busy) {
+      return;
+    }
+  }
+  throw new Error('The watch did not settle.');
 }
 
 afterEach(() => {
@@ -72,6 +83,90 @@ describe('the client of the M4a screen', () => {
       () => getM4aRun(runs.lost.id),
       (error: unknown) => error instanceof ApiRequestError && error.status === 404,
     );
+  });
+
+  it('hands the signal of the poll to the request, and a stopped request is no sign that the API is gone', async () => {
+    const signals: (AbortSignal | null | undefined)[] = [];
+    globalThis.fetch = (
+      _input: Parameters<typeof fetch>[0],
+      init?: Parameters<typeof fetch>[1],
+    ) => {
+      signals.push(init?.signal);
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('The call was stopped.', 'AbortError'));
+        });
+      });
+    };
+    const stop = new AbortController();
+    const run = getM4aRun(runs.lost.id, stop.signal);
+    const page = listM4aRunEvents(runs.lost.id, 0, stop.signal);
+    assert.deepEqual(signals, [stop.signal, stop.signal]);
+    stop.abort();
+    for (const call of [run, page]) {
+      await assert.rejects(
+        () => call,
+        (error: unknown) => !(error instanceof ApiUnreachableError),
+      );
+    }
+  });
+
+  for (const status of [401, 403, 404]) {
+    for (const [what, reply] of [
+      ['an HTML page', () => new Response('<html>nope</html>', { status })],
+      ['an empty body', () => new Response(null, { status })],
+      ['JSON that is no error envelope', () => Response.json({ nope: true }, { status })],
+    ] as const) {
+      it(`is a refusal of status ${String(status)} for both reads even when the answer is ${what}`, async () => {
+        globalThis.fetch = () => Promise.resolve(reply());
+        for (const call of [
+          () => getM4aRun(runs.lost.id),
+          () => listM4aRunEvents(runs.lost.id, 0),
+        ]) {
+          await assert.rejects(
+            call,
+            (error: unknown) => error instanceof ApiRequestError && error.status === status,
+          );
+        }
+      });
+    }
+  }
+
+  it('still reads any other failure without an envelope as an API that is not there', async () => {
+    for (const status of [500, 502, 503]) {
+      globalThis.fetch = () => Promise.resolve(new Response('<html>', { status }));
+      await assert.rejects(() => getM4aRun(runs.lost.id), ApiUnreachableError);
+    }
+  });
+
+  it('takes the data away on a refusal without an envelope, through the watch', async () => {
+    for (const [status, shown] of [
+      [401, 'unauthorized'],
+      [403, 'forbidden'],
+      [404, 'not_found'],
+    ] as const) {
+      let refuse = false;
+      globalThis.fetch = (input: Parameters<typeof fetch>[0]) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        return Promise.resolve(
+          refuse
+            ? new Response('<html>', { status })
+            : Response.json(url.includes('/events') ? events.lost : runs.lost),
+        );
+      };
+      const watch = new RunWatch({ readRun: getM4aRun, readEvents: listM4aRunEvents });
+      watch.open(runs.lost.id);
+      await settled(watch);
+      assert.equal(watch.getSnapshot().status, 'ready');
+      refuse = true;
+      void watch.refresh();
+      await settled(watch);
+      assert.equal(watch.getSnapshot().status, shown);
+      assert.equal(watch.getSnapshot().run, null);
+      assert.deepEqual(watch.getSnapshot().events, []);
+      watch.open(null);
+    }
   });
 
   it('sends nothing but reads while a run is watched, whatever the server answers', async () => {

@@ -23,8 +23,13 @@ interface Pending<T> {
 /** Ports whose answers the test gives by hand, one request at a time, and that count what is under way. */
 function manualPorts() {
   const calls: string[] = [];
-  const runs: { id: string; settle: Pending<M4aRunView> }[] = [];
-  const pages: { id: string; after: number; settle: Pending<M4aEventPage> }[] = [];
+  const runs: { id: string; signal: AbortSignal; settle: Pending<M4aRunView> }[] = [];
+  const pages: {
+    id: string;
+    after: number;
+    signal: AbortSignal;
+    settle: Pending<M4aEventPage>;
+  }[] = [];
   let open = 0;
   let mostAtOnce = 0;
   const track = <T>(): [Promise<T>, Pending<T>] => {
@@ -44,21 +49,24 @@ function manualPorts() {
     pages,
     mostAtOnce: () => mostAtOnce,
     ports: {
-      readRun: (id: string): Promise<M4aRunView> => {
+      readRun: (id: string, signal: AbortSignal): Promise<M4aRunView> => {
         calls.push(`run ${id}`);
         const [promise, settle] = track<M4aRunView>();
-        runs.push({ id, settle });
+        runs.push({ id, signal, settle });
         return promise;
       },
-      readEvents: (id: string, after: number): Promise<M4aEventPage> => {
+      readEvents: (id: string, after: number, signal: AbortSignal): Promise<M4aEventPage> => {
         calls.push(`events ${id} after=${String(after)}`);
         const [promise, settle] = track<M4aEventPage>();
-        pages.push({ id, after, settle });
+        pages.push({ id, after, signal, settle });
         return promise;
       },
     },
   };
 }
+
+const sleep = (ms: number): Promise<void> =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 const flush = async (): Promise<void> => {
   for (let turn = 0; turn < 8; turn += 1) {
@@ -190,7 +198,7 @@ describe('the polling of an M4a run', () => {
     assert.equal(stand.mostAtOnce(), 1);
   });
 
-  it('ignores the late answer for the run before and starts the new run from nothing', async () => {
+  it('stops the request of the run before when another is opened, and starts the new run from nothing', async () => {
     const stand = manualPorts();
     const watch = new RunWatch(stand.ports);
     watch.open(RUN_A.id);
@@ -200,22 +208,24 @@ describe('the polling of an M4a run', () => {
     void watch.refresh();
     await flush();
     // The snapshot of A is on its way when the person opens B.
+    const underway = last(stand.runs);
     assert.equal(stand.calls.at(-1), `run ${RUN_A.id}`);
+    assert.equal(underway.signal.aborted, false);
     watch.open(RUN_B.id);
+    assert.equal(underway.signal.aborted, true, 'the request of A was stopped');
     assert.equal(watch.getSnapshot().runId, RUN_B.id);
     assert.equal(watch.getSnapshot().status, 'loading');
     assert.equal(watch.getSnapshot().cursor, 0, 'the cursor starts again');
     assert.deepEqual(watch.getSnapshot().events, []);
     assert.equal(watch.getSnapshot().run, null);
     await flush();
-    assert.equal(stand.calls.length, 3, 'B waits for the request that is under way');
+    assert.equal(stand.calls.at(-1), `run ${RUN_B.id}`, 'B is asked for at once');
 
-    // A answers late: its data is not shown, and B is asked for right after.
-    last(stand.runs).settle.resolve(RUN_A);
+    // A answers late anyway (a port that ignores its signal): its data is not shown.
+    underway.settle.resolve(RUN_A);
     await flush();
     assert.equal(watch.getSnapshot().run, null);
     assert.equal(watch.getSnapshot().runId, RUN_B.id);
-    assert.equal(stand.calls.at(-1), `run ${RUN_B.id}`);
     last(stand.runs).settle.resolve(RUN_B);
     await flush();
     last(stand.pages).settle.resolve(page(1, 2));
@@ -225,10 +235,26 @@ describe('the polling of an M4a run', () => {
     const shown = watch.getSnapshot();
     assert.equal(shown.run, RUN_B);
     assert.equal(shown.cursor, 2);
-    assert.equal(stand.mostAtOnce(), 1);
   });
 
-  it('ignores the late events of the run before too, and an answer after the run was closed', async () => {
+  it('is not blocked by a request that hangs: another run is asked for without waiting for it', async () => {
+    const stand = manualPorts();
+    const watch = new RunWatch(stand.ports);
+    watch.open(RUN_A.id);
+    await flush();
+    // The snapshot of A never comes back, and the port does not look at its signal.
+    watch.open(RUN_B.id);
+    await flush();
+    assert.deepEqual(stand.calls, [`run ${RUN_A.id}`, `run ${RUN_B.id}`]);
+    last(stand.runs).settle.resolve(RUN_B);
+    await flush();
+    last(stand.pages).settle.resolve(page(1, 1));
+    await flush();
+    assert.equal(watch.getSnapshot().run, RUN_B);
+    assert.equal(watch.getSnapshot().status, 'ready');
+  });
+
+  it('stops the request when the run is closed, and ignores an answer that comes after', async () => {
     const stand = manualPorts();
     const watch = new RunWatch(stand.ports);
     watch.open(RUN_A.id);
@@ -236,17 +262,101 @@ describe('the polling of an M4a run', () => {
     last(stand.runs).settle.resolve(RUN_A);
     await flush();
     // The events of A are on their way.
+    const underway = last(stand.pages);
     watch.open(null);
+    assert.equal(underway.signal.aborted, true);
     assert.equal(watch.getSnapshot().status, 'idle');
-    assert.equal(watch.getSnapshot().busy, true, 'the request still runs');
-    last(stand.pages).settle.resolve(page(1, 4));
+    assert.equal(watch.getSnapshot().busy, false);
+    underway.settle.resolve(page(1, 4));
     await flush();
     const shown = watch.getSnapshot();
     assert.equal(shown.status, 'idle');
     assert.equal(shown.run, null);
     assert.deepEqual(shown.events, []);
-    assert.equal(shown.busy, false);
     assert.equal(stand.calls.length, 2, 'nothing more was asked');
+  });
+
+  it('stops the request, drops the data and starts from the first event when the session changes', async () => {
+    const stand = manualPorts();
+    const watch = new RunWatch(stand.ports);
+    const first = {};
+    const second = {};
+    watch.open(RUN_A.id, first);
+    await answer(stand, RUN_A, page(1, 3));
+    assert.equal(watch.getSnapshot().cursor, 3);
+
+    // The same run, the same account, and nothing in the address changed: only the session is another.
+    watch.open(RUN_A.id, first);
+    assert.equal(stand.calls.length, 2, 'the same session changes nothing');
+    void watch.refresh();
+    await flush();
+    const underway = last(stand.runs);
+    watch.open(RUN_A.id, second);
+    assert.equal(underway.signal.aborted, true);
+    assert.equal(watch.getSnapshot().cursor, 0);
+    assert.deepEqual(watch.getSnapshot().events, []);
+    assert.equal(watch.getSnapshot().run, null);
+    assert.equal(watch.getSnapshot().status, 'loading');
+
+    underway.settle.resolve(RUN_A);
+    await flush();
+    assert.equal(watch.getSnapshot().run, null, 'the answer of the old session is not shown');
+    last(stand.runs).settle.resolve(RUN_A);
+    await flush();
+    assert.equal(stand.calls.at(-1), `events ${RUN_A.id} after=0`);
+    last(stand.pages).settle.resolve(page(1, 2));
+    await flush();
+    assert.equal(watch.getSnapshot().cursor, 2);
+    assert.deepEqual(
+      watch.getSnapshot().events.map((item) => item.seq),
+      [1, 2],
+    );
+  });
+
+  it('stops a request that takes too long, keeps what was read and marks it out of date', async () => {
+    const stand = manualPorts();
+    const watch = new RunWatch(stand.ports, { readTimeoutMs: 25 });
+    watch.open(RUN_A.id);
+    await answer(stand, RUN_A, page(1, 3));
+
+    void watch.refresh();
+    await flush();
+    const hung = last(stand.runs);
+    assert.equal(watch.getSnapshot().busy, true);
+    await sleep(80);
+    assert.equal(hung.signal.aborted, true, 'the request was told to stop');
+    const shown = watch.getSnapshot();
+    assert.equal(shown.busy, false);
+    assert.equal(shown.stale, true);
+    assert.equal(shown.failure, 'timeout');
+    assert.equal(shown.run, RUN_A);
+    assert.equal(shown.events.length, 3);
+
+    // The next poll is not blocked by the one that hung.
+    void watch.refresh();
+    await answer(stand, RUN_A, page(4, 4));
+    assert.equal(watch.getSnapshot().stale, false);
+    assert.equal(watch.getSnapshot().cursor, 4);
+  });
+
+  it('a first read that hangs ends as failed, and the events that hang are bounded too', async () => {
+    const stand = manualPorts();
+    const watch = new RunWatch(stand.ports, { readTimeoutMs: 25 });
+    watch.open(RUN_A.id);
+    await sleep(80);
+    assert.equal(watch.getSnapshot().status, 'failed');
+    assert.equal(watch.getSnapshot().failure, 'timeout');
+    assert.equal(watch.getSnapshot().busy, false);
+
+    void watch.refresh();
+    await flush();
+    last(stand.runs).settle.resolve(RUN_A);
+    await flush();
+    const hung = last(stand.pages);
+    await sleep(80);
+    assert.equal(hung.signal.aborted, true);
+    assert.equal(watch.getSnapshot().failure, 'timeout');
+    assert.equal(watch.getSnapshot().busy, false);
   });
 
   it('keeps what it read and marks it out of date when a poll fails, and clears the mark on the next answer', async () => {
@@ -358,6 +468,32 @@ describe('the polling of an M4a run', () => {
     assert.equal(shown.failure, 'invalid');
     assert.equal(shown.run, RUN_A);
   });
+
+  for (const [name, bad] of [
+    ['an empty page that moves the cursor', { events: [], nextAfter: 9, hasMore: false }],
+    ['an empty page that lowers the cursor', { events: [], nextAfter: 1, hasMore: false }],
+    ['an empty page that says there is more', { events: [], nextAfter: 3, hasMore: true }],
+    [
+      'a page whose end is not its last event',
+      { events: page(4, 5).events, nextAfter: 9, hasMore: false },
+    ],
+    ['a page with a gap inside', { events: [event(4), event(6)], nextAfter: 6, hasMore: false }],
+  ] as const) {
+    it(`does not move the cursor for ${name}`, async () => {
+      const stand = manualPorts();
+      const watch = new RunWatch(stand.ports);
+      watch.open(RUN_A.id);
+      await answer(stand, RUN_A, page(1, 3));
+
+      void watch.refresh();
+      await answer(stand, RUN_A, { ...bad, events: [...bad.events] });
+      const shown = watch.getSnapshot();
+      assert.equal(shown.cursor, 3);
+      assert.equal(shown.events.length, 3);
+      assert.equal(shown.failure, 'invalid');
+      assert.equal(shown.stale, true);
+    });
+  }
 
   it('opening the same run again changes nothing and asks nothing', async () => {
     const stand = manualPorts();

@@ -121,6 +121,8 @@ function failureText(t: TFunction<Namespace[]>, failure: RunWatchSnapshot['failu
   switch (failure) {
     case 'unreachable':
       return t('errors:unreachable');
+    case 'timeout':
+      return t('m4a:load.timeout');
     case 'invalid':
       return t('m4a:load.invalidFeed');
     default:

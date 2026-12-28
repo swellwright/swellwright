@@ -1,15 +1,15 @@
 // The reading side of the M4a screen: one run, read by polling. It only ever calls the two read functions it is given.
 //
 // Rules (ADR 0057, Delivery PR 6):
-//   - one request at a time: a poll that is under way is never joined by another, and a run that is opened meanwhile
-//     waits for it to finish;
+//   - one poll at a time, and every request of it is bounded: it gets an abort signal, it is stopped when the run or the
+//     session changes or the screen goes, and it fails after `readTimeoutMs`, so a request that hangs blocks nothing;
 //   - the snapshot and the events are read separately: the snapshot, then the events after the last number seen,
 //     page by page while `hasMore`; the snapshot is read again even when the events page is empty (an approval goes
 //     stale without an event);
-//   - a change of run starts from nothing: the cursor, the events and the data are dropped, and an answer that arrives
-//     late for the run before is ignored;
-//   - a failure of the network, a refusal of the server or an answer that does not fit the contract keeps what was
-//     read and marks it out of date; 401, 403 and 404 take the data away;
+//   - a change of run or of session starts from nothing: the cursor, the events and the data are dropped, the poll
+//     under way is stopped, and an answer that arrives late for what was before is ignored;
+//   - a failure of the network, a timeout, a refusal of the server or an answer that does not fit the contract keeps
+//     what was read and marks it out of date; 401, 403 and 404 take the data away;
 //   - the state of the run is the snapshot's: the events are listed, and never used to rebuild it.
 import type { M4aEvent, M4aEventPage, M4aRunView } from '@swellwright/contracts';
 
@@ -18,15 +18,22 @@ import { ApiRequestError, ApiUnreachableError } from '../api.js';
 /** Pages of events read in one poll: a long log is read over several polls, not by one long loop. */
 export const MAX_PAGES_PER_POLL = 10;
 
+/** How long one request may take. */
+export const READ_TIMEOUT_MS = 10_000;
+
 export type RunWatchStatus =
   'idle' | 'loading' | 'ready' | 'unauthorized' | 'forbidden' | 'not_found' | 'failed';
 
 /** Why the last poll failed, when the data it kept is old. `invalid`: the answer did not fit the contract. */
-export type RunWatchFailure = 'unreachable' | 'invalid' | 'server';
+export type RunWatchFailure = 'unreachable' | 'timeout' | 'invalid' | 'server';
 
 export interface RunWatchPorts {
-  readonly readRun: (id: string) => Promise<M4aRunView>;
-  readonly readEvents: (id: string, after: number) => Promise<M4aEventPage>;
+  readonly readRun: (id: string, signal: AbortSignal) => Promise<M4aRunView>;
+  readonly readEvents: (id: string, after: number, signal: AbortSignal) => Promise<M4aEventPage>;
+}
+
+export interface RunWatchOptions {
+  readonly readTimeoutMs?: number;
 }
 
 export interface RunWatchSnapshot {
@@ -61,9 +68,24 @@ class InvalidFeedError extends Error {
   }
 }
 
+class ReadTimeoutError extends Error {
+  constructor() {
+    super('The read took too long.');
+  }
+}
+
+class PollStoppedError extends Error {
+  constructor() {
+    super('The poll was stopped.');
+  }
+}
+
 function failureOf(error: unknown): RunWatchFailure {
   if (error instanceof InvalidFeedError || (error instanceof Error && error.name === 'ZodError')) {
     return 'invalid';
+  }
+  if (error instanceof ReadTimeoutError) {
+    return 'timeout';
   }
   return error instanceof ApiUnreachableError ? 'unreachable' : 'server';
 }
@@ -85,15 +107,41 @@ function goneStatus(error: unknown): 'unauthorized' | 'forbidden' | 'not_found' 
   }
 }
 
+/** A page must continue the events read, with no gap, and say where it ends. An empty one ends where it began. */
+function continues(page: M4aEventPage, cursor: number): boolean {
+  const first = page.events[0];
+  if (first === undefined) {
+    return page.nextAfter === cursor && !page.hasMore;
+  }
+  let expected = cursor + 1;
+  for (const event of page.events) {
+    if (event.seq !== expected) {
+      return false;
+    }
+    expected += 1;
+  }
+  return page.nextAfter === expected - 1;
+}
+
+interface Poll {
+  readonly stop: AbortController;
+}
+
 export class RunWatch {
   private snapshot: RunWatchSnapshot = IDLE;
   private generation = 0;
-  private inFlight = false;
-  /** A run was opened while a request was under way: poll it as soon as that request has ended. */
-  private pollAfter = false;
+  /** What the run was opened for (the session): another one is another watch. */
+  private identity: unknown = null;
+  private active: Poll | null = null;
+  private readonly readTimeoutMs: number;
   private readonly listeners = new Set<() => void>();
 
-  constructor(private readonly ports: RunWatchPorts) {}
+  constructor(
+    private readonly ports: RunWatchPorts,
+    options: RunWatchOptions = {},
+  ) {
+    this.readTimeoutMs = options.readTimeoutMs ?? READ_TIMEOUT_MS;
+  }
 
   /** For `useSyncExternalStore`: the same object until something changes. */
   readonly getSnapshot = (): RunWatchSnapshot => this.snapshot;
@@ -106,23 +154,23 @@ export class RunWatch {
   };
 
   /**
-   * Starts watching a run (or nothing, with `null`). The same run again changes nothing. Another one drops everything
-   * read for the run before, and an answer that is still on its way for that run is ignored when it comes.
+   * Starts watching a run (or nothing, with `null`) for `identity`, the session the screen belongs to. The same run
+   * and session again change nothing. Another run, or the same run in another session, drops everything read before,
+   * stops the request under way and starts again from the first event.
    */
-  open(runId: string | null): void {
-    if (runId === this.snapshot.runId) {
+  open(runId: string | null, identity: unknown = null): void {
+    if (runId === this.snapshot.runId && identity === this.identity) {
+      return;
+    }
+    this.identity = identity;
+    if (runId === null && this.snapshot.runId === null) {
       return;
     }
     this.generation += 1;
-    this.set({
-      ...IDLE,
-      runId,
-      status: runId === null ? 'idle' : 'loading',
-      busy: this.inFlight,
-    });
-    // A request for the run before may still be under way: the new run waits for it, and never asks beside it.
-    this.pollAfter = runId !== null && this.inFlight;
-    if (runId !== null && !this.inFlight) {
+    this.active?.stop.abort();
+    this.active = null;
+    this.set({ ...IDLE, runId, status: runId === null ? 'idle' : 'loading' });
+    if (runId !== null) {
       void this.poll();
     }
   }
@@ -139,25 +187,48 @@ export class RunWatch {
     }
   }
 
-  private current(generation: number): boolean {
-    return generation === this.generation;
+  private live(poll: Poll, generation: number): boolean {
+    return this.active === poll && generation === this.generation;
+  }
+
+  /** One request: stopped with the poll, or after the time it may take, even by a port that ignores its signal. */
+  private async read<T>(poll: Poll, call: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const timeout = AbortSignal.timeout(this.readTimeoutMs);
+    const signal = AbortSignal.any([poll.stop.signal, timeout]);
+    let end!: (reason: Error) => void;
+    const ended = new Promise<never>((_, reject) => {
+      end = reject;
+    });
+    // Whoever loses the race below must not leave a rejection nobody handles.
+    ended.catch(() => undefined);
+    const onAbort = (): void => {
+      end(poll.stop.signal.aborted ? new PollStoppedError() : new ReadTimeoutError());
+    };
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    try {
+      return await Promise.race([call(signal), ended]);
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
   }
 
   private async poll(): Promise<void> {
     const runId = this.snapshot.runId;
-    if (runId === null) {
-      return;
-    }
-    if (this.inFlight) {
-      // Never a second request beside the one under way: its answer is what the person gets.
+    if (runId === null || this.active !== null) {
+      // Never a second poll beside the one under way: its answer is what the person gets.
       return;
     }
     const generation = this.generation;
-    this.inFlight = true;
+    const poll: Poll = { stop: new AbortController() };
+    this.active = poll;
     this.set({ ...this.snapshot, busy: true });
     try {
-      const run = await this.ports.readRun(runId);
-      if (!this.current(generation)) {
+      const run = await this.read(poll, (signal) => this.ports.readRun(runId, signal));
+      if (!this.live(poll, generation)) {
         return;
       }
       if (run.id !== runId) {
@@ -167,12 +238,12 @@ export class RunWatch {
       let cursor = this.snapshot.cursor;
       const fresh: M4aEvent[] = [];
       for (let pages = 0; pages < MAX_PAGES_PER_POLL; pages += 1) {
-        const page = await this.ports.readEvents(runId, cursor);
-        if (!this.current(generation)) {
+        const after = cursor;
+        const page = await this.read(poll, (signal) => this.ports.readEvents(runId, after, signal));
+        if (!this.live(poll, generation)) {
           return;
         }
-        const first = page.events[0];
-        if ((first !== undefined && first.seq !== cursor + 1) || page.nextAfter < cursor) {
+        if (!continues(page, cursor)) {
           throw new InvalidFeedError();
         }
         fresh.push(...page.events);
@@ -192,18 +263,16 @@ export class RunWatch {
         busy: false,
       });
     } catch (error) {
-      if (this.current(generation)) {
+      if (this.live(poll, generation)) {
         this.fail(runId, error);
       }
     } finally {
-      this.inFlight = false;
-      if (this.snapshot.busy) {
-        this.set({ ...this.snapshot, busy: false });
-      }
-      // The run changed while the request was under way: its answer was dropped, and the new run is read now.
-      if (this.pollAfter) {
-        this.pollAfter = false;
-        void this.poll();
+      if (this.active === poll) {
+        poll.stop.abort();
+        this.active = null;
+        if (this.snapshot.busy) {
+          this.set({ ...this.snapshot, busy: false });
+        }
       }
     }
   }

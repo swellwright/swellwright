@@ -806,15 +806,19 @@ Slice 6 (2026-12-28; read only, no API, database or executor change; execution s
   slice neither builds nor probes them.
 - Wording follows the rules of this ADR and is held by tests on the contract's own fixtures: a claimed send is not an
   admission (only the receiver's record is); an unknown outcome is never drawn as success; staleness is the server's
-  `stale` state, never a deadline compared with the browser's clock; a revocation that is pending is a request, and one
-  in effect neither undoes an admission nor releases the slot; a `lost` attempt stays `lost` after its guard is
+  `stale` state, never a deadline compared with the browser's clock; a revocation that is pending is only "asked for, not confirmed as in effect" (never that the approval stays in force: it may be out of date at once), and one in effect neither undoes an admission nor releases the slot; a `rollback_partial` is "only partly confirmed" with what is still open and no claim about the marker, and a linked run is not said to undo the other; a `lost` attempt stays `lost` after its guard is
   released, and the release is not a success; an emulator run says that no host was contacted, and every run says that
   this build does not execute.
 - The poll is serial: one request at a time, the snapshot and then the events after the last number seen, page by
   page, and the snapshot again even when there is no new event (an approval goes stale without one). A change of run
-  starts from nothing and an answer that arrives late for the run before is ignored. A failed poll keeps what was read
-  and marks it out of date; 401, 403 and 404 take the data away; an answer for another run than the one asked for, or
-  events that do not continue the ones read, are refused as invalid.
+  starts from nothing: the request under way is stopped (both reads take an abort signal), a late answer for the run
+  before is ignored, and so is one for the same run in another session (the watch is tied to the cache the console makes
+  for each session), which starts again from the first event. Every request is bounded (10 seconds); one that hangs
+  blocks neither the next poll nor a change of run. A failed poll keeps what was read and marks it out of date; 401, 403
+  and 404 take the data away by their status even when the answer is no error envelope (the two reads ask for that, the
+  shared client is unchanged for every other call); an answer for another run than the one asked for, events that do
+  not continue the ones read, and an empty page whose `nextAfter` is not the `after` asked for are refused as invalid
+  and never move the cursor.
 - A look at the screen with made-up runs is `apps/web/dev/m4a-preview.html`, served only by the development server
   (the product build starts from `index.html`); it answers every `/api/` call itself and has no fall-back to a real
   server. See `apps/web/README.md`.

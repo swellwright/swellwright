@@ -244,8 +244,8 @@ function ArtifactsRoute() {
   );
 }
 
-/** The lab marker of M4a (ADR 0057): a saved run is read with `runs:read`; the screen sends no write. */
-function M4aRoute() {
+/** The lab marker of M4a (ADR 0057): a saved run is read with `runs:read`; the screen sends no write. Exported for tests. */
+export function M4aRoute() {
   const { t } = useTranslation('nav');
   return (
     <Guarded permission="runs:read" title={t('m4a')}>
