@@ -1345,6 +1345,40 @@ function suite(backend: Backend, skip: string | false): void {
     }
 
     its(
+      'reads a settlement whose acknowledgement was lost back first: a recorded success stands even when the installation cannot be read',
+      async (t) => {
+        const { asked, receiver } = counted(t);
+        const broken = { now: false };
+        const store = storeOf(t, {
+          settle: async (input) => {
+            const written = await t.store.settle(input);
+            if (input.outcome.outcome === 'succeeded' && !broken.now) {
+              // Committed; the answer is lost, and from now on the installation cannot be read.
+              broken.now = true;
+              throw new Error('the answer of the store was lost');
+            }
+            return written;
+          },
+        });
+        const installation: M4aExecutionDeps['installation'] = {
+          current: () =>
+            broken.now
+              ? Promise.reject(new Error('the configuration could not be read'))
+              : t.installation.current(),
+        };
+        const port = executionOf(t, receiver, { store, installation });
+        assert.ok(port !== null);
+        const { ids } = await approvedRun(t, 48);
+        assert.deepEqual(await port.tryRunM4a(worker, lifeOf()), {
+          kind: 'succeeded',
+          runId: ids.run,
+        });
+        assert.equal((await t.store.getAttempt(ids.attempt))?.outcome?.outcome, 'succeeded');
+        assert.deepEqual(asked, { creates: 1, removes: 0, observes: 1 });
+      },
+    );
+
+    its(
       'takes a failed last read of the installation as no proof: left inside the window, lost with the guard held past it',
       async (t) => {
         const { asked, receiver } = counted(t);
