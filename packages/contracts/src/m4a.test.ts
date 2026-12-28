@@ -2014,8 +2014,48 @@ describe('M4a and the registry', () => {
     assert.equal(new Set(M4A_RUN_STATES).size, 13);
   });
 
-  it('registers no route and no error code; the API document names M4a only in the catalogue of audit actions', () => {
-    assert.ok(!routes.some((route) => /m4a|marker/iu.test(`${route.operationId} ${route.path}`)));
+  it('registers exactly the two read routes (PR 5a) and no error code; the API document names M4a only there and among the audit actions', () => {
+    const own = routes.filter(
+      (route) =>
+        /m4a|marker/iu.test(`${route.operationId} ${route.path}`) ||
+        /^\/runs(?:\/|$)/u.test(route.path),
+    );
+    assert.deepEqual(
+      own.map((route) => `${route.method} ${route.path} ${route.operationId}`),
+      ['get /runs/{id} getM4aRun', 'get /runs/{id}/events listM4aRunEvents'],
+    );
+    // A run is read by whoever may read runs, a session or a token that carries the grant; neither asks for a code.
+    const shapes = own.map((route) => {
+      const def = route as {
+        readonly auth: string;
+        readonly permission?: string;
+        readonly stepUp?: unknown;
+        readonly responses: Readonly<Record<string, { readonly schema?: unknown }>>;
+      };
+      return {
+        auth: def.auth,
+        permission: def.permission,
+        stepUp: 'stepUp' in def,
+        statuses: Object.keys(def.responses),
+        schema: def.responses['200']?.schema,
+      };
+    });
+    assert.deepEqual(
+      shapes.map(({ auth, permission, stepUp, statuses }) => ({
+        auth,
+        permission,
+        stepUp,
+        statuses,
+      })),
+      [0, 1].map(() => ({
+        auth: 'any',
+        permission: 'runs:read',
+        stepUp: false,
+        statuses: ['200'],
+      })),
+    );
+    assert.equal(shapes[0]?.schema, M4aRunViewSchema);
+    assert.equal(shapes[1]?.schema, M4aEventPageSchema);
     for (const code of M4A_ERROR_CODES) {
       assert.ok(!(ERROR_CODES as readonly string[]).includes(code), code);
     }
@@ -2032,20 +2072,36 @@ describe('M4a and the registry', () => {
       'm4a.run.cancel_requested',
       'm4a.run.requested',
     ]);
-    const openApi = buildOpenApi() as { components: { schemas: Record<string, unknown> } };
+    const openApi = buildOpenApi() as {
+      components: { schemas: Record<string, unknown> };
+      paths: Record<string, unknown>;
+      tags: { name: string }[];
+    };
     assert.deepEqual(openApi.components.schemas['AuditAction'], {
       type: 'string',
       enum: [...AUDIT_ACTIONS],
     });
-    // Anywhere else, the document still does not mention M4a before its routes exist.
+    // Anywhere else than the two routes, their schemas and their tag, the document does not mention M4a.
     const others = Object.fromEntries(
-      Object.entries(openApi.components.schemas).filter(([name]) => name !== 'AuditAction'),
+      Object.entries(openApi.components.schemas).filter(
+        ([name]) => name !== 'AuditAction' && !name.startsWith('M4a'),
+      ),
+    );
+    const paths = Object.fromEntries(
+      Object.entries(openApi.paths).filter(
+        ([path]) => path !== '/runs/{id}' && path !== '/runs/{id}/events',
+      ),
     );
     const rest = JSON.stringify({
       ...openApi,
+      paths,
+      tags: openApi.tags.filter((tag) => tag.name !== 'runs'),
       components: { ...openApi.components, schemas: others },
     });
-    assert.ok(!/m4a/iu.test(rest), 'the API document names M4a only among the audit actions');
+    assert.ok(!/m4a/iu.test(rest), 'the API document names M4a only where its read routes are');
+    // What the two routes reach is the contract's own: the run view and the page of events, by reference.
+    assert.ok('M4aRunView' in openApi.components.schemas);
+    assert.ok('M4aEventPage' in openApi.components.schemas);
   });
 });
 

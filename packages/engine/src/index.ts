@@ -225,6 +225,7 @@ export {
   m4aClientRequest,
   m4aDispatchDigest,
   m4aEvidenceProblem,
+  lapsed as m4aApprovalLapsed,
   m4aPartialUnverified,
   m4aInstantMs,
   m4aRequestDigest,

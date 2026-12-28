@@ -863,10 +863,15 @@ export async function recordRevocationEffect(
 // ---------------------------------------------------------------------------------------------------------------
 // The attempt.
 
-/** Why a granted approval cannot be used at `now`, or none. */
-function lapsed(
-  decision: M4aDecisionRecord,
-  request: M4aRequestRecord,
+/**
+ * Why a granted approval cannot be used at `now`, or none: the one rule of the reservation and of the API's view of a run
+ * (which shows such an approval as `stale` with these reasons). Pure.
+ */
+export function lapsed(
+  decision: Pick<M4aDecisionRecord, 'decidedAt' | 'validUntil'>,
+  request: {
+    readonly plan: { readonly binding: Pick<M4aPlan['binding'], 'notAfter' | 'evidenceExpiresAt'> };
+  },
   now: number,
 ): M4aStaleReason[] {
   const until = decision.validUntil ?? -1;

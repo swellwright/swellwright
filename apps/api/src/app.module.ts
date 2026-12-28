@@ -57,6 +57,8 @@ import { enginePorts } from './engine/engine-ports.js';
 import { type EngineTuning, EngineRunner } from './engine/engine-runner.js';
 import { EngineRunsService } from './engine/engine-runs.service.js';
 import { PrismaRunStore } from './engine/prisma-run-store.js';
+import { M4aReadController } from './m4a/m4a-read.controller.js';
+import { M4aReadModel } from './m4a/m4a-read-model.js';
 import {
   CHECKS_CLOCK,
   CLOCK,
@@ -217,6 +219,7 @@ export class AppModule implements OnApplicationShutdown {
         BaselineController,
         PanelConsoleController,
         DashboardController,
+        M4aReadController,
       ],
       providers: [
         { provide: CONFIG, useValue: config },
@@ -296,6 +299,13 @@ export class AppModule implements OnApplicationShutdown {
         },
         { provide: ENGINE_TUNING, useValue: options.engine?.tuning ?? {} },
         { provide: M4A_EXECUTION, useValue: options.engine?.m4a },
+        // The read side of the M4a runs (PR 5a): committed records only, no receiver and no writer.
+        {
+          provide: M4aReadModel,
+          useFactory: (db: Database | undefined, clock: () => number) =>
+            new M4aReadModel(db, clock),
+          inject: [DATABASE, CLOCK],
+        },
         EngineRunner,
         EngineRunsService,
         PluginRuntime,

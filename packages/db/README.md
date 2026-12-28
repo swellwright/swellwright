@@ -204,6 +204,11 @@ the predecessor through `20261128140000_command_launch_attempts` (before
 `20261126140000_secret_destinations` (before `launch_attempted_at`). Each populated
 layout requires exactly the matching set of successfully applied SQL checksums, and
 every predecessor lacks all three copy tables: some of them without the rest is refused.
+The M4a records (ADR 0057) add the predecessors through `20261201000000_artifact_copy_attempts`
+(no M4a table), through `20261227000000_m4a_records` and through `20261228000000_m4a_send_results`
+(the send results without the two plain indexes of the reads that `20261228120000_m4a_read_indexes`
+adds); each must match its exact M4a catalog (`m4a-catalog.ts`), the indexes included. While that
+migration is ahead, a schema in which any relation already has the name of one of its indexes is refused in preflight.
 In the current catalog `artifact_copy_attempts`, `artifact_copy_holds` and
 `artifact_copy_receipts` (ADR 0055) must match their columns and defaults, CHECK
 expressions, primary keys, unique indexes and every foreign key exactly (referenced

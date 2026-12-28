@@ -5,8 +5,9 @@ import { DestinationRevisionSchema, FingerprintSchema } from './servers.js';
 
 // The contract of M4a: one reversible action on one disposable lab target (ADR 0057).
 //
-// What is decided here is only the shape of the data. There is no route yet (the route registry and the OpenAPI document
-// do not mention any of this until the API slice), no policy, no step and no store. Three rules shape every schema:
+// What is decided here is only the shape of the data. The route registry has the two read routes of a run and its
+// events (`getM4aRun`, `listM4aRunEvents`, Delivery PR 5a); no route writes yet, and the policy, the steps and the store
+// live in their own packages. Three rules shape every schema:
 //   - The caller never names a host, a path, a command, a credential, a payload or an executable. A request carries an
 //     idempotency key and, where a decision or a rollback needs one, the identity of what it refers to. The target is one
 //     configured disposable host that the server knows by an alias; the marker slot is fixed.
@@ -368,7 +369,7 @@ export const M4A_APPROVAL_STATES = ['pending', 'approved', 'rejected', 'revoked'
 export const M4aApprovalStateSchema = z.enum(M4A_APPROVAL_STATES).meta({
   id: 'M4aApprovalState',
   description:
-    '`pending`: waiting for a person. `approved`: granted and in force. `rejected`: refused by a person. `revoked`: a revocation took effect (a revocation that is only asked for leaves the state at `approved`). `stale`: it no longer matches the revisions or the time it was given for. Reserving it for an attempt is a separate fact (`reservedAt`), not a state.',
+    "`pending`: waiting for a person. `approved`: granted and in force. `rejected`: refused by a person. `revoked`: a revocation took effect (a revocation that is only asked for changes nothing: the approval stays `approved` or `stale`). `stale`: granted, but it no longer matches the revisions or the time it was given for; a granted approval whose time ran out is `stale` until an admission is proven (the receiver's record of one on the outcome of its attempt), also while a revocation is pending. Reserving it for an attempt and the claim of a send are separate facts (`reservedAt`, `dispatchedAt`), not states and not an admission.",
 });
 export type M4aApprovalState = z.infer<typeof M4aApprovalStateSchema>;
 

@@ -318,6 +318,35 @@ import {
   FleetHealthSchema,
   FleetHealthStateSchema,
 } from './dashboard.js';
+import {
+  M4aActionSchema,
+  M4aActorSchema,
+  M4aAdmissionSchema,
+  M4aApprovalStateSchema,
+  M4aApprovalViewSchema,
+  M4aAttemptPhaseSchema,
+  M4aAttemptViewSchema,
+  M4aBindingSchema,
+  M4aDirectionSchema,
+  M4aEventPageSchema,
+  M4aEventSchema,
+  M4aExclusionSchema,
+  M4aExpectationSchema,
+  M4aFailureKindSchema,
+  M4aGuardSchema,
+  M4aModeSchema,
+  M4aObservationViewSchema,
+  M4aOutcomeSchema,
+  M4aPlanSchema,
+  M4aResolutionViewSchema,
+  M4aRevocationSchema,
+  M4aRunStateSchema,
+  M4aRunViewSchema,
+  M4aStaleReasonSchema,
+  M4aUncertaintySchema,
+  M4aUnverifiedSchema,
+  M4aVerificationSchema,
+} from './m4a.js';
 import { SessionListSchema, SessionSummarySchema, SessionsRevokedSchema } from './sessions.js';
 import {
   CreatedTokenSchema,
@@ -335,7 +364,7 @@ import {
 } from './system.js';
 
 /** Version of the API description. Bump it with every contract change (oasdiff checks the rules). */
-export const OPENAPI_INFO_VERSION = '0.34.0';
+export const OPENAPI_INFO_VERSION = '0.35.0';
 
 /** Named schemas that appear under `components.schemas`. Every response schema must be listed here. */
 const COMPONENT_SCHEMAS: readonly z.ZodType[] = [
@@ -640,6 +669,33 @@ const COMPONENT_SCHEMAS: readonly z.ZodType[] = [
   FleetHealthSchema,
   PanelConsoleResultSchema,
   PanelConsoleIssuesSchema,
+  M4aActionSchema,
+  M4aDirectionSchema,
+  M4aModeSchema,
+  M4aRunStateSchema,
+  M4aActorSchema,
+  M4aExclusionSchema,
+  M4aExpectationSchema,
+  M4aVerificationSchema,
+  M4aBindingSchema,
+  M4aPlanSchema,
+  M4aStaleReasonSchema,
+  M4aApprovalStateSchema,
+  M4aRevocationSchema,
+  M4aApprovalViewSchema,
+  M4aAttemptPhaseSchema,
+  M4aOutcomeSchema,
+  M4aFailureKindSchema,
+  M4aUncertaintySchema,
+  M4aUnverifiedSchema,
+  M4aGuardSchema,
+  M4aAdmissionSchema,
+  M4aAttemptViewSchema,
+  M4aObservationViewSchema,
+  M4aResolutionViewSchema,
+  M4aRunViewSchema,
+  M4aEventSchema,
+  M4aEventPageSchema,
 ];
 
 type Json = Record<string, unknown>;
@@ -943,6 +999,11 @@ export function buildOpenApi(): Json {
         name: 'baselines',
         description:
           'Baseline checks of servers over SSH (ADR 0045): documents that say what a healthy server looks like, the closed catalogue of read-only observations they use, runs that compare a server with its baseline, the drift between two runs and the state of the fleet. Starting a run needs `servers:exec` and a fresh authenticator code; editing a baseline needs `servers:write` and one; reading needs `servers:read`. A run changes nothing on a server.',
+      },
+      {
+        name: 'runs',
+        description:
+          'Runs of the workflow engine. For now only the read side of the one M4a action on a disposable lab target (ADR 0057): a run and its events, read from committed records. No route starts, approves, revokes, cancels or rolls back a run yet.',
       },
       {
         name: 'dashboard',

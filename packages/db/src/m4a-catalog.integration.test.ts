@@ -243,6 +243,31 @@ for (const [label, sql] of [
     'a claim digest of another length',
     'ALTER TABLE {S}.m4a_dispatches ALTER COLUMN claim_digest TYPE varchar(80)',
   ],
+  // The indexes of the reads (`20261228120000_m4a_read_indexes`).
+  ['a missing index of the observations of a run', 'DROP INDEX {S}.m4a_observations_run_event_idx'],
+  ['a missing index of the rollbacks of a run', 'DROP INDEX {S}.m4a_requests_rollback_of_run_idx'],
+  [
+    // The catalog says what the migration made: a plain index, not a unique one in its place.
+    'an index of the rollbacks that is unique',
+    `DROP INDEX {S}.m4a_requests_rollback_of_run_idx;
+     CREATE UNIQUE INDEX m4a_requests_rollback_of_run_idx ON {S}.m4a_requests (rollback_of_run_id, audit_seq)`,
+  ],
+  [
+    // Without the order of the audit entries the latest rollback would be sorted, not read off the index.
+    'an index of the rollbacks without their order',
+    `DROP INDEX {S}.m4a_requests_rollback_of_run_idx;
+     CREATE INDEX m4a_requests_rollback_of_run_idx ON {S}.m4a_requests (rollback_of_run_id)`,
+  ],
+  [
+    'an index of the observations on its columns in another order',
+    `DROP INDEX {S}.m4a_observations_run_event_idx;
+     CREATE INDEX m4a_observations_run_event_idx ON {S}.m4a_observations (event_seq, run_id)`,
+  ],
+  [
+    'a partial index of the observations',
+    `DROP INDEX {S}.m4a_observations_run_event_idx;
+     CREATE INDEX m4a_observations_run_event_idx ON {S}.m4a_observations (run_id, event_seq) WHERE attempt_id IS NOT NULL`,
+  ],
 ] as const) {
   it(`refuses ${label}`, { skip, timeout: 120_000 }, async () => {
     assert.equal(await attest(sql), 'unexpected_catalog');

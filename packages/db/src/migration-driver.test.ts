@@ -122,12 +122,14 @@ it('admits only the history matching the known structural layout', async () => {
   // Newest first: each predecessor layout is the shipped history without its newest migrations.
   const layouts = [
     ['managed', current],
-    ['pre_m4a_send_results', current.slice(0, -1)],
-    ['pre_m4a_records', current.slice(0, -2)],
-    ['pre_artifact_copy_attempts', current.slice(0, -3)],
-    ['pre_snapshot_equality', current.slice(0, -4)],
-    ['pre_launch_attempts', current.slice(0, -5)],
+    ['pre_m4a_read_indexes', current.slice(0, -1)],
+    ['pre_m4a_send_results', current.slice(0, -2)],
+    ['pre_m4a_records', current.slice(0, -3)],
+    ['pre_artifact_copy_attempts', current.slice(0, -4)],
+    ['pre_snapshot_equality', current.slice(0, -5)],
+    ['pre_launch_attempts', current.slice(0, -6)],
   ] as const;
+  assert.equal(current.at(-1)?.name, '20261228120000_m4a_read_indexes');
   const fake = (rows: readonly (typeof current)[number][]): RuntimeAclClient =>
     ({
       query(text: string) {

@@ -1464,6 +1464,9 @@ model M4aRequest {
   @@unique([attemptId, runId, envelopeHash], map: "m4a_requests_envelope_key")
   @@unique([runId, slot], map: "m4a_requests_slot_key")
   @@unique([approvalId, runId, planHash, envelopeHash, notAfter, evidenceExpiresAt], map: "m4a_requests_decision_key")
+  // The latest rollback requested for an apply run, by the order of the audit entries, read by the view of the run
+  // (20261228120000_m4a_read_indexes).
+  @@index([rollbackOfRunId, auditSeq], map: "m4a_requests_rollback_of_run_idx")
   @@map("m4a_requests")
 }
 
@@ -1670,6 +1673,8 @@ model M4aObservation {
 
   @@unique([observationId, attemptId], map: "m4a_observations_attempt_key")
   @@unique([targetEpoch, slot, slotSeq], map: "m4a_observations_slot_seq_key")
+  // The observations of a run in the order of their events, read by the view of the run (20261228120000_m4a_read_indexes).
+  @@index([runId, eventSeq], map: "m4a_observations_run_event_idx")
   @@map("m4a_observations")
 }
 

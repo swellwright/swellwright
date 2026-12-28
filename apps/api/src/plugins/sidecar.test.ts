@@ -354,6 +354,30 @@ async function listen(
   return server;
 }
 const portOf = (server: Server): number => (server.address() as { port: number }).port;
+
+/**
+ * A port for a process that binds it itself. `listen(0)` takes its ports from the ephemeral range, which test files
+ * running in parallel use too, so one released there can be taken before the process starts; this one is below it.
+ */
+async function portForChild(): Promise<number> {
+  for (let tries = 0; tries < 50; tries++) {
+    const port = 20_000 + Math.floor(Math.random() * 10_000);
+    const probe = createServer();
+    const free = await new Promise<boolean>((resolve) => {
+      probe.once('error', () => {
+        resolve(false);
+      });
+      probe.listen(port, '0.0.0.0', () => {
+        resolve(true);
+      });
+    });
+    if (free) {
+      await new Promise((resolve) => probe.close(resolve));
+      return port;
+    }
+  }
+  throw new Error('No free port for the sidecar.');
+}
 const bodyOf = (req: IncomingMessage): Promise<string> =>
   new Promise((resolve) => {
     const chunks: Buffer[] = [];
@@ -1184,9 +1208,7 @@ describe('the reference sidecar of the examples', { skip: !databaseUrl }, () => 
 
   before(async () => {
     community = await mkdtemp(join(tmpdir(), 'sw-example-'));
-    const probe = await listen(() => undefined);
-    port = portOf(probe);
-    probe.close();
+    port = await portForChild();
     instance = await start({
       SW_PLUGINS_COMMUNITY_DIR: community,
       SW_PLUGIN_SIDECAR_URL: 'http://127.0.0.1:{port}',

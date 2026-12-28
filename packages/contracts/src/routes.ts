@@ -100,6 +100,12 @@ import {
 import { AttentionFeedSchema, FleetHealthQuerySchema, FleetHealthSchema } from './dashboard.js';
 import { ApiErrorSchema } from './errors.js';
 import {
+  M4aEventPageSchema,
+  M4aEventsQuerySchema,
+  M4aRunIdParamsSchema,
+  M4aRunViewSchema,
+} from './m4a.js';
+import {
   ConnectPanelRequestSchema,
   ConnectPanelWithTokenRequestSchema,
   DisconnectPanelQuerySchema,
@@ -2288,6 +2294,37 @@ export const getDashboardFleetRoute = defineRoute({
   responses: { 200: { description: 'One page of servers.', schema: FleetHealthSchema } },
 });
 
+// ---- The runs of M4a, read side (ADR 0057, Delivery PR 5a) ----
+
+const M4A_READ_NOTES =
+  'Read from one consistent snapshot of what the database committed, in a read-only transaction: no receiver is asked, no lock is taken and nothing is written, not even an audit entry. A run that is not an M4a run, an ID that is not known and an ID that is not in its lower-case form all answer the same 404. A stored record that does not match the contract answers 500 and shows nothing of it.';
+
+export const getM4aRunRoute = defineRoute({
+  operationId: 'getM4aRun',
+  method: 'get',
+  path: '/runs/{id}',
+  tags: ['runs'],
+  summary: 'One run of the M4a lab action',
+  description: `The run of the one reversible action on the disposable lab target (ADR 0057): its server-built plan with the \`mode\` it was planned for, the approval, the one attempt and its guard, at most 50 observations (oldest first; those that an outcome or a resolution rests on are always among them), the release of a lost guard, and the link between an apply and its rollback (the latest rollback requested). \`dispatchedAt\` is the committed claim of the send; an admission and an effective revocation carry their place in the receiver order. A revocation that is only asked for stays \`pending\` and changes nothing: the approval stays granted, \`approved\` or \`stale\`. A granted approval whose time ran out is \`stale\`, with the reasons, until an admission is proven, also with a pending revocation: reservation and the claim of a send are not admission, and only an outcome with the receiver's record of one (\`succeeded\`, \`rolled_back\`, \`rollback_partial\`) keeps it \`approved\` after its deadline. Only an effective revocation makes it \`revoked\`. \`latestEventSeq\`, \`reservedEventSeq\` and \`recordedEventSeq\` are numbers of \`GET /runs/{id}/events\`. ${M4A_READ_NOTES}`,
+  auth: 'any',
+  permission: 'runs:read',
+  request: { params: M4aRunIdParamsSchema },
+  responses: { 200: { description: 'The run.', schema: M4aRunViewSchema } },
+});
+
+export const listM4aRunEventsRoute = defineRoute({
+  operationId: 'listM4aRunEvents',
+  method: 'get',
+  path: '/runs/{id}/events',
+  tags: ['runs'],
+  summary: 'The events of an M4a run, page by page',
+  description: `The public events of the run, oldest first, numbered from 1 without gaps: what the engine keeps for itself (claims, leases, steps, locks) is not shown and leaves no hole in the numbers. Poll with \`after\` set to the last number seen (0, the default, starts at the first); \`limit\` is 100 by default and 200 at most. A page past the end is empty and answers \`nextAfter\` equal to \`after\`. Each event carries only the facts its kind declares, from closed lists. ${M4A_READ_NOTES}`,
+  auth: 'any',
+  permission: 'runs:read',
+  request: { params: M4aRunIdParamsSchema, query: M4aEventsQuerySchema },
+  responses: { 200: { description: 'One page of events.', schema: M4aEventPageSchema } },
+});
+
 /** Routes any signed-in user may call without a permission. Everything else under `session` names one. */
 export const ROUTES_OPEN_TO_ANY_SESSION: readonly string[] = [
   'getMe',
@@ -2705,6 +2742,8 @@ export const routes = [
   getBaselineFleetRoute,
   getDashboardAttentionRoute,
   getDashboardFleetRoute,
+  getM4aRunRoute,
+  listM4aRunEventsRoute,
   listPanelConsoleOperationsRoute,
   getPanelConsoleOperationRoute,
   sendPanelConsoleRequestRoute,
