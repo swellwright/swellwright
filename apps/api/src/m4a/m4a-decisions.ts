@@ -146,7 +146,10 @@ export const M4A_NO_EFFECT_UNPROVEN = [
   'installation_unavailable',
   /** The receiver cannot answer (down, the look not answered), or answered with no final, recorded refusal of exactly this attempt. */
   'not_refused',
-  /** The receiver named a refusal, but its look does not show no effect of it now (the store recorded the look alone). */
+  /**
+   * The receiver named a refusal, but the store recorded the look alone: it does not show no effect of it now, or what it
+   * was made with is not the installation the store holds.
+   */
   'evidence_refused',
   /** The receiver failed, or answered for something else than this attempt at this installation. */
   'receiver_failed',

@@ -593,12 +593,16 @@ Slice 4c.2 (2026-12-28; emulator only, no route, no UI, no migration, execution 
   (`@swellwright/engine/m4a-no-effect-issuer`, outside the engine's index; the decisions are its one product caller)
   with the look's and the evidence's IDs it makes and the trusted clock read before the receiver. The one writer,
   `recordNoEffectEvidence`, checks the seal before any lock and, under the locks of the run and its slot with a live
-  owner's session, that the answer is about the run's attempt (still lost and holding its guard) at the plan's
-  installation (host key, epoch, envelope), made strictly after the claim of the send and no later than now with the
-  access revisions current now; otherwise it writes nothing. It then writes the look (`purpose: 'reconcile'`) whatever
-  it shows, under the slot lock and before deciding on it, so that a later look that no longer supports earlier
-  evidence (a foreign file, a ledger that is restored or inconsistent, the marker of a source gone) makes that evidence
-  stale for every resolution. The evidence is written with it only when the receiver's refusal names the run's own
+  owner's session, only what makes the answer no look of this attempt's physical slot: the run's attempt (still lost
+  and holding its guard; evidence exists and is used only for such an attempt), a reconcile look of the plan's target
+  and epoch, and a time no later than now (no record is older than what it records); otherwise it writes nothing. It
+  then writes the look (`purpose: 'reconcile'`) whatever it shows and whatever it was made with, under the slot lock and
+  before deciding on it, so that a later look that no longer supports earlier evidence (a foreign file, a ledger that is
+  restored or inconsistent, the marker of a source gone) makes that evidence stale for every resolution, also once the
+  installation is back as it was. Every other mismatch only withholds the evidence, conservatively: no installation
+  held, one that is not the plan's (alias, epoch, host key, helper), another host key or envelope in the answer, access
+  revisions that are not current, a look not after the claim of the send. The evidence is written with it only when
+  none of those holds, the receiver's refusal names the run's own
   approval, the operation of its direction and the source of a remove, the look shows the slot as no effect leaves it (a
   create: empty; a remove: the marker of its source) with no late writer and a consistent ledger, is within the
   300-second window at the clock read after the installation was held, and is the newest look of the slot; otherwise
@@ -625,7 +629,8 @@ Slice 4c.2 (2026-12-28; emulator only, no route, no UI, no migration, execution 
   ended: committed, or failed before the COMMIT was asked for. When the client fails after asking for the COMMIT, the
   COMMIT may have been applied or may still be, so the hold is kept for good (fail closed): a change of the installation
   then waits until the process is restarted. A process-local hold cannot do better. The product has no such source
-  (`createPrismaM4aOrchestration` gives none), so both write nothing in the product: the prerequisite named above is a
+  (`createPrismaM4aOrchestration` gives none), so the product writes no evidence and no resolution (a look of the slot,
+  which can only refute, is still recorded): the prerequisite named above is a
   durable installation state that the database transaction itself locks (a row the evidence and the resolution lock,
   which every change of the installation must lock too), so that its lock ends exactly with the transaction, whatever
   the client learns. Only test stands pass a controlled source.

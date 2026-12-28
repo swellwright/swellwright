@@ -38,7 +38,7 @@
 //     on that evidence, checked again at the moment it is used; the attempt stays `lost` and the run where it waits.
 // Both read the installation from a source that holds it through their commit (`M4aInstallationHold`), after their
 // locks and before the session and the clock, so nothing they judge is of a time read before a wait for it; a store
-// that has none writes neither.
+// that has none writes no evidence (only the look) and no resolution.
 //
 // A person's transaction (a request, a decision, a cancel, a revocation) carries an `M4aAuthority`, which it checks again inside the
 // transaction against the session rows (`M4aRunUnit.session`), replays included: the session is live and of an active
@@ -414,7 +414,8 @@ export interface M4aRunUnit extends M4aUnit {
    * The installation of the lab target as the store's source holds it now (slice 4c.2), held unchanged by that source
    * until this unit is known to have ended (committed or rolled back), and for good when its end is not known; null when
    * the store has no source that can hold it. Only the evidence of no effect and its resolution read it, after the locks
-   * of the run, the key and the slot and before the session and the clock: without it they write nothing.
+   * of the run, the key and the slot and before the session and the clock: without it no evidence is written (the look
+   * is) and nothing is resolved.
    */
   installation(): Promise<M4aHeldInstallation | null>;
 }
@@ -1971,16 +1972,20 @@ const sameLook = (stored: M4aObservationRecord, look: Readonly<Record<string, un
  * read once after it: a wait for the installation leaves no older time behind. A repeat of the same evidence is a replay
  * (its records as they were written), after both were checked again.
  *
- * The answer must be about this attempt (still `lost`, its guard held, unresolved), at the installation of the plan (its
- * host key and epoch, held now), for the envelope of its request, with the access current now, and made strictly after
- * the claim of the send and not after now: otherwise it is no look of this slot for it, and nothing is written. Such a
- * look (`purpose: 'reconcile'`) is then written WHATEVER it shows, under the slot lock and before anything is decided on
- * it, so that a later look that no longer supports earlier evidence makes that evidence stale. The evidence (its seven
- * items, which the store derives here) is written with it only when the receiver's record of the refusal names exactly
- * the run's own (its approval, the operation of its direction, the create a remove undoes, a place in the order), the
- * look shows the slot as no effect leaves it (a create: empty; a remove: the marker of its source), no late writer and a
- * consistent ledger, within the evidence window at the clock read after the hold, and it is the newest look of the slot;
- * otherwise the look commits alone (`evidence` null, `unproven` why).
+ * Before the look is written only what makes it no look of this attempt's physical slot by this writer is refused,
+ * writing nothing: the seal, the person, the run's attempt (still `lost`, its guard held, unresolved: evidence exists and
+ * is used only for such an attempt, so nothing else is there to refute), a look of the reconcile kind for the plan's
+ * target and epoch (its slot is the slot locked), and a time not after now (no record is older than what it records).
+ * The look (`purpose: 'reconcile'`) is then written WHATEVER it shows and whatever it was made with, under the slot lock
+ * and before anything is decided on it, so that a later look that no longer supports earlier evidence makes that
+ * evidence stale. Every other mismatch only withholds the evidence: no installation held, one that is not the plan's (its
+ * alias, epoch, host key or helper), another host key or envelope in the answer, access that is not current, a look not
+ * after the claim of the send. The evidence (its seven items, which the store derives here) is written with it only
+ * when none of those holds, the receiver's record of the refusal names exactly the run's own (its approval, the
+ * operation of its direction, the create a remove undoes, a place in the order), the look shows the slot as no effect
+ * leaves it (a create: empty; a remove: the marker of its source), no late writer and a consistent ledger, within the
+ * evidence window at the clock read after the hold, and it is the newest look of the slot; otherwise the look commits
+ * alone (`evidence` null, `unproven` why).
  */
 export async function m4aRecordNoEffectEvidence(
   u: M4aRunUnit,
@@ -2005,7 +2010,6 @@ export async function m4aRecordNoEffectEvidence(
   // nothing about the run, its attempt or its installation is answered to anyone else.
   const held = await u.installation();
   const { now } = await authorize(u, input.authority, 'resolve', run.id, 'recorded');
-  const installation = boundHeld(held, request);
   const existing = await u.evidence(evidenceId);
   if (existing !== null) {
     const seen = await u.observation(existing.observationId);
@@ -2022,26 +2026,32 @@ export async function m4aRecordNoEffectEvidence(
   }
   const attempt = await lostAttemptOf(u, run, request, attemptId);
   const binding = request.plan.binding;
-  // Not a look of this slot for this attempt, at this installation, now: nothing is written.
+  // Not a reconcile look of this attempt's physical slot (the plan's target and epoch, the slot locked): nothing is
+  // written. A look of another kind is not this writer's to record.
   if (
-    hostPin !== binding.hostPin ||
-    envelopeHash !== binding.envelopeHash ||
     observation.purpose !== 'reconcile' ||
     observation.targetAlias !== request.plan.targetAlias ||
     observation.targetEpoch !== attempt.targetEpoch
   ) {
     throw resolutionRefused('evidence_insufficient', attempt.attemptId);
   }
-  if (
-    observation.accessRevision !== installation.accessRevision ||
-    observation.destinationRevision !== installation.destinationRevision ||
-    observation.observedAt <= attempt.dispatch.at ||
-    observation.observedAt > now
-  ) {
+  // A look after now cannot be recorded (`recordObservation` refuses one too): the composition reads the store's trusted
+  // clock before it asks, so only a clock that went back makes one.
+  if (observation.observedAt > now) {
     throw resolutionRefused('evidence_stale', attempt.attemptId);
   }
-  // The look first, whatever it shows: under the slot lock, newer than every earlier look of the slot it follows.
+  // The look first, whatever it shows and whatever it was made with: under the slot lock, newer than every earlier look
+  // of the slot it follows. Every mismatch below only withholds the evidence.
   const look = await recordObservation(u, observation);
+  const installation = held !== null && boundInstallation(held, request.plan) ? held : null;
+  const withheld =
+    installation === null || hostPin !== binding.hostPin || envelopeHash !== binding.envelopeHash
+      ? ('evidence_insufficient' as const)
+      : observation.accessRevision !== installation.accessRevision ||
+          observation.destinationRevision !== installation.destinationRevision ||
+          observation.observedAt <= attempt.dispatch.at
+        ? ('evidence_stale' as const)
+        : null;
   const refused =
     refusal !== null &&
     Number.isSafeInteger(refusal.refusalSeq) &&
@@ -2052,7 +2062,8 @@ export async function m4aRecordNoEffectEvidence(
     refusal.sourceAttemptId === attempt.rollbackOfAttemptId;
   const problem = m4aEvidenceProblem(request, attempt, look.record, now);
   const unproven =
-    !refused ||
+    withheld ??
+    (!refused ||
     observation.noLateWriter !== 'proven' ||
     observation.ledger !== 'consistent' ||
     !showsNoEffectOf(attempt, observation) ||
@@ -2062,7 +2073,7 @@ export async function m4aRecordNoEffectEvidence(
           now - observation.observedAt > EVIDENCE_MAX_AGE_MS ||
           (await u.newerObservation(look.record, request.slot))
         ? ('evidence_stale' as const)
-        : null;
+        : null);
   if (look.replayed) {
     // A look written before without this evidence (its IDs are made fresh for each look): it stays without one.
     return {

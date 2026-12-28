@@ -2341,16 +2341,14 @@ function suite(backend: Backend, skip: string | false): void {
           assert.equal(t.emulator.inspectionsAsked(), asked + 1);
           assert.equal((await t.store.listObservations(ids.run)).length, 1);
           t.emulator.clock.advance(SEC);
-          // The store's own hold of the installation is another host key: nothing is written either.
+          // The store's own hold of the installation is another host key: the look is recorded, its evidence withheld.
           t.installed.value = {
             ...installationOf(),
             hostPin: 'SHA256:ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkA',
           };
-          await assert.rejects(
-            port.prepareNoEffect(ids.run, resolver(ids.run)),
-            resolutionRefused('evidence_insufficient'),
-          );
-          assert.equal((await t.store.listObservations(ids.run)).length, 1);
+          assert.equal(await pass(), 'evidence_refused');
+          assert.equal((await t.store.listObservations(ids.run)).length, 2);
+          t.emulator.clock.advance(SEC);
           t.installed.value = installationOf();
           preparedOf(await port.prepareNoEffect(ids.run, resolver(ids.run)));
           assert.equal(t.emulator.mutations().total, 0);

@@ -95,7 +95,8 @@ The revocation of an approval (slice 4c.1) is a transaction of the orchestration
 that composition which asks the emulator behind its own port; it ends future admission only. The
 resolution of a lost attempt (slice 4c.2) releases a lost guard only on the emulator's recorded
 refusal of exactly that attempt and an owner's fresh step-up; it needs a source that holds the
-installation through the commit, which the product does not have, so it writes nothing there.
+installation through the commit, which the product does not have, so there it writes no evidence
+and resolves nothing (a look of the slot can still be recorded, which only refutes).
 There is no route, screen or real
 receiver, no action has been run and no host was contacted: the emulator proves nothing about
 a server, its clock or a restore.

@@ -2335,7 +2335,7 @@ export function runM4aOrchestrationContract(
         });
       });
 
-      it('records no evidence that is not exactly this attempt’s, or not of now, and writes nothing then', async () => {
+      it('records no evidence that is not exactly this attempt’s, or not of now, and only the look of its slot then', async () => {
         await withSuite(make, {}, async (t) => {
           const n = 0x81;
           const ids = m4aIds(n);
@@ -2345,22 +2345,12 @@ export function runM4aOrchestrationContract(
           const audit = await actions(t);
           const events = await eventTypes(t, ids.run);
           const other = m4aBoundPlan(n + 1).plan.binding;
-          // Not a look of this slot for this attempt, at this installation, now: nothing is written.
+          // Not a reconcile look of this attempt's physical slot, or one after now: nothing is written.
           const cases: readonly [
             string,
             Partial<M4aNoEffectToSeal>,
             (error: unknown) => boolean,
           ][] = [
-            [
-              'another envelope',
-              { envelopeHash: other.envelopeHash },
-              resolutionRefused('evidence_insufficient'),
-            ],
-            [
-              'another host key',
-              { hostPin: 'SHA256:ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkA' },
-              resolutionRefused('evidence_insufficient'),
-            ],
             [
               'a verification instead of a reconcile',
               { purpose: 'verify_apply' },
@@ -2372,18 +2362,8 @@ export function runM4aOrchestrationContract(
               resolutionRefused('evidence_insufficient'),
             ],
             [
-              'a look before the claim of the send',
-              { observedAt: T0 + 3 * MIN },
-              resolutionRefused('evidence_stale'),
-            ],
-            [
               'a look after now',
               { observedAt: T0 + 4 * MIN + 1 },
-              resolutionRefused('evidence_stale'),
-            ],
-            [
-              'access that is not current',
-              { accessRevision: 5 },
               resolutionRefused('evidence_stale'),
             ],
             [
@@ -2401,6 +2381,9 @@ export function runM4aOrchestrationContract(
           // A look of the slot for it that does not show no effect of a refusal of exactly this attempt: the look is
           // written, with no evidence on it.
           const unsupported: readonly [string, Partial<M4aNoEffectToSeal>][] = [
+            // What the look was made with is not the plan's or not current: the evidence is withheld.
+            ['another envelope', { envelopeHash: other.envelopeHash }],
+            ['another host key', { hostPin: 'SHA256:ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkA' }],
             ['no refusal recorded', NO_REFUSAL],
             ['another approval', { approvalId: m4aTestId(n * 0x100 + 0x33) }],
             ['another operation', { operation: 'remove' }],
@@ -2414,13 +2397,29 @@ export function runM4aOrchestrationContract(
             await lookOnly(t, n, look, extra, serial, 'evidence_insufficient', what);
             serial += 1;
           }
-          // A look older than the window, at the time the store reads: written, and stale.
+          // Access that is not current, a look before the claim of the send, or one older than the window at the time
+          // the store reads: written, and stale.
+          await lookOnly(t, n, look, { accessRevision: 5 }, serial, 'evidence_stale');
+          serial += 1;
+          await lookOnly(t, n, T0 + 3 * MIN, {}, serial, 'evidence_stale');
+          serial += 1;
           t.clock.time = look + 5 * MIN + 1;
           await lookOnly(t, n, look, {}, serial, 'evidence_stale');
           serial += 1;
           t.clock.time = T0 + 4 * MIN;
+          // The installation held is not the plan's, or none can be held: written, with no evidence.
+          await t.installation.change({
+            hostPin: 'SHA256:ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkA',
+          });
+          await lookOnly(t, n, look, {}, serial);
+          serial += 1;
+          await t.installation.change({ hostPin: M4A_TEST_INSTALLATION.hostPin });
+          t.installation.unavailable = true;
+          await lookOnly(t, n, look, {}, serial);
+          serial += 1;
+          t.installation.unavailable = false;
           const looks = (await t.store.listObservations(ids.run)).length;
-          assert.equal(looks, unsupported.length + 1);
+          assert.equal(looks, unsupported.length + 5);
           assert.ok(serial < 0x80);
           // Not sealed by the composition, or for another operation of a person, or with a session that ended.
           await assert.rejects(
@@ -2437,15 +2436,6 @@ export function runM4aOrchestrationContract(
             }),
             authorityRefused('authority_mismatch'),
           );
-          // The installation is not the plan's any more, or cannot be held: nothing is written.
-          await t.installation.change({
-            hostPin: 'SHA256:ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkA',
-          });
-          await assert.rejects(prepare(t, n, look), resolutionRefused('evidence_insufficient'));
-          await t.installation.change({ hostPin: M4A_TEST_INSTALLATION.hostPin });
-          t.installation.unavailable = true;
-          await assert.rejects(prepare(t, n, look), StateConflictError);
-          t.installation.unavailable = false;
           await t.sessions.remove(OWNER_SESSION);
           await assert.rejects(prepare(t, n, look), authorityRefused('session_invalid'));
           await assert.rejects(
@@ -2599,13 +2589,14 @@ export function runM4aOrchestrationContract(
           const n = 0x86;
           await lostAt(t, n);
           t.clock.time = T0 + 4 * MIN;
-          await assert.rejects(prepare(t, n, T0 + 3 * MIN + 30 * SEC), StateConflictError);
+          // The look is recorded (it can only refute), its evidence is withheld, and nothing is resolved.
+          await lookOnly(t, n, T0 + 3 * MIN + 30 * SEC, {}, 0x42);
           await assert.rejects(
             t.store.resolve(resolveOf(n, m4aTestId(n * 0x100 + 0xc2))),
             StateConflictError,
           );
           assert.equal((await t.store.slotHead(3, 'lab-marker'))?.released, false);
-          assert.deepEqual(await t.store.listObservations(m4aIds(n).run), []);
+          assert.equal((await t.store.listObservations(m4aIds(n).run)).length, 1);
         });
       });
 
@@ -2711,6 +2702,32 @@ export function runM4aOrchestrationContract(
           assert.equal(attempt.release, null);
           assert.deepEqual(await actions(t), audit);
           assert.ok(!(await eventTypes(t, ids.run)).includes('m4a.resolution.recorded'));
+          assert.equal(t.installation.active(), 0);
+        });
+      });
+
+      it('records a look made while the held installation has another helper, which refutes older evidence for good', async () => {
+        await withSuite(make, {}, async (t) => {
+          const n = 0x8c;
+          const ids = m4aIds(n);
+          await lostAt(t, n);
+          t.clock.time = T0 + 4 * MIN;
+          const audit = await actions(t);
+          const earlier = await prepare(t, n, T0 + 3 * MIN + 30 * SEC);
+          // The helper changes in the held installation: a look made now is recorded, with no evidence, even one that
+          // would show no effect; the next one sees a foreign file.
+          await t.installation.change({ helperDigest: 'a'.repeat(64) });
+          await lookOnly(t, n, T0 + 3 * MIN + 35 * SEC, {}, 0x43);
+          await lookOnly(t, n, T0 + 3 * MIN + 40 * SEC, { slot: 'present_foreign' }, 0x44);
+          // The helper is back within the window: the older evidence stays refuted by the newer looks.
+          await t.installation.change({ helperDigest: M4A_TEST_INSTALLATION.helperDigest });
+          await assert.rejects(
+            t.store.resolve(resolveOf(n, earlier.evidence.evidenceId)),
+            resolutionRefused('evidence_stale'),
+          );
+          assert.equal((await t.store.slotHead(3, 'lab-marker'))?.released, false);
+          assert.equal((await t.store.getAttempt(ids.attempt))?.release, null);
+          assert.deepEqual(await actions(t), audit);
           assert.equal(t.installation.active(), 0);
         });
       });
