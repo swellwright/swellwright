@@ -37,6 +37,8 @@ export interface M4aAdaptersDeps {
   readonly reads: Pick<M4aRecordReads, 'getObservation'>;
   /** The control plane's trusted clock. */
   readonly clock: () => number;
+  /** The local monotonic clock of the send's last proof of its hold (`M4aSendScopeDeps.monotonic`). */
+  readonly monotonic?: () => number;
 }
 
 export interface M4aAdapters {
@@ -52,7 +54,7 @@ export interface M4aAdapters {
 
 export function createM4aAdapters(deps: M4aAdaptersDeps): M4aAdapters {
   // Read once, here: the composition's object of dependencies is not consulted again.
-  const { receiver, facts, records, orchestration, reads, clock } = deps;
+  const { receiver, facts, records, orchestration, reads, clock, monotonic } = deps;
   const look = createM4aEmulatorAdapter({
     receiver,
     facts,
@@ -64,7 +66,14 @@ export function createM4aAdapters(deps: M4aAdaptersDeps): M4aAdapters {
   });
   return Object.freeze({
     openSendScope: (claim: Claim, attempt: M4aScopeAttempt): M4aSendScope =>
-      openM4aSendScope(claim, attempt, { receiver, records, orchestration, facts, clock }),
+      openM4aSendScope(claim, attempt, {
+        receiver,
+        records,
+        orchestration,
+        facts,
+        clock,
+        ...(monotonic === undefined ? {} : { monotonic }),
+      }),
     verifyAndRecord: (
       claim: Claim,
       request: M4aVerifyRequest,

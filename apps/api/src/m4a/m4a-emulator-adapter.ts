@@ -157,6 +157,7 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
     observation: NewM4aObservation,
     envelopeHash: string,
     track: Track,
+    signal: AbortSignal,
   ): Promise<M4aVerification> => {
     try {
       const written = await track(() =>
@@ -167,6 +168,10 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
       );
       return { kind: 'recorded', observation: written.record };
     } catch (error) {
+      if (signal.aborted) {
+        // Stopped while the write was on its way: nothing is read back after a stop.
+        throw error;
+      }
       const found = await track(() => store.getObservation(observation.observationId)).catch(
         () => null,
       );
@@ -198,7 +203,7 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
           ? Promise.reject(new Error('The look was stopped before the receiver was asked.'))
           : receiver.observe(asked),
     });
-    const installed = await track(() => source.readInstalled(claim, claim.runId));
+    const installed = await track(() => source.readInstalled(claim, claim.runId, signal));
     const facts = installed?.facts ?? null;
     if (installed === null || facts === null) {
       return notObserved({ kind: 'unknown' });
@@ -245,7 +250,10 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
       return notObserved({ kind: 'unknown' });
     }
     // Read again after the answer: an installation that changed meanwhile is not the one the look was made with.
-    const after = await track(() => source.installation());
+    if (stopped()) {
+      return notObserved({ kind: 'unknown' });
+    }
+    const after = await track(() => source.installation(signal));
     if (!m4aSameLookInstallation(installation, after)) {
       // Its identity left the binding's (no later look can verify the attempt), or only its revisions moved.
       return { kind: 'not_current', cause: m4aLookIsCurrent(facts, after) ? 'moved' : 'identity' };
@@ -277,6 +285,7 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
       // The envelope the look was made for, computed again and equal to the binding's: checked under the writer's lock.
       current.envelopeHash,
       track,
+      signal,
     );
   };
 

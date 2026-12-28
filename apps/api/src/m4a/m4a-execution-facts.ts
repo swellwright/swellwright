@@ -67,21 +67,27 @@ export interface M4aExecutionFacts {
   /**
    * The facts of the attempt reserved for the run of `claim`, for the step of that run (`runId`); `null` when nothing is
    * reserved for it, or when `runId` is not the run of the claim. Throws when the claim is not the live hold of the run
-   * (`FenceLostError`) or the store does not answer: nothing is decided on then.
+   * (`FenceLostError`) or the store does not answer: nothing is decided on then. With `signal`, each of its calls (the
+   * store's read, the evidence, the installation) starts only while it is not aborted.
    */
-  readReserved(claim: Claim, runId: string): Promise<M4aSenderFacts | null>;
+  readReserved(claim: Claim, runId: string, signal?: AbortSignal): Promise<M4aSenderFacts | null>;
   /**
    * The same one read, with the installation it was made with (read last, after the evidence) and the stored plan of
    * the run (what a scope derives its step from).
    */
-  readInstalled(claim: Claim, runId: string): Promise<M4aInstalledFacts | null>;
+  readInstalled(
+    claim: Claim,
+    runId: string,
+    signal?: AbortSignal,
+  ): Promise<M4aInstalledFacts | null>;
   /** The installation as the control plane holds it now, read again (a look checks it after the receiver answered). */
-  installation(): Promise<M4aInstallation>;
+  installation(signal?: AbortSignal): Promise<M4aInstallation>;
   /**
    * Proves that `claim` is the live hold of its run now: one fresh read under it, which throws `FenceLostError` when the
-   * lease ran out or another holder took the run (a send checks it immediately before the receiver is asked).
+   * lease ran out or another holder took the run (a send checks it immediately before the receiver is asked). Answers
+   * how long the lease still ran as read: its end less the store's clock of that read, in milliseconds.
    */
-  holds(claim: Claim): Promise<void>;
+  holds(claim: Claim, signal?: AbortSignal): Promise<number>;
 }
 
 /** The facts of the reserved attempt, the installation and the stored plan of the run, from one read. */
@@ -221,17 +227,30 @@ function preimageOf(
   return look === null ? null : usableLook(look, read, installation);
 }
 
+/**
+ * One call to the store or a source, started only while `signal` is not aborted: a stop that comes while an earlier
+ * call of the same read is on its way starts no later one (nothing is read after a stop).
+ */
+const gated = <T>(signal: AbortSignal | undefined, work: () => Promise<T>): Promise<T> =>
+  signal?.aborted === true
+    ? Promise.reject(new Error('The M4a read was stopped: nothing more is read.'))
+    : work();
+
 const boundOf = (value: number | null): number | null =>
   value !== null && Number.isSafeInteger(value) && value >= 0 ? value : null;
 
 export function m4aExecutionFacts(deps: M4aExecutionFactsDeps): M4aExecutionFacts {
-  const readInstalled = async (given: Claim, runId: string): Promise<M4aInstalledFacts | null> => {
+  const readInstalled = async (
+    given: Claim,
+    runId: string,
+    signal?: AbortSignal,
+  ): Promise<M4aInstalledFacts | null> => {
     // The caller's claim is copied before anything is awaited: what it does to its object meanwhile is not the hold.
     const claim: Claim = { runId: given.runId, workerId: given.workerId, fence: given.fence };
     if (runId !== claim.runId) {
       return null;
     }
-    const read = structuredClone(await deps.store.readExecution({ claim }));
+    const read = structuredClone(await gated(signal, () => deps.store.readExecution({ claim })));
     const { attempt, request, run } = read;
     const plan = request.plan;
     if (
@@ -244,16 +263,16 @@ export function m4aExecutionFacts(deps: M4aExecutionFactsDeps): M4aExecutionFact
         facts: null,
         direction: plan.direction,
         runPlan: run.plan,
-        installation: structuredClone(await deps.installation.current()),
+        installation: structuredClone(await gated(signal, () => deps.installation.current())),
       };
     }
     const fields = Object.fromEntries(
       Object.entries(plan.binding).filter(([key]) => key !== 'envelopeHash'),
     ) as unknown as M4aEnvelopeFields;
-    const snapshot = await namedSnapshotOf(read, deps.evidence);
+    const snapshot = await gated(signal, () => namedSnapshotOf(read, deps.evidence));
     // The installation is read last, after every other await: what a step decides on is the installation as it is
     // just before it acts, not as it was before the evidence was read.
-    const installation = structuredClone(await deps.installation.current());
+    const installation = structuredClone(await gated(signal, () => deps.installation.current()));
     const preimage = preimageOf(read, installation, snapshot);
     // The lab set says something of this target only for the installation it was held for: a member of another alias
     // than the installation's now is no member here (the policy refuses then).
@@ -288,16 +307,20 @@ export function m4aExecutionFacts(deps: M4aExecutionFactsDeps): M4aExecutionFact
   };
   return {
     readInstalled,
-    async readReserved(claim, runId) {
-      return (await readInstalled(claim, runId))?.facts ?? null;
+    async readReserved(claim, runId, signal) {
+      return (await readInstalled(claim, runId, signal))?.facts ?? null;
     },
-    async installation() {
-      return structuredClone(await deps.installation.current());
+    async installation(signal) {
+      return structuredClone(await gated(signal, () => deps.installation.current()));
     },
-    async holds(given) {
-      await deps.store.readExecution({
-        claim: { runId: given.runId, workerId: given.workerId, fence: given.fence },
-      });
+    async holds(given, signal) {
+      const read = await gated(signal, () =>
+        deps.store.readExecution({
+          claim: { runId: given.runId, workerId: given.workerId, fence: given.fence },
+        }),
+      );
+      const until = read.run.leaseExpiresAt;
+      return until === null ? 0 : Math.max(0, until - read.now);
     },
   };
 }
@@ -309,14 +332,23 @@ export function m4aExecutionFacts(deps: M4aExecutionFactsDeps): M4aExecutionFact
  * access that is current), and the admission generation may differ. Pure.
  */
 export function m4aLookIsCurrent(facts: M4aSenderFacts, installation: M4aInstallation): boolean {
-  const { plan, current } = facts;
+  return (
+    m4aIsBindingInstallation(facts.plan, installation) &&
+    facts.current.envelopeHash === facts.plan.binding.envelopeHash
+  );
+}
+
+/** Whether the identity of the installation (alias, epoch, host pin, helper) is the one the plan was bound to. Pure. */
+export function m4aIsBindingInstallation(
+  plan: Pick<M4aSenderFacts['plan'], 'targetAlias' | 'binding'>,
+  installation: M4aInstallation,
+): boolean {
   const binding = plan.binding;
   return (
     installation.targetAlias === plan.targetAlias &&
     installation.targetEpoch === binding.targetEpoch &&
     installation.hostPin === binding.hostPin &&
-    installation.helperDigest === binding.helperDigest &&
-    current.envelopeHash === binding.envelopeHash
+    installation.helperDigest === binding.helperDigest
   );
 }
 

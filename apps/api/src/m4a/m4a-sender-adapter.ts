@@ -29,6 +29,7 @@ import { randomUUID } from 'node:crypto';
 
 import type { M4aPlan } from '@swellwright/contracts';
 import {
+  FenceLostError,
   InvalidDataError,
   StateConflictError,
   remoteId,
@@ -79,6 +80,11 @@ export interface M4aSendScopeDeps {
   readonly facts: M4aExecutionFacts;
   /** The control plane's trusted clock. */
   readonly clock: () => number;
+  /**
+   * A local monotonic clock in milliseconds (default `performance.now`): measures how long the last proof of the hold
+   * took to come back, from before it was asked, against the lease time it read.
+   */
+  readonly monotonic?: () => number;
 }
 
 /**
@@ -221,6 +227,7 @@ export function openM4aSendScope(
     envelopeHash: attempt.envelopeHash,
   });
   const { receiver, records, orchestration, facts, clock } = deps;
+  const monotonic = deps.monotonic ?? (() => performance.now());
   const held: Claim = { runId: bound.runId, workerId: bound.workerId, fence: bound.fence };
   let phase: Phase = 'fresh';
   let ran = false;
@@ -238,17 +245,26 @@ export function openM4aSendScope(
   /**
    * The scope's own check at the very boundary, immediately before the receiver: the call is not stopped, its hold is
    * proved live by a fresh read under it (which throws `FenceLostError` once the lease ran out or another holder took the
-   * run: a claim whose acknowledgement came late is no hold), and it is still not stopped after that read. Otherwise the
-   * receiver is not asked. The attempt it claimed stays claimed (unknown, then lost), never abandoned for the stop. This
-   * check narrows the window; the receiver's own admission checks remain the last line.
+   * run: a claim whose acknowledgement came late is no hold), the answer of that read came back, on the local monotonic
+   * clock measured from before it was asked, before the lease time it read ran out (a proof that came back late proves
+   * nothing), and the call is still not stopped. Otherwise the receiver is not asked. The attempt it claimed stays
+   * claimed (unknown, then lost), never abandoned for the stop. This check narrows the window; the receiver's own
+   * admission checks remain the last line.
    */
   const boundary = async <T>(send: () => Promise<T>): Promise<T> => {
     if (stopped()) {
       throw new StoppedError();
     }
-    await track(() => facts.holds(held));
+    const started = monotonic();
+    const left = await track(() => facts.holds(held, signal ?? undefined));
     if (stopped()) {
       throw new StoppedError();
+    }
+    if (monotonic() - started >= left) {
+      throw new FenceLostError(
+        bound.runId,
+        'The proof of the hold came back after its lease ran out.',
+      );
     }
     asked = true;
     return send();
@@ -311,7 +327,10 @@ export function openM4aSendScope(
       if (!open) {
         throw new ScopeClosedError();
       }
-      const read = await track(() => facts.readReserved(held, runId));
+      if (stopped()) {
+        throw new StoppedError();
+      }
+      const read = await track(() => facts.readReserved(held, runId, signal ?? undefined));
       reservedPlan = read === null ? null : structuredClone(read.plan);
       return read;
     },
@@ -395,7 +414,9 @@ export function openM4aSendScope(
         throw new StoppedError();
       }
       // Which step, where and on what input: the stored plan of the run, in the direction of its request.
-      const installed = await track(() => facts.readInstalled(held, bound.runId));
+      const installed = await track(() =>
+        facts.readInstalled(held, bound.runId, signal ?? undefined),
+      );
       if (installed === null) {
         throw notOurStep();
       }
@@ -448,6 +469,10 @@ export function openM4aSendScope(
       }
       if (retries >= M4A_RECORD_RETRIES) {
         return { kind: 'exhausted' };
+      }
+      if (stopped()) {
+        // After a stop only the step's one first record of the answer may be written: no retry starts.
+        throw new StoppedError();
       }
       retries += 1;
       const written = await write(answer.answer);

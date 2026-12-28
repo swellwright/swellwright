@@ -39,6 +39,7 @@ import { createApiFixture, databaseUrl } from '../test-support.js';
 import type { M4aInstallation } from './m4a-execution-facts.js';
 import {
   createM4aExecution,
+  m4aResetExecutionForTests,
   type M4aExecution,
   type M4aExecutionDeps,
   type M4aExecutionRuns,
@@ -285,14 +286,18 @@ function executionOf(
     readonly runs?: M4aExecutionRuns;
     readonly heartbeat?: boolean;
     readonly renewIntervalMs?: number;
+    readonly installation?: M4aExecutionDeps['installation'];
+    readonly evidence?: M4aExecutionDeps['evidence'];
+    readonly monotonic?: () => number;
   } = {},
 ) {
   const deps: M4aExecutionDeps = {
     receiver,
     store: options.store ?? t.store,
     runs: options.runs ?? t.runs,
-    installation: t.installation,
-    evidence: t.evidence,
+    installation: options.installation ?? t.installation,
+    evidence: options.evidence ?? t.evidence,
+    ...(options.monotonic === undefined ? {} : { monotonic: options.monotonic }),
     clock: t.clock,
     renewIntervalMs: options.renewIntervalMs ?? LEASE / 3,
     heartbeat: options.heartbeat ?? false,
@@ -411,6 +416,8 @@ function suite(backend: Backend, skip: string | false): void {
         for (const execution of t.executions) {
           await execution.close();
         }
+        // Each test composes with receivers of its own, as a fresh process would.
+        m4aResetExecutionForTests();
         await t.close();
       }
     });
@@ -432,10 +439,17 @@ function suite(backend: Backend, skip: string | false): void {
         assert.equal(executionOf(t, counted(t).receiver), null);
         assert.equal(executionOf(t, first, { store: storeOf(t), runs: runsOf(t) }), null);
         await live.close();
-        // A closed composition claims nothing, and another may be made.
+        // A closed composition claims nothing.
         const { ids } = await approvedRun(t, 30);
         assert.equal(await live.tryRunM4a(worker, lifeOf()), null);
         assert.equal(await t.store.getAttempt(ids.attempt), null);
+        // The process keeps its receiver authority: another receiver is never composed, the same one again is.
+        assert.equal(executionOf(t, counted(t).receiver), null);
+        const again = executionOf(t, first);
+        assert.ok(again !== null);
+        await again.close();
+        // Only a fresh process (the tests' reset) takes another receiver.
+        m4aResetExecutionForTests();
         assert.ok(executionOf(t, counted(t).receiver) !== null);
       },
     );
@@ -463,15 +477,17 @@ function suite(backend: Backend, skip: string | false): void {
         const closing = live.close().then(() => {
           closed = true;
         });
-        // Its call is still asking the receiver: no other composition, and the close has not settled.
-        assert.equal(executionOf(t, counted(t).receiver), null);
+        // Its call is still asking the receiver: no other composition, not even of the same receiver, and the close has
+        // not settled.
+        assert.equal(executionOf(t, receiver), null);
         await Promise.resolve();
         assert.equal(closed, false);
         held.open();
         assert.deepEqual(await call, { kind: 'succeeded', runId: ids.run });
         await closing;
         assert.equal(closed, true);
-        assert.ok(executionOf(t, counted(t).receiver) !== null);
+        assert.equal(executionOf(t, counted(t).receiver), null);
+        assert.ok(executionOf(t, receiver) !== null);
       },
     );
   });
@@ -1020,9 +1036,10 @@ function suite(backend: Backend, skip: string | false): void {
           assert.ok(port !== null);
           const { ids } = await approvedRun(t, at === 'send' ? 33 : 34);
           assert.deepEqual(await port.tryRunM4a(worker, life), { kind: 'stopped', runId: ids.run });
-          // Every call after the halt was refused at the worker's barrier; none reached a store.
+          // No call after the halt reached a store: the record of the send was refused at the worker's barrier, and the
+          // look stopped before any.
           assert.deepEqual(late, []);
-          assert.ok(state.refused > 0);
+          assert.equal(state.refused > 0, at === 'send');
           const attempt = await t.store.getAttempt(ids.attempt);
           assert.equal(attempt?.outcome, null);
           assert.deepEqual(await t.store.listObservations(ids.run), []);
@@ -1034,6 +1051,112 @@ function suite(backend: Backend, skip: string | false): void {
             assert.notEqual(attempt.sendResult, null);
             assert.deepEqual(inner.asked, { creates: 1, removes: 0, observes: 1 });
           }
+        },
+      );
+    }
+
+    its(
+      'asks the receiver nothing when the last proof of its hold came back after the lease it read ran out',
+      async (t) => {
+        const { asked, receiver } = counted(t);
+        // The local monotonic clock of the call: it moves only when the test says so.
+        const local = { now: 0 };
+        const claimed = { yes: false };
+        const store = storeOf(t, {
+          claimDispatch: async (request) => {
+            const answer = await t.store.claimDispatch(request);
+            claimed.yes = true;
+            return answer;
+          },
+          readExecution: async (input) => {
+            const read = await t.store.readExecution(input);
+            if (claimed.yes) {
+              // The last read before the receiver passed under a live lease; its answer comes back a lease later.
+              claimed.yes = false;
+              local.now += LEASE;
+              t.emulator.clock.advance(LEASE + SEC);
+            }
+            return read;
+          },
+        });
+        const port = executionOf(t, receiver, { store, monotonic: () => local.now });
+        assert.ok(port !== null);
+        const { ids } = await approvedRun(t, 40);
+        assert.deepEqual(await port.tryRunM4a(worker, lifeOf()), {
+          kind: 'lost',
+          runId: ids.run,
+          reason: 'hold_lost',
+        });
+        assert.deepEqual(asked, { creates: 0, removes: 0, observes: 0 });
+        assert.equal((await t.store.getAttempt(ids.attempt))?.sendResult, null);
+        // The next holder settles lost, with the guard held, and nothing was ever sent.
+        const outcome = await port.tryRunM4a({ ...worker, workerId: 'm4a-exec-b' }, lifeOf());
+        assert.equal(outcome?.kind, 'awaiting_input');
+        const attempt = await t.store.getAttempt(ids.attempt);
+        assert.equal(attempt?.outcome?.outcome, 'lost');
+        assert.equal(attempt.outcome.guard, 'retained');
+        assert.equal(t.emulator.mutations().total, 0);
+      },
+    );
+
+    for (const at of ['send', 'look'] as const) {
+      its(
+        `reads no evidence and no installation once stopped while the first read of its ${at} was on its way`,
+        async (t) => {
+          const stop = new AbortController();
+          const after = { evidence: 0, installation: 0 };
+          const evidence: M4aExecutionDeps['evidence'] = {
+            facts: () => {
+              after.evidence += stop.signal.aborted ? 1 : 0;
+              return t.evidence.facts();
+            },
+          };
+          const installation: M4aExecutionDeps['installation'] = {
+            current: () => {
+              after.installation += stop.signal.aborted ? 1 : 0;
+              return t.installation.current();
+            },
+          };
+          // The step whose begin arms the trap: the next read of the store is the first read of its facts.
+          const armed = { now: false };
+          const index = at === 'send' ? 0 : 1;
+          const runs = runsOf(t, {
+            beginStep: async (claim, step, input) => {
+              const begun = await t.runs.beginStep(claim, step, input);
+              if (step === index) {
+                armed.now = true;
+              }
+              return begun;
+            },
+          });
+          const store = storeOf(t, {
+            readExecution: async (input) => {
+              const read = await t.store.readExecution(input);
+              if (armed.now) {
+                armed.now = false;
+                // Held over the stop, then released.
+                stop.abort();
+              }
+              return read;
+            },
+          });
+          const { asked, receiver } = counted(t);
+          const port = executionOf(t, receiver, { store, runs, evidence, installation });
+          assert.ok(port !== null);
+          const { ids } = await approvedRun(t, at === 'send' ? 41 : 42);
+          assert.deepEqual(await port.tryRunM4a(worker, lifeOf(stop)), {
+            kind: 'stopped',
+            runId: ids.run,
+          });
+          assert.deepEqual(after, { evidence: 0, installation: 0 });
+          assert.deepEqual(asked, {
+            creates: at === 'send' ? 0 : 1,
+            removes: 0,
+            observes: 0,
+          });
+          const attempt = await t.store.getAttempt(ids.attempt);
+          assert.equal(attempt?.dispatch?.kind, at === 'send' ? undefined : 'claimed');
+          assert.deepEqual(await t.store.listObservations(ids.run), []);
         },
       );
     }
@@ -1115,6 +1238,30 @@ function suite(backend: Backend, skip: string | false): void {
         await assertLostHeld(t, ids.run, ids.attempt);
         assert.deepEqual(asked, { creates: 1, removes: 0, observes: 1 });
         assert.deepEqual(await t.store.listObservations(ids.run), []);
+      },
+    );
+
+    its(
+      'settles lost with the guard held when the installation left the binding between the recorded look and the settlement',
+      async (t) => {
+        const { asked, receiver } = counted(t);
+        // The identity changes right after the look was recorded and checkpointed, before the settlement.
+        const runs = runsOf(t, {
+          checkpointStep: async (claim, step, input) => {
+            const done = await t.runs.checkpointStep(claim, step, input);
+            if (step === 1) {
+              otherEpoch(t);
+            }
+            return done;
+          },
+        });
+        const port = executionOf(t, receiver, { runs });
+        assert.ok(port !== null);
+        const { ids } = await approvedRun(t, 43);
+        assert.equal((await port.tryRunM4a(worker, lifeOf()))?.kind, 'awaiting_input');
+        await assertLostHeld(t, ids.run, ids.attempt);
+        assert.deepEqual(asked, { creates: 1, removes: 0, observes: 1 });
+        assert.equal((await t.store.listObservations(ids.run)).length, 1);
       },
     );
 

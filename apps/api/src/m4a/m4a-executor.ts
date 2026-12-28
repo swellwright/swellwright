@@ -28,7 +28,8 @@
 //     its guard held.
 //
 // One live composition per process: a second `createM4aExecution` is disabled (`null`) until the first is closed and
-// none of its calls is left on its way, whatever it is given. The disabled build composes none, so a worker of a disabled build never asks for M4a work.
+// none of its calls is left on its way, whatever it is given; and even then only with the same receiver object, the one
+// receiver authority of the process (a delivery queued in it must see every revocation). The disabled build composes none, so a worker of a disabled build never asks for M4a work.
 // Singleness across processes is not established here, and is a precondition of ever composing an execution in the
 // product, which no configuration does (ADR 0057, Delivery, slice 4b.2).
 //
@@ -69,7 +70,11 @@ import {
 } from '@swellwright/steps';
 
 import { createM4aAdapters, type M4aAdapters } from './m4a-adapters.js';
-import { m4aExecutionFacts, type M4aInstallationSource } from './m4a-execution-facts.js';
+import {
+  m4aExecutionFacts,
+  m4aIsBindingInstallation,
+  type M4aInstallationSource,
+} from './m4a-execution-facts.js';
 import type { M4aScopeSettleInput, M4aSendScope } from './m4a-sender-adapter.js';
 
 /** The store an execution is composed over: the orchestration and the records' own commits of the send. */
@@ -101,6 +106,8 @@ export interface M4aExecutionDeps {
   readonly renewIntervalMs: number;
   /** Renew the lease on a timer while a call works. Default `true`. */
   readonly heartbeat?: boolean;
+  /** A local monotonic clock in milliseconds for the send's last proof of its hold. Default `performance.now`. */
+  readonly monotonic?: () => number;
 }
 
 /** What the executor reaches of the orchestration and the run store: no writer of the send, no settlement. */
@@ -177,21 +184,32 @@ export interface M4aExecution extends M4aExecutionPort {
 
 /** The one live composition of the process, or null: there is one lab installation. */
 let live: object | null = null;
+/**
+ * The receiver authority of the process, from its first composition on: kept after `close`, so that a delivery queued
+ * in it is never left behind by revocations made at another one. Only the same receiver may be composed again.
+ */
+let authority: M4aReceiverPort | null = null;
 
 /**
  * The one composition of the M4a executor (see the head of this file). `null` when execution stays disabled: the build
- * is disabled (its receiver is the disabled one), or a composition of this process is live, whatever it was given.
+ * is disabled (its receiver is the disabled one), a composition of this process is live, whatever it was given, or the
+ * receiver is not the one the process was first composed with.
  */
 export function createM4aExecution(deps: M4aExecutionDeps): M4aExecution | null {
   // Read once, here: the caller's object of dependencies is not consulted again.
-  const { receiver, store, runs, installation, evidence, clock } = deps;
+  const { receiver, store, runs, installation, evidence, clock, monotonic } = deps;
   const renewIntervalMs = deps.renewIntervalMs;
   const heartbeat = deps.heartbeat ?? true;
-  if (receiver.mode !== 'emulator' || live !== null) {
+  if (
+    receiver.mode !== 'emulator' ||
+    live !== null ||
+    (authority !== null && authority !== receiver)
+  ) {
     return null;
   }
   const self = {};
   live = self;
+  authority = receiver;
   const ports = m4aExecutionPorts(store, runs);
   const adapters = createM4aAdapters({
     receiver,
@@ -200,10 +218,12 @@ export function createM4aExecution(deps: M4aExecutionDeps): M4aExecution | null 
     orchestration: ports.orchestration,
     reads: ports.reads,
     clock,
+    ...(monotonic === undefined ? {} : { monotonic }),
   });
   const executor = createM4aExecutor({
     ...ports.executor,
     adapters,
+    installation,
     clock,
     renewIntervalMs,
     heartbeat,
@@ -245,6 +265,16 @@ export function createM4aExecution(deps: M4aExecutionDeps): M4aExecution | null 
   });
 }
 
+/**
+ * TESTS ONLY: forgets the process's composition and its receiver authority, as a fresh process would start. A test that
+ * composes with another receiver calls it after closing its compositions; `m4a-trusted-sources.test.ts` refuses it in
+ * any source that is not a test.
+ */
+export function m4aResetExecutionForTests(): void {
+  live = null;
+  authority = null;
+}
+
 /** Why a call let go of its run without settling it: the run is left to its lease, and the next holder goes on. */
 export const M4A_LET_GO = [
   'hold_lost',
@@ -273,6 +303,8 @@ const M4A_CLOCK_WAITS = 5;
 
 interface M4aExecutorDeps extends M4aExecutorPorts {
   readonly adapters: M4aAdapters;
+  /** Read once more immediately before a positive or partial settlement: its identity must still be the binding's. */
+  readonly installation: M4aInstallationSource;
   readonly clock: () => number;
   readonly renewIntervalMs: number;
   readonly heartbeat: boolean;
@@ -757,6 +789,14 @@ class M4aCall {
         throw new LetGo('state_unexpected');
       }
       const { outcome, basis } = outcomeOf(attemptId, direction, answer, seen);
+      if (outcome.outcome !== 'lost') {
+        // The identity of the installation, read again immediately before the settlement: one that left the binding's
+        // since the look can verify nothing (not checked inside the settlement's transaction: ADR 0057, Delivery).
+        const installed = await this.call(() => this.deps.installation.current());
+        if (!m4aIsBindingInstallation(read.request.plan, installed)) {
+          return this.settle(scope, lostOf(attemptId, 'effect'));
+        }
+      }
       try {
         return await this.settle(scope, outcome, undefined, basis);
       } catch (error) {
