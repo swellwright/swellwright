@@ -2097,6 +2097,29 @@ export function runM4aOrchestrationContract(
         });
       });
     });
+
+    it('settles nothing on an admission at or after the place of a revocation the store took first', async () => {
+      await withSuite(make, {}, async (t) => {
+        const n = 0x66;
+        const { claim, sendToken } = await sent(t, n);
+        const ids = m4aIds(n);
+        t.clock.time = T0 + 3 * MIN + 2;
+        await revoke(t, n);
+        // The acknowledgement is recorded before the winner records the answer of its send.
+        await t.store.recordRevocationAck({ ack: ackOf(n, 10 + n) });
+        // The receiver's answer says it admitted the send at that same place: the record of it is only the answer.
+        await recorded(t, n, claim, sendToken, terminalOf(n) as unknown as JsonValue);
+        const { succeeded } = await checkpointed(t, n, claim);
+        await assert.rejects(
+          t.store.settle({ claim, outcome: succeeded, sendToken }),
+          (error) => error instanceof StateConflictError && error.message.includes('revocation'),
+        );
+        const attempt = await t.store.getAttempt(ids.attempt);
+        assert.equal(attempt?.outcome, null);
+        assert.equal(attempt.release, null);
+        assert.equal((await t.store.slotHead(3, 'lab-marker'))?.released, false);
+      });
+    });
   });
 }
 

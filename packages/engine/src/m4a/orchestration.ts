@@ -1695,18 +1695,15 @@ const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /**
- * The place in the receiver order at which the winner of the send recorded that the receiver admitted it, or null: only
- * a terminal answer has an admission. A stored answer that has no readable place says nothing.
+ * The place in the receiver order at which the winner of the send recorded, before any settlement, that the receiver
+ * admitted it, or null: only a terminal answer has an admission, and a stored answer with no readable place says
+ * nothing. A settled admission is checked by `recordRevocationEffect` itself.
  */
-function recordedAdmissionSeq(attempt: M4aAttemptRecord | null): number | null {
-  const settled = attempt?.outcome?.terminal?.admission.receiverSeq ?? null;
+function sentAdmissionSeq(attempt: M4aAttemptRecord | null): number | null {
   const answer = attempt?.sendResult?.answer;
   const admission = isRecord(answer) && answer['kind'] === 'terminal' ? answer['admission'] : null;
   const sent = isRecord(admission) ? admission['receiverSeq'] : null;
-  const seqs = [settled, typeof sent === 'number' ? sent : null].filter(
-    (seq): seq is number => seq !== null,
-  );
-  return seqs.length === 0 ? null : Math.max(...seqs);
+  return typeof sent === 'number' ? sent : null;
 }
 
 /**
@@ -1755,7 +1752,8 @@ export async function m4aRecordRevocationAck(
     invalid('The acknowledgement is not of this revocation request, or of its installation.');
   }
   if (revocation.effect === null) {
-    const admitted = recordedAdmissionSeq(await u.attempt(request.attemptId));
+    // Read under the lock of the run, which the winner's record of its send takes too.
+    const admitted = sentAdmissionSeq(await u.attempt(request.attemptId));
     if (admitted !== null && ack.receiverSeq <= admitted) {
       throw new StateConflictError(
         'The receiver order puts this revocation before an admission the store holds.',

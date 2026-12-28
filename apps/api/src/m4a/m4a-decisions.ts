@@ -9,11 +9,13 @@
 //     receiver is not asked; with no committed request (an unknown commit not read back yet) there is nothing to carry;
 //   - the receiver is the one the composition was built with, and only the receiver authority behind that very port
 //     (`m4aRevokerOf`): a revocation is ordered by the receiver that admits what the steps send, or by none. A port that
-//     is not an emulator's own (a wrapper, the disabled one) has no revoker, and the revocation stays pending;
+//     is not an emulator's own (a wrapper, the disabled one) has no revoker, and the revocation stays pending. It is
+//     asked for the installation the request was bound to (epoch and host key), which the receiver checks when it
+//     writes: one of another installation refuses, writing nothing;
 //   - the installation is read last before the receiver is asked, after every other await, and again after it
 //     answered: an identity that is not the one the run's plan was bound to asks nothing, and records nothing;
-//   - the acknowledgement is sealed from the receiver's answer of THIS call, for exactly this request (its run, its
-//     approval, its key and the installation of the request), and only the store's one writer of it
+//   - the acknowledgement is sealed from the receiver's answer of THIS call, with the approval that answer names, for
+//     this request (its run, its key and the installation of the request), and only the store's one writer of it
 //     (`recordRevocationAck`) takes it, under the lock of the run, ordered after any admission the store holds. No
 //     caller gives a place in the order or a time;
 //   - an acknowledgement whose commit is unknown is read back by the approval ID before anything else, and never written
@@ -48,8 +50,10 @@ export type M4aDecisionsStore = Pick<M4aOrchestrationStore, 'recordRevocationAck
 
 /** Why a pass left a revocation pending: the next pass asks again. */
 export const M4A_REVOKE_PENDING = [
-  /** The composition's receiver has no revoker, or one of another installation: nobody is asked. */
+  /** The composition's receiver has no revoker: nobody is asked. */
   'receiver_unavailable',
+  /** The receiver refused it without writing it: the installation of the request is not the receiver's. */
+  'receiver_refused',
   /** The installation is not the one the run's plan was bound to: nobody is asked, nothing is recorded. */
   'installation_changed',
   /** The installation could not be read: nobody is asked, nothing is recorded. */
@@ -153,7 +157,7 @@ export function createM4aDecisions(deps: M4aDecisionsDeps): M4aDecisions {
     if (revocation.effect !== null) {
       return { kind: 'effective', revocation, recorded: false };
     }
-    if (revoker?.targetEpoch !== request.targetEpoch) {
+    if (revoker === null) {
       return pending(revocation, 'receiver_unavailable');
     }
     // Last before the receiver is asked, after every other await.
@@ -169,12 +173,20 @@ export function createM4aDecisions(deps: M4aDecisionsDeps): M4aDecisions {
     }
     let answer: M4aRevocationAck;
     try {
-      answer = revoker.revoke(approvalId);
-      if (answer.state !== 'effective') {
-        return pending(revocation, 'receiver_pending');
-      }
+      // For the installation the request was bound to: the receiver writes it only if that is its own.
+      answer = revoker.revoke({
+        approvalId,
+        targetEpoch: request.plan.binding.targetEpoch,
+        hostPin: request.plan.binding.hostPin,
+      });
     } catch {
       return pending(revocation, 'receiver_failed');
+    }
+    if (answer.state !== 'effective') {
+      return pending(
+        revocation,
+        answer.state === 'refused' ? 'receiver_refused' : 'receiver_pending',
+      );
     }
     if (stopped()) {
       // A late answer of a stopped composition is never recorded.
@@ -182,10 +194,11 @@ export function createM4aDecisions(deps: M4aDecisionsDeps): M4aDecisions {
     }
     let ack: ReturnType<typeof m4aIssueRevocationAck>;
     try {
-      // Read once, from the answer of this call, for exactly this request.
+      // Read once, from the answer of this call: the approval is the one the receiver names, which the store's writer
+      // checks against this request (never filled in from it).
       ack = m4aIssueRevocationAck({
         runId,
-        approvalId,
+        approvalId: answer.approvalId,
         idempotencyKey: revocation.idempotencyKey,
         targetEpoch: request.targetEpoch,
         receiverSeq: answer.receiverSeq,

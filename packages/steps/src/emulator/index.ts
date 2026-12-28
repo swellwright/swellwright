@@ -22,5 +22,7 @@ export {
   type M4aQueuedDelivery,
   type M4aReceiverCrashPoint,
   type M4aRevocationAck,
+  type M4aRevocationFault,
+  type M4aRevocationRequest,
   type M4aSlotView,
 } from './receiver.js';

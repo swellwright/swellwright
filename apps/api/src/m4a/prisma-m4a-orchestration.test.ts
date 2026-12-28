@@ -8,6 +8,7 @@ import {
   FenceLostError,
   M4aAuthorityError,
   M4aRefusedError,
+  StateConflictError,
   StoreError,
   type Claim,
   type JsonValue,
@@ -25,6 +26,7 @@ import {
   m4aRunIdsOf,
   m4aSessionRow,
   m4aTerminalOf,
+  m4aTestId,
   m4aTestPlanner,
   runM4aOrchestrationContract,
   type M4aOrchestrationTestOptions,
@@ -32,6 +34,7 @@ import {
   type M4aTestSessions,
 } from '@swellwright/engine/testing';
 import { m4aIssueObservation } from '@swellwright/engine/m4a-observation-issuer';
+import { m4aIssueRevocationAck } from '@swellwright/engine/m4a-revocation-issuer';
 import type { M4aPlanningFactsSource } from '@swellwright/steps';
 
 import { AuditService, type AuditInput, type AuditWriter } from '../audit/audit.service.js';
@@ -732,7 +735,140 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
       assert.equal(settled.attempt.sendResult, null);
     });
   });
+
+  // Slice 4c.1: the receiver's acknowledgement of a revocation and the admission of the send, each on its own connection
+  // and each held before its commit until the other waits for the run. Runs 0x70 and 0x71, apart from every other file.
+  it('orders a revocation’s acknowledgement and the admission its winner records, in both orders', async () => {
+    for (const first of ['admission', 'acknowledgement'] as const) {
+      await withTwo(async (a, _b, clock) => {
+        const n = first === 'admission' ? 0x70 : 0x71;
+        const { ids, plan, claim, send } = await claimedSend(a, clock, n);
+        const won = await a.store.claimDispatch(send);
+        assert.equal(won.kind, 'claimed');
+        await a.store.requestRevoke({
+          runId: ids.run,
+          request: { decision: 'revoke', idempotencyKey: revokeKeyOf(n), approvalId: ids.approval },
+          authority: m4aAuthorityFor('revoke', ids.run, OWNER_SESSION, OWNER),
+        });
+        const request = await a.store.getRequest(ids.run);
+        assert.ok(request !== null);
+        const at = T0 + 2 * MIN + 2;
+        clock.time = at;
+        // The receiver admitted the send at this place of its order.
+        const place = 0x40 + n;
+        const terminal = m4aTerminalOf(n, 'created', at, place, {
+          envelopeHash: plan.binding.envelopeHash,
+        });
+        const result = {
+          runId: ids.run,
+          attemptId: ids.attempt,
+          fence: claim.fence,
+          sendToken: won.sendToken,
+          answer: terminal as unknown as JsonValue,
+        };
+        const ackAt = (receiverSeq: number) =>
+          m4aIssueRevocationAck({
+            runId: ids.run,
+            approvalId: ids.approval,
+            idempotencyKey: revokeKeyOf(n),
+            targetEpoch: request.targetEpoch,
+            receiverSeq,
+            effectiveAt: new Date(at).toISOString(),
+          });
+        const outcome = (error: unknown) => error;
+        if (first === 'admission') {
+          // The winner's record of the admission holds the run until the acknowledgement of the same place waits for it.
+          const pause = pauseBeforeCommit('recordSendResult');
+          const p = await a.open(pause.hooks);
+          pause.at.store = p.store;
+          const recording = p.store.recordSendResult(result);
+          await pause.paused;
+          const refused = await a.store
+            .recordRevocationAck({ ack: ackAt(place) })
+            .then(outcome, outcome);
+          assert.deepEqual(await recording, { kind: 'recorded', replayed: false });
+          // Read after the wait: the receiver cannot have admitted the send after a revocation it had ordered.
+          assert.ok(refused instanceof StateConflictError, String(refused));
+          assert.match(refused.message, /admission/u);
+          assert.equal((await a.store.getRevocation(ids.approval))?.effect, null);
+          // A place after the admission is the receiver's order: recorded, and the admitted attempt is left alone.
+          const effective = await a.store.recordRevocationAck({ ack: ackAt(place + 1) });
+          assert.equal(effective.record.effect?.receiverSeq, place + 1);
+          assert.equal((await a.store.getAttempt(ids.attempt))?.outcome, null);
+          return;
+        }
+        // The acknowledgement holds the run until the winner's record of an admission at the same place waits for it.
+        const pause = pauseBeforeCommit('recordRevocationAck');
+        const p = await a.open(pause.hooks);
+        pause.at.store = p.store;
+        const acking = p.store.recordRevocationAck({ ack: ackAt(place) });
+        await pause.paused;
+        assert.deepEqual(await a.store.recordSendResult(result), {
+          kind: 'recorded',
+          replayed: false,
+        });
+        assert.equal((await acking).record.effect?.receiverSeq, place);
+        // The steps and the look of a success, then the settlement on that admission: refused, the guard held.
+        await a.runs.beginStep(claim, 0, { now: at });
+        await a.runs.checkpointStep(claim, 0, {
+          now: at,
+          output: { answer: terminal as unknown as JsonValue },
+          undo: [],
+        });
+        const look = await a.store.recordHeldObservation({
+          claim,
+          observation: m4aIssueObservation({
+            observationId: m4aIds(n).decisionKey,
+            runId: ids.run,
+            attemptId: ids.attempt,
+            purpose: 'verify_apply',
+            observedAt: at,
+            targetAlias: plan.targetAlias,
+            targetEpoch: request.targetEpoch,
+            accessRevision: 4,
+            destinationRevision: 7,
+            slot: 'present_owned',
+            ownerAttemptId: ids.attempt,
+            unrelatedEntries: 'unchanged',
+            noLateWriter: 'proven',
+            ledger: 'consistent',
+            envelopeHash: plan.binding.envelopeHash,
+          }),
+        });
+        await a.runs.beginStep(claim, 1, { now: at });
+        await a.runs.checkpointStep(claim, 1, {
+          now: at,
+          output: { observationId: look.record.observationId },
+          undo: [],
+        });
+        const settling = await a.store
+          .settle({
+            claim,
+            sendToken: won.sendToken,
+            outcome: {
+              attemptId: ids.attempt,
+              outcome: 'succeeded',
+              failure: null,
+              uncertainty: null,
+              unverified: [],
+              verifiedByObservationId: look.record.observationId,
+              confirmation: null,
+              terminal,
+            },
+          })
+          .then(outcome, outcome);
+        assert.ok(settling instanceof StateConflictError, String(settling));
+        assert.match(settling.message, /revocation/u);
+        const attempt = await a.store.getAttempt(ids.attempt);
+        assert.equal(attempt?.outcome, null);
+        assert.equal(attempt.release, null);
+      });
+    }
+  });
 });
+
+/** The key of the revocation of the n-th run's approval: of its own, in the identities of that run. */
+const revokeKeyOf = (n: number): string => m4aTestId(n * 0x100 + 0x0e);
 
 const WRITERS = [
   'recordRequest',

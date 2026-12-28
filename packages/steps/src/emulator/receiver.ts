@@ -276,7 +276,25 @@ export interface M4aQueuedDelivery {
 
 export type M4aRevocationAck =
   | { readonly state: 'pending' }
-  | { readonly state: 'effective'; readonly receiverSeq: number; readonly effectiveAt: string };
+  /** The receiver did not write it: the request is for an installation that is not this receiver's. */
+  | { readonly state: 'refused' }
+  | {
+      readonly state: 'effective';
+      /** The approval the acknowledgement is about, in its canonical form: the receiver's word, not the caller's. */
+      readonly approvalId: string;
+      readonly receiverSeq: number;
+      readonly effectiveAt: string;
+    };
+
+/** What the control plane asks the revoker: the approval, and the installation the request was bound to. */
+export interface M4aRevocationRequest {
+  readonly approvalId: string;
+  readonly targetEpoch: number;
+  readonly hostPin: string;
+}
+
+/** What a planned request of the control plane meets (`M4aReceiverEmulator.planRevocations`). */
+export type M4aRevocationFault = 'request_lost' | 'ack_lost' | 'transport_error';
 
 interface Delivery {
   readonly id: number;
@@ -352,10 +370,11 @@ const emptyLedger = (): LedgerState => ({
  * operations only.
  */
 export interface M4aEmulatorRevoker {
-  /** The installation epoch of the receiver. */
-  readonly targetEpoch: number;
-  /** Asks once for the revocation of an approval (see `M4aReceiverEmulator.revoke`): its answer, nothing more. */
-  revoke(approvalId: string): M4aRevocationAck;
+  /**
+   * Asks once for the revocation of an approval, for the installation the request was bound to: the receiver's answer,
+   * nothing more. It is written, when its turn comes, only if that installation is the receiver's.
+   */
+  revoke(request: M4aRevocationRequest): M4aRevocationAck;
 }
 
 /** The revoker of each emulator, by the frozen port it gave out: no other object has one. */
@@ -438,6 +457,10 @@ export class M4aReceiverEmulator {
   private readonly queue = new Map<number, Delivery>();
   private deliveries = 0;
   private readonly plans: M4aDeliveryPlan[] = [];
+  /** What the next requests of the control plane's revoker meet, in order. */
+  private readonly revocationFaults: M4aRevocationFault[] = [];
+  /** How many requests the control plane's revoker made. */
+  private asked = 0;
   private readonly mutationLog: M4aMutation[] = [];
   private readonly events: M4aJournalEntry[] = [];
 
@@ -475,12 +498,19 @@ export class M4aReceiverEmulator {
       dispatchRemove: (request: M4aDispatchRequest) => this.dispatch('remove', request),
       observe: (request: M4aObserveRequest) => this.observe(request),
     });
-    // Asked through the method of this object, so a fault a test puts on `revoke` is the one the revoker meets.
+    // The revoker reaches the ledger only through `#order`, a private operation of this object that nothing can replace:
+    // not through `revoke`, which is a method a test may reassign.
     REVOKERS.set(
       this.port,
       Object.freeze({
-        targetEpoch: this.targetEpoch,
-        revoke: (approvalId: string) => this.revoke(approvalId),
+        revoke: (request: M4aRevocationRequest): M4aRevocationAck => {
+          this.asked += 1;
+          const fault = this.revocationFaults.shift() ?? 'none';
+          if (fault === 'transport_error') {
+            throw new Error('The transport failed before the request reached the receiver.');
+          }
+          return this.#order(request, fault);
+        },
       }),
     );
   }
@@ -529,8 +559,11 @@ export class M4aReceiverEmulator {
   }
 
   revocation(approvalId: string): M4aRevocationAck {
-    const found = this.ledger.revocations.get(approvalId);
-    return found === undefined ? { state: 'pending' } : { state: 'effective', ...found };
+    const key = canonicalId(approvalId);
+    const found = this.ledger.revocations.get(key);
+    return found === undefined
+      ? { state: 'pending' }
+      : { state: 'effective', approvalId: key, ...found };
   }
 
   slotView(): M4aSlotView {
@@ -566,6 +599,20 @@ export class M4aReceiverEmulator {
   /** What the next dispatches meet, in order: one plan for each. */
   planDeliveries(...plans: readonly M4aDeliveryPlan[]): void {
     this.plans.push(...plans);
+  }
+
+  /**
+   * What the next requests of the control plane's revoker meet, in order (a test's own `revoke` meets none):
+   * `request_lost`, it never reaches the receiver; `ack_lost`, it is ordered and the answer is lost; `transport_error`,
+   * the call fails before it reaches the receiver.
+   */
+  planRevocations(...faults: readonly M4aRevocationFault[]): void {
+    this.revocationFaults.push(...faults);
+  }
+
+  /** How many requests the control plane's revoker made, whatever became of them. */
+  revocationsAsked(): number {
+    return this.asked;
   }
 
   /** Delivers a queued request now. Returns the receiver's answer, which goes nowhere, or `null` if the receiver died. */
@@ -607,28 +654,40 @@ export class M4aReceiverEmulator {
   /**
    * Revokes an approval in the receiver order. `request_lost`: it never reaches the receiver. `ack_lost`: it takes effect and
    * the answer is lost. A revocation that arrives while the receiver is handling an admission waits for it, and comes after
-   * it in the order. Only an answer `effective` may be reported as effective.
+   * it in the order. Only an answer `effective` may be reported as effective. This is a test's own request, for this
+   * receiver's installation; the control plane asks through the revoker behind the port (`m4aRevokerOf`), which does not
+   * call this method.
    */
   revoke(
     approvalId: string,
     fault: 'none' | 'request_lost' | 'ack_lost' = 'none',
   ): M4aRevocationAck {
+    // A test's own request: for this receiver's installation.
+    return this.#order({ approvalId, targetEpoch: this.targetEpoch, hostPin: this.hostPin }, fault);
+  }
+
+  /** The one way a revocation reaches the ledger (see `revoke`): its request is read once, here. */
+  #order(
+    request: M4aRevocationRequest,
+    fault: 'none' | 'request_lost' | 'ack_lost',
+  ): M4aRevocationAck {
     // The same approval in other letters is the same approval: the key is its canonical form.
-    const key = canonicalId(approvalId);
+    const key = canonicalId(request.approvalId);
+    const expected = { targetEpoch: request.targetEpoch, hostPin: request.hostPin };
     if (fault === 'request_lost' || this.down) {
       return { state: 'pending' };
     }
     if (this.busy) {
-      // Written when its turn comes, and only if the ledger is still the one it was sent to then.
+      // Written when its turn comes, and only if the ledger and the installation are still the ones it was sent to then.
       this.deferred.push({
         kind: 'request',
         run: () => {
-          this.applyRevocation(key);
+          this.#apply(key, expected);
         },
       });
       return { state: 'pending' };
     }
-    const ack = this.applyRevocation(key);
+    const ack = this.#apply(key, expected);
     return fault === 'ack_lost' ? { state: 'pending' } : ack;
   }
 
@@ -1556,10 +1615,17 @@ export class M4aReceiverEmulator {
     }
   }
 
-  private applyRevocation(approvalId: string): M4aRevocationAck {
+  #apply(
+    approvalId: string,
+    expected: { readonly targetEpoch: number; readonly hostPin: string },
+  ): M4aRevocationAck {
+    // At the moment of the write: a request for another installation is refused, and nothing is written.
+    if (expected.targetEpoch !== this.targetEpoch || expected.hostPin !== this.hostPin) {
+      return { state: 'refused' };
+    }
     const known = this.ledger.revocations.get(approvalId);
     if (known !== undefined && this.historyReadable()) {
-      return { state: 'effective', ...known };
+      return { state: 'effective', approvalId, ...known };
     }
     let written: { readonly receiverSeq: number; readonly effectiveAt: string };
     try {
@@ -1577,7 +1643,7 @@ export class M4aReceiverEmulator {
       throw error;
     }
     this.record('revocation_effective', null, written.receiverSeq);
-    return { state: 'effective', ...written };
+    return { state: 'effective', approvalId, ...written };
   }
 
   private applyDisarm(): void {

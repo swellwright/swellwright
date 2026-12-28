@@ -553,13 +553,16 @@ Slice 4c.1 (2026-12-28; emulator only, no route, no UI, no migration, execution 
   asks the receiver authority behind the composition's own port once (`m4aRevokerOf`: an emulator's own frozen port has
   one; a wrapper, a copy or the disabled port has none, so a revoker is never given beside a port), reads the
   installation again after the answer, and records only that answer. An identity that is not the binding's asks or
-  records nothing. A receiver that is down, busy or lost the request or the answer leaves it `pending`, which is not
+  records nothing. The revoker reaches the emulator's ledger through a private operation fixed when the emulator is
+  built, never through a method that can be replaced, and it is asked for the installation the request was bound to
+  (epoch and host key): the receiver checks that when it writes, a revocation that waited for an admission included,
+  and refuses one of another installation without writing it. A receiver that is down, busy or lost the request or the answer leaves it `pending`, which is not
   "the revocation did not happen"; the next pass asks the same request again, which the receiver orders once. There is
   no retry loop. Every store and installation call is made only while the composition is open, the receiver is asked
   only then, an answer that arrives after the close is not recorded, and the pass counts with the composition's calls.
 - The acknowledgement: the receiver's place and time reach the store only sealed by this process from the live answer
   (`@swellwright/engine/m4a-revocation-issuer`, kept out of the engine's index; the composition's decisions are its one
-  product caller). The one writer, `recordRevocationAck`, checks the seal before any lock, and under the lock of the run
+  product caller), with the approval that answer names: the composition never fills it in. The one writer, `recordRevocationAck`, checks the seal before any lock, and under the lock of the run
   that the revocation is of, that the acknowledgement answers exactly that request (run, approval, idempotency key, the
   installation epoch of the request). It refuses a place at or before an admission the store holds, from the winner's
   recorded send result or from a settlement (the receiver cannot have admitted after a revocation it had ordered). An
