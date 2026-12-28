@@ -898,21 +898,15 @@ async function requestOf(u: M4aRunUnit, runId: string): Promise<M4aRequestRecord
 }
 
 /**
- * The authority of a person, checked inside the transaction: it names this operation and this subject, its session is
- * live (finished sign-in, not expired, not revoked, of an active user of the same credential epoch), the user is the
- * owner now, and, where `stepUp` says so, a step-up of the session is still fresh. The session is read under its lock
- * first and the store's clock after it, so a wait for a revocation or a role change never leaves an older time behind:
- * that reading is the time of the whole transaction (`now`). The actor of the records is the session's user, never a
- * name the caller gave. The caller holds every advisory lock of the transaction already and has not read the clock.
+ * What an authority was made for, judged without reading anything: it is one the issuer sealed, it names this operation
+ * and this subject, and it carries the digest of exactly this command, or of none where there is no command.
  */
-async function authorize(
-  u: M4aRunUnit,
+function assertPurpose(
   authority: M4aAuthority,
   operation: M4aAuthorityOperation,
   subject: string,
-  stepUp: 'required' | 'recorded',
   command: M4aAuthorityCommand | null,
-): Promise<{ readonly actor: M4aActorRef; readonly stepUp: boolean; readonly now: number }> {
+): void {
   // Checked as a value at run time: a caller outside the type system may pass anything.
   const given: unknown = authority;
   if (typeof given !== 'object' || given === null || !sealed(authority)) {
@@ -940,6 +934,25 @@ async function authorize(
     // resolution's included, stands for that command alone and never asks a receiver or records a look.
     throw new M4aAuthorityError('authority_mismatch');
   }
+}
+
+/**
+ * The authority of a person, checked inside the transaction: it was made for this write (`assertPurpose`), its session
+ * is live (finished sign-in, not expired, not revoked, of an active user of the same credential epoch), the user is the
+ * owner now, and, where `stepUp` says so, a step-up of the session is still fresh. The session is read under its lock
+ * first and the store's clock after it, so a wait for a revocation or a role change never leaves an older time behind:
+ * that reading is the time of the whole transaction (`now`). The actor of the records is the session's user, never a
+ * name the caller gave. The caller holds every advisory lock of the transaction already and has not read the clock.
+ */
+async function authorize(
+  u: M4aRunUnit,
+  authority: M4aAuthority,
+  operation: M4aAuthorityOperation,
+  subject: string,
+  stepUp: 'required' | 'recorded',
+  command: M4aAuthorityCommand | null,
+): Promise<{ readonly actor: M4aActorRef; readonly stepUp: boolean; readonly now: number }> {
+  assertPurpose(authority, operation, subject, command);
   const row = await u.session(authority.sessionId);
   const now = clock(u);
   if (
@@ -2233,6 +2246,9 @@ export async function m4aRecordNoEffectEvidence(
 export async function m4aReadLost(u: M4aRunUnit, given: M4aLostReadInput): Promise<M4aLostRead> {
   const input = m4aSnapshot(given);
   m4aAssertId(input.runId, 'The run ID');
+  // Before anything is read: an authority made for something else hears nothing about the run, not even that it is
+  // missing.
+  assertPurpose(input.authority, 'resolve', input.runId, null);
   await u.lockRun(input.runId);
   const request = await requestOf(u, input.runId);
   await u.lockSlot(request.targetEpoch, request.slot);

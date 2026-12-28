@@ -2787,6 +2787,14 @@ export function runM4aOrchestrationContract(
             );
           }
           await t.sessions.put(m4aSessionRow(REQUESTER_SESSION, REQUESTER));
+          // An authority for something else is refused before the run is read, a run that does not exist included.
+          await assert.rejects(
+            t.store.readLost({
+              runId: m4aIds(n + 1).run,
+              authority: m4aAuthorityFor('revoke', m4aIds(n + 1).run),
+            }),
+            authorityRefused('authority_mismatch'),
+          );
           // No audit; the run's events are those of the looks only.
           assert.deepEqual(await actions(t), audit);
           assert.deepEqual(await eventTypes(t, ids.run), [
