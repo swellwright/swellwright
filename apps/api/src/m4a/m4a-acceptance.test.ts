@@ -16,6 +16,7 @@ import { describe, it } from 'node:test';
 import { M4A_SLOT } from '@swellwright/contracts';
 import type { Database, Prisma } from '@swellwright/db';
 import {
+  M4A_AUDIT_ACTIONS,
   MemoryEngineDatabase,
   MemoryM4aOrchestrationStore,
   MemoryRunStore,
@@ -24,6 +25,7 @@ import {
   type M4aOrchestrationStore,
   type M4aRunPlanner,
   type M4aSessionRow,
+  type M4aStoreHooks,
   type RunStore,
   type WorkerExecutionScope,
 } from '@swellwright/engine';
@@ -39,14 +41,15 @@ import {
 import { m4aRunPlanner, type M4aPlanningFacts, type M4aReceiverPort } from '@swellwright/steps';
 import { M4A_EMULATOR_DEFAULTS, createM4aEmulator } from '@swellwright/steps/emulator';
 
-import { AuditService } from '../audit/audit.service.js';
-import { PrismaRunStore } from '../engine/prisma-run-store.js';
+import { AuditService, type AuditInput, type AuditWriter } from '../audit/audit.service.js';
+import { PrismaRunStore, RUN_LOCK_NAMESPACE } from '../engine/prisma-run-store.js';
 import { createApiFixture, databaseUrl, overlapSkip } from '../test-support.js';
 import type { M4aInstallation } from './m4a-execution-facts.js';
 import {
   createM4aExecution,
   m4aResetExecutionForTests,
   type M4aExecution,
+  type M4aExecutionStore,
 } from './m4a-executor.js';
 import {
   PrismaM4aOrchestrationStore,
@@ -71,11 +74,18 @@ const EVIDENCE = '0193f5a0-7b3c-7000-8000-0000000007a1';
 /** The first run number of this file: past the shared contracts', the executor's, the reads' and the commands'. */
 const M4A_ACCEPTANCE_RUNS = 4 * M4A_SHARED_RUNS;
 
+/**
+ * The target epoch of this file's installation, used by no other test file (`m4a-acceptance-http.test.ts` has 72): the
+ * lock of a physical slot is named by its epoch and slot (`m4aSlotLockName`) and advisory locks are shared by the whole
+ * database, so distinct run IDs alone would not keep this file's slot apart from another file's.
+ */
+const EPOCH = 71;
+
 const labSet = (): M4aInstallation['labSet'] => ({
   revision: D.labSetRevision,
   member: {
     targetAlias: D.targetAlias,
-    targetEpoch: D.targetEpoch,
+    targetEpoch: EPOCH,
     hostPin: D.hostPin,
     identity: 'verified',
     tag: 'sw-lab',
@@ -85,7 +95,7 @@ const labSet = (): M4aInstallation['labSet'] => ({
 
 const installationOf = (): M4aInstallation => ({
   targetAlias: D.targetAlias,
-  targetEpoch: D.targetEpoch,
+  targetEpoch: EPOCH,
   admissionGeneration: D.admissionGeneration,
   hostPin: D.hostPin,
   accessRevision: D.accessRevision,
@@ -107,19 +117,78 @@ const snapshotOf = (evidenceExpiresAt = T0 + 45 * MIN): M4aPlanningFacts => ({
 
 type Backend = 'memory' | 'PostgreSQL';
 
+/**
+ * The strict audit of one side, which a test can take down for some actions (`m4a.*` of `M4A_AUDIT_ACTIONS`): a write
+ * that needs one of them then fails, as with a strict audit store that is down.
+ */
+type AuditDown = Set<string>;
+
+/** The API's audit service over PostgreSQL, down for the actions of its side's set. */
+class SideAudit extends AuditService {
+  constructor(
+    database: Database,
+    private readonly down: AuditDown,
+  ) {
+    super(database);
+  }
+
+  override recordSequenced(input: AuditInput, within: AuditWriter): Promise<bigint> {
+    return this.down.has(input.action)
+      ? Promise.reject(new Error('the audit store is down'))
+      : super.recordSequenced(input, within);
+  }
+}
+
 /** The product's orchestration over PostgreSQL with the server's planner, driven as the boundary of the commands drives it. */
 class StandOrchestration extends PrismaM4aOrchestrationStore {
-  constructor(database: Database, planner: M4aRunPlanner, options: PrismaM4aOrchestrationOptions) {
-    super(database, new AuditService(database), planner, options);
+  /** The transaction this store opened last (a hook that pauses it before its commit can look at its locks). */
+  readonly latest: { tx: Prisma.TransactionClient | null } = { tx: null };
+
+  constructor(
+    database: Database,
+    planner: M4aRunPlanner,
+    options: PrismaM4aOrchestrationOptions,
+    down: AuditDown,
+  ) {
+    super(database, new SideAudit(database, down), planner, options);
     return m4aCommandBound(this);
   }
 
   protected override async assertDurable(tx: Prisma.TransactionClient): Promise<void> {
+    this.latest.tx = tx;
     const [setting] = await tx.$queryRaw<{ v: string }[]>`SELECT current_setting('fsync') AS v`;
     if (setting?.v === 'on') {
       await super.assertDurable(tx);
     }
   }
+}
+
+/**
+ * A pause of one side's next write of `operation` before its commit, holding everything it took. `entered` resolves
+ * with the transaction (PostgreSQL) or null (memory) once it waits; `release` lets it commit.
+ */
+interface Gate {
+  operation: string | null;
+  entered: (tx: Prisma.TransactionClient | null) => void;
+  wait: Promise<void>;
+}
+
+/** The hooks of a side: its gate, if one is set, pauses the write it names once. */
+function hooksOf(
+  gates: { current: Gate | null },
+  latest: () => Prisma.TransactionClient | null,
+): M4aStoreHooks {
+  return {
+    beforeCommit: async (operation) => {
+      const gate = gates.current;
+      if (gate?.operation !== operation) {
+        return;
+      }
+      gates.current = null;
+      gate.entered(latest());
+      await gate.wait;
+    },
+  };
 }
 
 async function putSession(database: Database, row: M4aSessionRow): Promise<void> {
@@ -155,6 +224,10 @@ async function putSession(database: Database, row: M4aSessionRow): Promise<void>
 interface Side {
   readonly store: M4aOrchestrationStore & M4aExecutionRecords;
   readonly runs: RunStore;
+  /** The audit actions that are down on this side. */
+  readonly auditDown: AuditDown;
+  /** The pause set for this side's next write of a given operation. */
+  readonly gate: { current: Gate | null };
 }
 
 /**
@@ -162,7 +235,7 @@ interface Side {
  * emulator's true time; the receiver reads its own (`clock.setSkew`).
  */
 async function stand(backend: Backend, options: { readonly windowMs?: number } = {}) {
-  const emulator = createM4aEmulator();
+  const emulator = createM4aEmulator({ targetEpoch: EPOCH });
   const clock = (): number => emulator.clock.now();
   const snapshot = { value: snapshotOf() };
   const evidence = { facts: () => Promise.resolve(structuredClone(snapshot.value)) };
@@ -170,7 +243,7 @@ async function stand(backend: Backend, options: { readonly windowMs?: number } =
     {
       mode: 'emulator',
       targetAlias: D.targetAlias,
-      targetEpoch: D.targetEpoch,
+      targetEpoch: EPOCH,
       admissionGeneration: D.admissionGeneration,
       labSetRevision: D.labSetRevision,
       hostPin: D.hostPin,
@@ -206,12 +279,26 @@ async function stand(backend: Backend, options: { readonly windowMs?: number } =
     const memory = new MemoryEngineDatabase({ clock });
     memory.sessions.set(OWNER_SESSION, owner);
     memory.sessions.set(REQUESTER_SESSION, requester);
-    const side = (): Side => ({
-      store: m4aCommandBound(
-        new MemoryM4aOrchestrationStore(memory, planner, { installation: hold }),
-      ),
-      runs: new MemoryRunStore(memory),
-    });
+    const side = (): Side => {
+      const auditDown: AuditDown = new Set();
+      const gate: { current: Gate | null } = { current: null };
+      return {
+        store: m4aCommandBound(
+          new MemoryM4aOrchestrationStore(memory, planner, {
+            installation: hold,
+            audit: (fact) => {
+              if (auditDown.has(M4A_AUDIT_ACTIONS[fact.kind])) {
+                throw new Error('the audit store is down');
+              }
+            },
+            hooks: hooksOf(gate, () => null),
+          }),
+        ),
+        runs: new MemoryRunStore(memory),
+        auditDown,
+        gate,
+      };
+    };
     sides = [side(), side()];
     close = () => Promise.resolve();
   } else {
@@ -219,10 +306,24 @@ async function stand(backend: Backend, options: { readonly windowMs?: number } =
     const other = await isolated.openActor();
     await putSession(isolated.database, owner);
     await putSession(isolated.database, requester);
-    const side = (database: Database): Side => ({
-      store: new StandOrchestration(database, planner, { clock, installation: hold }),
-      runs: new PrismaRunStore(database.client, { clock }),
-    });
+    const side = (database: Database): Side => {
+      const auditDown: AuditDown = new Set();
+      const gate: { current: Gate | null } = { current: null };
+      const holder: { store: StandOrchestration | null } = { store: null };
+      const store = new StandOrchestration(
+        database,
+        planner,
+        { clock, installation: hold, hooks: hooksOf(gate, () => holder.store?.latest.tx ?? null) },
+        auditDown,
+      );
+      holder.store = store;
+      return {
+        store,
+        runs: new PrismaRunStore(database.client, { clock }),
+        auditDown,
+        gate,
+      };
+    };
     sides = [side(isolated.database), side(other)];
     close = async () => {
       try {
@@ -250,8 +351,10 @@ function processOn(
   t: Stand,
   side: 0 | 1,
   receiver: M4aReceiverPort = t.emulator.port,
+  patch: Partial<M4aExecutionStore> = {},
 ): M4aExecution {
-  const { store, runs } = t.sides[side];
+  const { runs } = t.sides[side];
+  const store = storeOn(t, side, patch);
   const execution = createM4aExecution({
     receiver,
     store,
@@ -265,6 +368,98 @@ function processOn(
   assert.ok(execution !== null, 'one live composition per process');
   t.executions.push(execution);
   return execution;
+}
+
+/** The store of a side as an execution takes it, each entry replaceable (a write that never lands, for example). */
+function storeOn(t: Stand, side: 0 | 1, patch: Partial<M4aExecutionStore>): M4aExecutionStore {
+  const s = t.sides[side].store;
+  return {
+    claimNextM4a: (input) => s.claimNextM4a(input),
+    reserveForExecution: (input) => s.reserveForExecution(input),
+    readExecution: (input) => s.readExecution(input),
+    settle: (input) => s.settle(input),
+    recordHeldObservation: (input) => s.recordHeldObservation(input),
+    claimDispatch: (request) => s.claimDispatch(request),
+    abandonDispatch: (request) => s.abandonDispatch(request),
+    recordSendResult: (request) => s.recordSendResult(request),
+    getObservation: (observationId) => s.getObservation(observationId),
+    getAttempt: (attemptId) => s.getAttempt(attemptId),
+    recordRevocationAck: (input) => s.recordRevocationAck(input),
+    readLost: (input) => s.readLost(input),
+    recordNoEffectEvidence: (input) => s.recordNoEffectEvidence(input),
+    getRequest: (runId) => s.getRequest(runId),
+    getRevocation: (approvalId) => s.getRevocation(approvalId),
+    getEvidence: (evidenceId) => s.getEvidence(evidenceId),
+    ...patch,
+  };
+}
+
+/**
+ * Pauses the next write of `operation` on a side before its commit, with everything it took still held. `entered`
+ * resolves once it waits, with its transaction over PostgreSQL (null in memory); `release` lets it commit.
+ */
+function gateOn(t: Stand, side: 0 | 1, operation: string) {
+  let release = (): void => undefined;
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let entered: (tx: Prisma.TransactionClient | null) => void = () => undefined;
+  const reached = new Promise<Prisma.TransactionClient | null>((resolve) => {
+    entered = resolve;
+  });
+  t.sides[side].gate.current = { operation, entered, wait };
+  return { entered: reached, release };
+}
+
+/**
+ * Whether the transaction `tx` itself holds, granted, the advisory lock of the run `runId` (the lock of every M4a write
+ * of the run, `pg_advisory_xact_lock(RUN_LOCK_NAMESPACE, hashtext(runId))`; its two keys show as `classid` and `objid`,
+ * an unsigned copy of the signed key, with `objsubid` 2), on this very backend.
+ */
+async function holdsRunLock(tx: Prisma.TransactionClient, runId: string): Promise<boolean> {
+  const [row] = await tx.$queryRaw<{ n: number }[]>`
+    SELECT count(*)::int AS n
+      FROM pg_locks l
+     WHERE l.locktype = 'advisory'
+       AND l.granted
+       AND l.pid = pg_backend_pid()
+       AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+       AND l.classid::bigint = ${RUN_LOCK_NAMESPACE}::bigint
+       AND l.objid::bigint = (hashtext(${runId})::bigint & 4294967295)
+       AND l.objsubid = 2`;
+  return (row?.n ?? 0) === 1;
+}
+
+/** Whether a promise has settled by the time every task already queued has run, and a little longer. */
+async function settledSoon(promise: Promise<unknown>, ms = 200): Promise<boolean> {
+  const marker = Symbol('pending');
+  const raced = await Promise.race([
+    promise.then(
+      () => true,
+      () => true,
+    ),
+    new Promise<typeof marker>((resolve) =>
+      setTimeout(() => {
+        resolve(marker);
+      }, ms),
+    ),
+  ]);
+  return raced !== marker;
+}
+
+/**
+ * What was sent for an attempt (or for any, without one), counted apart from what it changed: the deliveries that
+ * reached the receiver (its journal records each one as it takes it, a refused one included) and those still waiting
+ * for it in the transport. A send that never left has neither.
+ */
+function sendsOf(t: Stand, attemptId?: string) {
+  const ours = (id: string | null): boolean => attemptId === undefined || id === attemptId;
+  return {
+    delivered: t.emulator
+      .journal()
+      .filter((entry) => entry.event === 'delivered' && ours(entry.attemptId)).length,
+    waiting: t.emulator.pending().filter((queued) => ours(queued.attemptId)).length,
+  };
 }
 
 /** The process ends; the next one starts fresh (its receiver authority included). */
@@ -554,23 +749,52 @@ function suite(backend: Backend, skip: string | false): void {
       );
 
       its(
-        'hands one approved run to one of two workers on two connections, and the receiver is asked once',
+        'hands one approved run to one of two workers on two connections: the other, asking while the first holds the run before its commit, gets nothing, and the receiver is asked once',
         async (t) => {
           const { ids } = await approvedRun(t, 3, { request: 0, decide: 1 });
-          const got = await Promise.all(
-            t.sides.map((side, index) =>
-              side.store.claimNextM4a({
-                workerId: `acceptance-race-${String(index)}`,
-                leaseMs: LEASE,
-              }),
-            ),
-          );
-          const winners = got.filter((claim) => claim?.kind === 'claimed');
-          assert.equal(winners.length, 1, JSON.stringify(got.map((claim) => claim?.kind ?? null)));
+          // Worker A's claim on connection A stops just before its commit, with everything it took still held.
+          const gate = gateOn(t, 0, 'claimNextM4a');
+          const first = t.sides[0].store.claimNextM4a({
+            workerId: 'acceptance-race-0',
+            leaseMs: LEASE,
+          });
+          const tx = await gate.entered;
+          const b: { claim?: ReturnType<M4aOrchestrationStore['claimNextM4a']> } = {};
+          try {
+            if (backend === 'PostgreSQL') {
+              // A's own backend holds the lock of this very run, granted, and has not committed.
+              assert.ok(tx !== null);
+              assert.equal(await holdsRunLock(tx, ids.run), true);
+            }
+            // Worker B asks on connection B while A holds the run.
+            const asking = t.sides[1].store.claimNextM4a({
+              workerId: 'acceptance-race-1',
+              leaseMs: LEASE,
+            });
+            b.claim = asking;
+            if (backend === 'PostgreSQL') {
+              // B does not wait for A: a run it cannot lock is not its work. It answers nothing while A still holds the
+              // lock (read again after B's answer, on A's backend).
+              assert.equal(await asking, null);
+              assert.ok(tx !== null);
+              assert.equal(await holdsRunLock(tx, ids.run), true);
+            } else {
+              // In memory every write waits its turn: B has no answer while A holds.
+              assert.equal(await settledSoon(asking), false);
+            }
+          } finally {
+            gate.release();
+          }
+          const won = await first;
+          assert.equal(won?.kind, 'claimed');
+          // B asked during A's write; once A committed the run is A's, under a live lease: nothing for B.
+          // (An unset claim would read `undefined` here, not `null`.)
+          assert.equal(await b.claim, null);
+          assert.equal((await t.sides[1].runs.getRun(ids.run))?.fence, 1);
           // The winner is gone before it reserved anything: nothing was sent, and nothing releases its lease early.
           assert.equal(await t.sides[0].store.getAttempt(ids.attempt), null);
           const { asked, receiver } = counted(t.emulator.port);
-          const loser = got.findIndex((claim) => claim?.kind !== 'claimed') as 0 | 1;
+          const loser = 1;
           const process = processOn(t, loser, receiver);
           assert.equal(await process.tryRunM4a(worker('acceptance-loser'), lifeOf()), null);
           assert.equal(asked.creates, 0);
@@ -671,6 +895,221 @@ function suite(backend: Backend, skip: string | false): void {
   );
 
   describe(
+    `the M4a acceptance on the emulator: faults around the effect (${backend}, two connections)`,
+    { skip },
+    () => {
+      /** The n-th apply requested on connection A, its approval asked for on connection B (not decided here). */
+      async function requestedOn(t: Stand, n: number) {
+        const { ids, runIds } = idsOf(n);
+        const written = await t.sides[0].store.requestRun({
+          request: { idempotencyKey: ids.key },
+          ids: runIds,
+          authority: m4aAuthorityFor('request', ids.key, REQUESTER_SESSION, REQUESTER),
+        });
+        const plan = written.request.plan;
+        t.emulator.clock.advance(MIN);
+        const decide = () =>
+          t.sides[1].store.decide({
+            runId: ids.run,
+            request: {
+              decision: 'approve',
+              idempotencyKey: ids.decisionKey,
+              planHash: plan.planHash,
+              envelopeHash: plan.binding.envelopeHash,
+            },
+            authority: m4aAuthorityFor('approve', ids.run, OWNER_SESSION, OWNER),
+          });
+        return { ids, decide };
+      }
+
+      its(
+        'writes nothing when the strict audit of an approval is down on the other connection, and sends once it is back',
+        async (t) => {
+          const { ids, decide } = await requestedOn(t, 9);
+          t.sides[1].auditDown.add(M4A_AUDIT_ACTIONS.approve);
+          // Refused: the audit's own failure, or (memory) a write whose end the store cannot vouch for, caused by it.
+          await assert.rejects(decide(), (error: unknown) => {
+            const failed = (e: unknown): boolean =>
+              e instanceof Error &&
+              (e.message === 'the audit store is down' || failed((e as { cause?: unknown }).cause));
+            return failed(error);
+          });
+          // Neither connection sees an approval, a queued run or anything a worker could take.
+          for (const side of [0, 1] as const) {
+            assert.equal((await t.sides[side].runs.getRun(ids.run))?.state, 'awaiting_approval');
+            assert.equal(await t.sides[side].store.getAttempt(ids.attempt), null);
+          }
+          const asked = { creates: 0, removes: 0, observes: 0 };
+          const one = processOn(t, 0, counted(t.emulator.port, asked).receiver);
+          assert.equal(await one.tryRunM4a(worker('acceptance-a'), lifeOf()), null);
+          assert.deepEqual(asked, { creates: 0, removes: 0, observes: 0 });
+
+          // The audit is back: the same approval goes through, and the run is sent once.
+          t.sides[1].auditDown.clear();
+          await decide();
+          assert.equal((await t.sides[0].runs.getRun(ids.run))?.state, 'queued');
+          t.emulator.clock.advance(MIN);
+          sendTakesASecond(t);
+          assert.deepEqual(await one.tryRunM4a(worker('acceptance-a'), lifeOf()), {
+            kind: 'succeeded',
+            runId: ids.run,
+          });
+          assert.deepEqual(asked, { creates: 1, removes: 0, observes: 1 });
+          assert.equal(t.emulator.mutations().total, 1);
+        },
+      );
+
+      its(
+        'keeps the stored result when the strict audit of the settlement is down after the slot changed: the next owner settles it without sending again',
+        async (t) => {
+          const asked = { creates: 0, removes: 0, observes: 0 };
+          const one = processOn(t, 0, counted(t.emulator.port, asked).receiver);
+          const { ids } = await approvedRun(t, 10, { request: 0, decide: 1 });
+          t.sides[0].auditDown.add(M4A_AUDIT_ACTIONS.outcome);
+          sendTakesASecond(t);
+          const first = await one.tryRunM4a(worker('acceptance-a'), lifeOf());
+          // It lets the run go: the settlement failed (memory reports a write whose end it cannot vouch for, which is
+          // retried and then given up; a refused write is given up at once).
+          assert.ok(
+            first?.kind === 'lost' &&
+              ['settlement_unknown', 'settlement_refused'].includes(first.reason),
+            JSON.stringify(first),
+          );
+          // The slot did change: the receiver created the marker of this attempt, once.
+          assert.equal(asked.creates, 1);
+          assert.deepEqual(t.emulator.slotView(), { kind: 'marker', claimsAttemptId: ids.attempt });
+          assert.equal(t.emulator.mutations().total, 1);
+          // Read on connection B: the answer is stored, no outcome was written, the guard is held.
+          const stored = await heldBy(t, 1, ids.attempt);
+          assert.notEqual(stored.attempt.sendResult, null);
+          assert.equal(stored.attempt.outcome, null);
+          assert.equal(stored.head?.released, false);
+
+          // The first process is gone; the second, on connection B with its audit up, takes over after the lease.
+          await restartProcess(one);
+          const two = processOn(t, 1, counted(t.emulator.port, asked).receiver);
+          t.emulator.clock.advance(LEASE + SEC);
+          assert.deepEqual(await two.tryRunM4a(worker('acceptance-b'), lifeOf()), {
+            kind: 'succeeded',
+            runId: ids.run,
+          });
+          assert.equal(asked.creates, 1);
+          assert.equal(asked.removes, 0);
+          assert.equal(t.emulator.mutations().total, 1);
+          const settled = await heldBy(t, 0, ids.attempt);
+          assert.equal(settled.attempt.outcome?.outcome, 'succeeded');
+          assert.deepEqual(settled.attempt.sendResult, stored.attempt.sendResult);
+        },
+      );
+
+      its(
+        'keeps lost with the guard held after the slot changed, its owner died before recording, a cancel came and the receiver went down: never sent again, never cancelled',
+        async (t) => {
+          const asked = { creates: 0, removes: 0, observes: 0 };
+          // Process 1: the receiver creates the marker, and the record of its answer never lands (the connection to the
+          // database is gone).
+          const one = processOn(t, 0, counted(t.emulator.port, asked).receiver, {
+            recordSendResult: () =>
+              Promise.reject(new Error('the connection to the database was lost')),
+          });
+          const { ids } = await approvedRun(t, 11, { request: 0, decide: 1 });
+          assert.deepEqual(await one.tryRunM4a(worker('acceptance-a'), lifeOf()), {
+            kind: 'lost',
+            runId: ids.run,
+            reason: 'send_result_unknown',
+          });
+          assert.equal(asked.creates, 1);
+          assert.deepEqual(t.emulator.slotView(), { kind: 'marker', claimsAttemptId: ids.attempt });
+          assert.equal(t.emulator.mutations().total, 1);
+          const unrecorded = await heldBy(t, 1, ids.attempt);
+          assert.equal(unrecorded.attempt.sendResult, null);
+          assert.equal(unrecorded.attempt.outcome, null);
+          assert.equal(unrecorded.head?.released, false);
+          // Process 1 dies.
+          await restartProcess(one);
+
+          // The owner asks for a cancel on connection B while the send was possible: it is only a request.
+          const cancelled = await t.sides[1].store.cancel({
+            runId: ids.run,
+            authority: m4aAuthorityFor('cancel', ids.run, OWNER_SESSION, OWNER),
+          });
+          assert.equal(cancelled.kind, 'requested');
+
+          // The receiver goes down: anything asked of it fails.
+          const down = { creates: 0, removes: 0, observes: 0 };
+          const gone = (kind: keyof typeof down) => () => {
+            down[kind] += 1;
+            return Promise.reject(new Error('the receiver is down'));
+          };
+          const two = processOn(t, 1, {
+            ...t.emulator.port,
+            dispatchCreate: gone('creates'),
+            dispatchRemove: gone('removes'),
+            observe: gone('observes'),
+          });
+          t.emulator.clock.advance(LEASE + SEC);
+          assert.deepEqual(await two.tryRunM4a(worker('acceptance-b'), lifeOf()), {
+            kind: 'awaiting_input',
+            runId: ids.run,
+            reason: 'm4a_attempt_lost',
+          });
+          // Nothing was sent again; the receiver was not even asked to create or remove.
+          assert.equal(down.creates, 0);
+          assert.equal(down.removes, 0);
+          assert.equal(asked.creates, 1);
+          // Lost, never cancelled; the guard stays held, read on either connection; the cancel stays visible.
+          for (const side of [0, 1] as const) {
+            const kept = await heldBy(t, side, ids.attempt);
+            assert.equal(kept.attempt.outcome?.outcome, 'lost');
+            assert.equal(kept.attempt.release, null);
+            assert.equal(kept.head?.released, false);
+            const run = await t.sides[side].runs.getRun(ids.run);
+            assert.equal(run?.state, 'awaiting_input');
+            assert.notEqual(run.cancelRequestedAt, null);
+          }
+          // And no later turn takes it.
+          assert.equal(await two.tryRunM4a(worker('acceptance-b'), lifeOf()), null);
+          assert.equal(down.creates + down.removes, 0);
+          assert.equal(t.emulator.mutations().total, 1);
+          assert.deepEqual(t.emulator.slotView(), { kind: 'marker', claimsAttemptId: ids.attempt });
+        },
+      );
+
+      its(
+        'asks the receiver nothing for a run whose revocation took effect before the send',
+        async (t) => {
+          const n = 12;
+          // The emulator's own port: a wrapped copy is no trusted revoker (the revocation would stay pending as
+          // `receiver_unavailable`), so the sends are counted at the receiver (`sendsOf`).
+          const process = processOn(t, 0);
+          const { ids } = await approvedRun(t, n, { request: 0, decide: 1 });
+          await t.sides[1].store.requestRevoke({
+            runId: ids.run,
+            request: {
+              decision: 'revoke',
+              idempotencyKey: revokeKeyOf(n),
+              approvalId: ids.approval,
+            },
+            authority: m4aAuthorityFor('revoke', ids.run, OWNER_SESSION, OWNER),
+          });
+          const advanced = await process.advanceRevoke(ids.run);
+          assert.equal(advanced.kind, 'effective', JSON.stringify(advanced));
+          assert.deepEqual(await process.tryRunM4a(worker('acceptance-a'), lifeOf()), {
+            kind: 'failed',
+            runId: ids.run,
+          });
+          // Not sent: no delivery reached the receiver and none waits (a refused one would be counted), so nothing
+          // changed; and no attempt.
+          assert.deepEqual(sendsOf(t, ids.attempt), { delivered: 0, waiting: 0 });
+          assert.deepEqual(sendsOf(t), { delivered: 0, waiting: 0 });
+          assert.equal(t.emulator.mutations().total, 0);
+          assert.equal(await t.sides[1].store.getAttempt(ids.attempt), null);
+        },
+      );
+    },
+  );
+
+  describe(
     `the M4a acceptance on the emulator: a revocation the store has not seen (${backend}, two connections)`,
     { skip },
     () => {
@@ -703,6 +1142,8 @@ function suite(backend: Backend, skip: string | false): void {
           const outcome = await process.tryRunM4a(worker('acceptance-a'), lifeOf());
           assert.deepEqual(outcome, { kind: 'failed', runId: ids.run });
           assert.equal(t.emulator.mutations().total, 0);
+          // Here the send did leave and reach the receiver, which refused it: sent once, changed nothing.
+          assert.deepEqual(sendsOf(t, ids.attempt), { delivered: 1, waiting: 0 });
           const refused = await heldBy(t, 1, ids.attempt);
           assert.equal(refused.attempt.outcome?.outcome, 'failed');
           assert.equal(refused.attempt.outcome.failure, 'definite_rejection');

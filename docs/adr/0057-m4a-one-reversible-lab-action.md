@@ -804,8 +804,8 @@ Slice 6 (2026-12-28; read only, no API, database or executor change; execution s
   to contain none (no verb other than GET, no switch, no environment variable, no stored flag, no import of a fixture).
 - The controls the design needs (request a run, approve, reject, revoke, request a rollback, resolve a lost attempt)
   are drawn off, each with the reason, and have no handler. The working confirmations (the step-up with its code, the
-  evidence reference, the fresh read before a decision) are slice 7, together with the proof against the emulator: this
-  slice neither builds nor probes them.
+  evidence reference, the fresh read before a decision) come with the slice that connects execution in the product,
+  not with slice 7 (whose proof is against the emulator only): this slice neither builds nor probes them.
 - Wording follows the rules of this ADR and is held by tests on the contract's own fixtures: a claimed send is not an
   admission (only the receiver's record is); an unknown outcome is never drawn as success; staleness is the server's
   `stale` state, never a deadline compared with the browser's clock; a revocation that is pending is only "asked for, not confirmed as in effect" (never that the approval stays in force: it may be out of date at once), and one in effect neither undoes an admission nor releases the slot; a `rollback_partial` is "only partly confirmed" with what is still open and no claim about the marker, and a linked run is not said to undo the other; a `lost` attempt stays `lost` after its guard is
@@ -840,14 +840,21 @@ changes, and execution stays disabled in every build):
   `apps/api/src/m4a/m4a-acceptance-http.test.ts`, apply and rollback, revocation, a lost send with its evidence and
   resolution, and a refusal on the receiver's clock through the registered routes with a signed-in owner (PostgreSQL
   only; the commands are carried out by the test composition, as in `m4a-commands-pg.test.ts`).
-- Nine mutations of the built code (clock bound, receiver clock, admission record, revocation order, ledger replay,
-  takeover path, live lease, lost run as work, partial rollback) are each killed by the new memory tests; the
-  PostgreSQL and HTTP cases were not run under mutation.
+- After the first review: the two-worker race pauses the first claim before its commit with the run's lock held and
+  asks the second meanwhile; a strict audit that is down (approval; settlement after the effect), and an owner that
+  died after the effect with a cancel pending and the receiver down, run on both backends with two connections; every
+  boundary of the receiver's clock is taken at the millisecond for a create and a remove, and the physical slot is
+  checked; sends are counted apart from changes; the acceptance files have target epochs of their own (71, 72), and
+  the barriers of `prisma-m4a-orchestration.test.ts` wait for one connection's PID on the named lock.
+- Fifteen mutations of the built code (clock bound, receiver clock, admission record, revocation order, ledger replay,
+  takeover path, live lease, lost run as work, partial rollback, the physical slot of a remove and of a create, the
+  turn of the memory writes, a strict audit that is down, a revocation at the reservation, and at the claim of the
+  send too) are each killed by the new memory tests; the PostgreSQL and HTTP cases were not run under mutation.
 - No product defect was found.
 - Not covered: everything on a disposable host; a connection cut while PostgreSQL answers a `COMMIT`; a restore of the
   control plane's database; the two preconditions of composing an execution in the product (above, slice 4b.2), which
-  local recomposition in a test does not prove; and the working confirmations in the console, which slice 6 assigned
-  here and which this slice does not build.
+  local recomposition in a test does not prove; and the working confirmations in the console, which come with the
+  slice that connects execution (slice 6, above) and are not built here.
 
 Reused rather than rebuilt: `planRun` (creation and `queue` are separate steps there), the PostgreSQL run store with
 its lock, fence and events, and strict audit inside a caller's transaction. No new scheduler, queue or general policy

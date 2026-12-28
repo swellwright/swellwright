@@ -55,6 +55,12 @@ const MIN = 60 * SEC;
 const D = M4A_EMULATOR_DEFAULTS;
 const T0 = D.startAt;
 const EVIDENCE = '0193f5a0-7b3c-7000-8000-0000000007a2';
+/**
+ * The target epoch of this file's installation, used by no other test file: the lock of a physical slot is named by
+ * its epoch and slot (`m4aSlotLockName`), and advisory locks are shared by the whole database, so a file of its own
+ * epoch never waits for, or is mistaken for, a test of another file on the same database.
+ */
+const EPOCH = 72;
 
 /** The n-th idempotency key of this file. */
 const keyOf = (n: number): string => {
@@ -66,7 +72,7 @@ const labSet = (): M4aInstallation['labSet'] => ({
   revision: D.labSetRevision,
   member: {
     targetAlias: D.targetAlias,
-    targetEpoch: D.targetEpoch,
+    targetEpoch: EPOCH,
     hostPin: D.hostPin,
     identity: 'verified',
     tag: 'sw-lab',
@@ -76,7 +82,7 @@ const labSet = (): M4aInstallation['labSet'] => ({
 
 const installationOf = (): M4aInstallation => ({
   targetAlias: D.targetAlias,
-  targetEpoch: D.targetEpoch,
+  targetEpoch: EPOCH,
   admissionGeneration: D.admissionGeneration,
   hostPin: D.hostPin,
   accessRevision: D.accessRevision,
@@ -110,7 +116,10 @@ class StandOrchestration extends PrismaM4aOrchestrationStore {
 
 /** The orchestration, the executor's composition and the port of the commands over the database of an instance. */
 function standOn(database: Database) {
-  const emulator = createM4aEmulator();
+  const emulator = createM4aEmulator({ targetEpoch: EPOCH });
+  // The receiver is the emulator's own (frozen) port: a wrapped copy would be no trusted revoker, and a revocation
+  // through it would stay pending (`receiver_unavailable`). The sends are counted at the receiver instead (`sendsOf`).
+  const receiver = emulator.port;
   const clock = (): number => emulator.clock.now();
   const snapshot = { value: snapshotOf() };
   const evidence = { facts: () => Promise.resolve(structuredClone(snapshot.value)) };
@@ -118,7 +127,7 @@ function standOn(database: Database) {
     {
       mode: 'emulator',
       targetAlias: D.targetAlias,
-      targetEpoch: D.targetEpoch,
+      targetEpoch: EPOCH,
       admissionGeneration: D.admissionGeneration,
       labSetRevision: D.labSetRevision,
       hostPin: D.hostPin,
@@ -149,7 +158,7 @@ function standOn(database: Database) {
   const store = new StandOrchestration(database, planner, { clock, installation: hold });
   const runs = new PrismaRunStore(database.client, { clock });
   const execution = createM4aExecution({
-    receiver: emulator.port,
+    receiver,
     store,
     runs,
     installation,
@@ -164,6 +173,24 @@ function standOn(database: Database) {
     advanceRevoke: (runId) => execution.advanceRevoke(runId),
   });
   return { emulator, clock, store, execution, commands, snapshot };
+}
+
+/**
+ * What was sent for an attempt (or for any, without one), counted apart from what it changed: the deliveries that
+ * reached the receiver (its journal records each one as it takes it, a refused one included) and those still waiting
+ * for it in the transport. A send that never left has neither.
+ */
+function sendsOf(
+  t: { readonly emulator: ReturnType<typeof createM4aEmulator> },
+  attemptId?: string,
+) {
+  const ours = (id: string | null): boolean => attemptId === undefined || id === attemptId;
+  return {
+    delivered: t.emulator
+      .journal()
+      .filter((entry) => entry.event === 'delivered' && ours(entry.attemptId)).length,
+    waiting: t.emulator.pending().filter((queued) => ours(queued.attemptId)).length,
+  };
 }
 type Stand = ReturnType<typeof standOn>;
 
@@ -408,9 +435,13 @@ describe(
         ],
       );
       assert.deepEqual(t.emulator.slotView(), { kind: 'empty', claimsAttemptId: null });
-      // Nothing more to do, and nothing is sent again.
+      // Nothing more to do, and nothing is sent again: one create and one remove were asked, each with one look after it.
       assert.equal(await turn(t), null);
       assert.equal(t.emulator.mutations().total, 2);
+      // One send of each reached the receiver, and nothing waits in the transport.
+      assert.deepEqual(sendsOf(t, applied.attempt.id), { delivered: 1, waiting: 0 });
+      assert.deepEqual(sendsOf(t, undone.attempt.id), { delivered: 1, waiting: 0 });
+      assert.deepEqual(sendsOf(t), { delivered: 2, waiting: 0 });
     });
   },
 );
@@ -450,6 +481,10 @@ describe(
       const view = await viewOf(owner, queued.id);
       assert.equal(view.state, 'failed');
       assert.equal(view.attempt, null);
+      // Not sent: no delivery of its attempt reached the receiver and none waits for it (a refused send would have one),
+      // and so nothing changed.
+      assert.deepEqual(sendsOf(t, queued.plan.binding.attemptId), { delivered: 0, waiting: 0 });
+      assert.deepEqual(sendsOf(t), { delivered: 0, waiting: 0 });
       assert.equal(t.emulator.mutations().total, 0);
       assert.deepEqual(t.emulator.pending(), []);
       const events = await eventsOf(owner, queued.id);
@@ -514,9 +549,10 @@ describe(
         guard: 'held',
         run_state: 'awaiting_input',
       });
-      // Nothing more is sent for it, by any turn of the worker.
+      // Nothing more is sent for it, by any turn of the worker: the one create asked is the one still held.
       assert.equal(await turn(t), null);
       assert.equal(t.emulator.mutations().total, 0);
+      assert.deepEqual(sendsOf(t, lost.attempt.id), { delivered: 0, waiting: 1 });
 
       // The approval is revoked and the held send arrives after it: the receiver refuses it for good.
       const [held] = t.emulator.pending();
@@ -571,6 +607,8 @@ describe(
       });
       assert.equal(await turn(t), null);
       assert.equal(t.emulator.mutations().total, 0);
+      // Neither the resolution nor the evidence sent anything: the one delivery is the held send, refused.
+      assert.deepEqual(sendsOf(t), { delivered: 1, waiting: 0 });
 
       // The slot is free: a new apply goes through, and the only change to the slot is its create.
       t.snapshot.value = { ...snapshotOf(), takenAt: t.clock() };
@@ -583,6 +621,8 @@ describe(
         t.emulator.mutations().log.map((change) => [change.kind, change.attemptId]),
         [['create', applied.attempt.id]],
       );
+      assert.deepEqual(sendsOf(t, applied.attempt.id), { delivered: 1, waiting: 0 });
+      assert.deepEqual(sendsOf(t), { delivered: 2, waiting: 0 });
     });
   },
 );
@@ -623,6 +663,10 @@ describe(
       const record = t.emulator.ledgerRecord(view.attempt.id);
       assert.equal(record?.state, 'refused');
       assert.deepEqual(record.refusal?.checks, ['approval_too_old']);
+      // Sent once, refused, and so not changed; never sent again.
+      assert.deepEqual(sendsOf(t, view.attempt.id), { delivered: 1, waiting: 0 });
+      assert.equal(await turn(t), null);
+      assert.deepEqual(sendsOf(t), { delivered: 1, waiting: 0 });
       assert.equal(t.emulator.mutations().total, 0);
       const events = await eventsOf(owner, queued.id);
       assert.deepEqual(events.at(-1)?.data, {

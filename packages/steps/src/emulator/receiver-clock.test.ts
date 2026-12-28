@@ -150,6 +150,8 @@ async function receiverFor(
 ): Promise<{
   readonly emulator: M4aReceiverEmulator;
   readonly sealed: Envelope;
+  /** The create a remove undoes, whose marker is in the slot before it; null for a create. */
+  readonly sourceAttemptId: string | null;
   readonly send: () => Promise<M4aDispatchResult>;
 }> {
   const emulator = createM4aEmulator({ startAt: at('2026-12-26T09:50:00Z') });
@@ -179,7 +181,31 @@ async function receiverFor(
         ? await emulator.port.dispatchCreate(sealed.request)
         : await emulator.port.dispatchRemove(sealed.request),
     );
-  return { emulator, sealed, send };
+  return { emulator, sealed, sourceAttemptId: source?.binding.attemptId ?? null, send };
+}
+
+const EMPTY = { kind: 'empty', claimsAttemptId: null } as const;
+
+/**
+ * The physical slot before and after an admitted operation: a create finds it empty and leaves the marker of this very
+ * attempt; a remove finds the marker of its source create and leaves the slot empty. The journal and the count of
+ * changes are not the slot.
+ */
+function assertSlotMoved(
+  operation: Operation,
+  before: unknown,
+  after: unknown,
+  attemptId: string,
+  sourceAttemptId: string | null,
+): void {
+  if (operation === 'create') {
+    assert.deepEqual(before, EMPTY);
+    assert.deepEqual(after, { kind: 'marker', claimsAttemptId: attemptId });
+  } else {
+    assert.ok(sourceAttemptId !== null);
+    assert.deepEqual(before, { kind: 'marker', claimsAttemptId: sourceAttemptId });
+    assert.deepEqual(after, EMPTY);
+  }
 }
 
 const label = (operation: Operation, clock: ClockCase): string =>
@@ -233,7 +259,11 @@ describe('the M4a receiver on its own clock (slice 7)', () => {
       });
 
       it(`admits ${label(operation, clock)} while in time, records the admission before the effect and the answer`, async () => {
-        const { emulator, sealed, send } = await receiverFor(operation, clock, clock.admittedAt);
+        const { emulator, sealed, sourceAttemptId, send } = await receiverFor(
+          operation,
+          clock,
+          clock.admittedAt,
+        );
         const attemptId = sealed.binding.attemptId;
         const before = emulator.mutations().total;
         const slot = emulator.slotView();
@@ -282,7 +312,101 @@ describe('the M4a receiver on its own clock (slice 7)', () => {
           attemptId,
           receiverSeq: answer.admission.receiverSeq,
         });
+        // And the slot itself changed as the operation says.
+        assertSlotMoved(operation, slot, emulator.slotView(), attemptId, sourceAttemptId);
       });
+    }
+  }
+});
+
+// The same boundaries at the millisecond, for a create and for a remove: on an exact clock and on each skewed clock of
+// the table, at the instant the receiver's reading less (or plus) its bound reaches the boundary, one millisecond before
+// it and one after. The start of the window admits from that instant on; every end refuses from it on.
+
+/** The boundary itself, in true time on an exact clock. */
+const BOUNDARY_AT: Readonly<Record<Boundary, string>> = {
+  window_start: '2026-12-26T10:00:00.000Z',
+  window_end: '2026-12-26T10:20:00.000Z',
+  approval_end: '2026-12-26T10:15:00.000Z',
+  evidence_expiry: '2026-12-26T10:20:00.000Z',
+};
+
+/**
+ * The first instant of true time at which the receiver's decision changes. The receiver reads `t + skew` and admits only
+ * while `reading - bound >= start` and `reading + bound < end`: the start is reached at `start - skew + bound`, and an
+ * end at `end - skew - bound`.
+ */
+const edgeOf = (boundary: Boundary, skewMs: number, uncertaintyMs: number): number =>
+  boundary === 'window_start'
+    ? at(BOUNDARY_AT[boundary]) - skewMs + uncertaintyMs
+    : at(BOUNDARY_AT[boundary]) - skewMs - uncertaintyMs;
+
+const BOUNDARIES: readonly Boundary[] = [
+  'window_start',
+  'window_end',
+  'approval_end',
+  'evidence_expiry',
+];
+
+/** An exact clock, and the two skewed clocks the table above uses for each boundary (without their stall). */
+const clocksAt = (boundary: Boundary): readonly ClockCase[] => [
+  {
+    boundary,
+    skew: 'ahead',
+    skewMs: 0,
+    uncertaintyMs: 0,
+    refusedAt: BOUNDARY_AT[boundary],
+    stallMs: 0,
+    admittedAt: BOUNDARY_AT[boundary],
+  },
+  ...CASES.filter((clock) => clock.boundary === boundary),
+];
+
+describe('the M4a receiver on its own clock, at the millisecond of each boundary (slice 7)', () => {
+  for (const operation of ['create', 'remove'] as const) {
+    for (const boundary of BOUNDARIES) {
+      for (const clock of clocksAt(boundary)) {
+        const name =
+          clock.skewMs === 0
+            ? `${operation}: ${boundary.replaceAll('_', ' ')}, an exact clock`
+            : label(operation, clock);
+        it(`decides ${name} at the edge, a millisecond before it and a millisecond after it`, async () => {
+          const edge = edgeOf(boundary, clock.skewMs, clock.uncertaintyMs);
+          for (const offset of [-1, 0, 1]) {
+            const when = new Date(edge + offset).toISOString();
+            const { emulator, sealed, sourceAttemptId, send } = await receiverFor(
+              operation,
+              clock,
+              when,
+            );
+            const before = emulator.mutations().total;
+            const slot = emulator.slotView();
+            const answer = await send();
+            const admit = boundary === 'window_start' ? offset >= 0 : offset < 0;
+            const at_ = `${when} (${String(offset)} ms)`;
+            if (admit) {
+              assert.ok(answer.kind === 'terminal', `${at_}: ${JSON.stringify(answer)}`);
+              assert.equal(
+                answer.admission.admittedAt,
+                new Date(edge + offset + clock.skewMs).toISOString(),
+              );
+              assert.equal(emulator.mutations().total, before + 1, at_);
+              assertSlotMoved(
+                operation,
+                slot,
+                emulator.slotView(),
+                sealed.binding.attemptId,
+                sourceAttemptId,
+              );
+            } else {
+              assert.ok(answer.kind === 'refused', `${at_}: ${JSON.stringify(answer)}`);
+              assert.deepEqual(answer.refusal.checks, [CHECK[boundary]], at_);
+              assert.equal(emulator.mutations().total, before, at_);
+              assert.deepEqual(emulator.slotView(), slot, at_);
+            }
+          }
+        });
+      }
     }
   }
 });
