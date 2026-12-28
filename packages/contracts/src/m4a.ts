@@ -369,7 +369,7 @@ export const M4A_APPROVAL_STATES = ['pending', 'approved', 'rejected', 'revoked'
 export const M4aApprovalStateSchema = z.enum(M4A_APPROVAL_STATES).meta({
   id: 'M4aApprovalState',
   description:
-    '`pending`: waiting for a person. `approved`: granted and in force. `rejected`: refused by a person. `revoked`: a revocation took effect (a revocation that is only asked for leaves the state at `approved`). `stale`: it no longer matches the revisions or the time it was given for. Reserving it for an attempt is a separate fact (`reservedAt`), not a state.',
+    "`pending`: waiting for a person. `approved`: granted and in force. `rejected`: refused by a person. `revoked`: a revocation took effect (a revocation that is only asked for changes nothing: the approval stays `approved` or `stale`). `stale`: granted, but it no longer matches the revisions or the time it was given for; a granted approval whose time ran out is `stale` until an admission is proven (the receiver's record of one on the outcome of its attempt), also while a revocation is pending. Reserving it for an attempt and the claim of a send are separate facts (`reservedAt`, `dispatchedAt`), not states and not an admission.",
 });
 export type M4aApprovalState = z.infer<typeof M4aApprovalStateSchema>;
 

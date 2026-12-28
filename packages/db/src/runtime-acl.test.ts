@@ -97,6 +97,8 @@ function fixture() {
     m4a_shape: true,
     m4a_send_results_shape: false,
     m4a_records_shape: false,
+    // The current catalog holds the two indexes of the reads under their names.
+    read_index_names_taken: true,
     history_shape: true,
   };
   const drop = (list: readonly { kind: string; name: string }[]) => {
@@ -107,7 +109,12 @@ function fixture() {
   };
   /** The indexes of the reads are not in the inventory (it lists no index): only the shape of the catalog tells. */
   const withoutReadIndexes = () => {
-    coordinator = { ...coordinator, m4a_shape: false, m4a_send_results_shape: true };
+    coordinator = {
+      ...coordinator,
+      m4a_shape: false,
+      m4a_send_results_shape: true,
+      read_index_names_taken: false,
+    };
   };
   const withoutSendResults = () => {
     drop(SEND_RESULT_OBJECTS);
@@ -116,6 +123,7 @@ function fixture() {
       m4a_tables: M4A_TABLES.length - 1,
       m4a_shape: false,
       m4a_send_results_shape: false,
+      read_index_names_taken: false,
       m4a_records_shape: true,
     };
   };
@@ -126,6 +134,7 @@ function fixture() {
       m4a_tables: 0,
       m4a_shape: false,
       m4a_send_results_shape: false,
+      read_index_names_taken: false,
       m4a_records_shape: false,
     };
   };
@@ -182,7 +191,12 @@ function fixture() {
 it('accepts a genuinely empty scope only for preflight, and a complete owned catalog for both phases', async () => {
   const empty = fixture();
   empty.objects.length = 0;
-  empty.coordinator({ enums: [], history_shape: false, launch_column: false });
+  empty.coordinator({
+    enums: [],
+    history_shape: false,
+    launch_column: false,
+    read_index_names_taken: false,
+  });
   assert.equal(await assertRuntimeMigrationScope(empty.client, schema, role, 'preflight'), 'empty');
   await assert.rejects(assertRuntimeMigrationScope(empty.client, schema, role, 'reconcile'), {
     reason: 'unexpected_catalog',
@@ -252,6 +266,87 @@ it('accepts a genuinely empty scope only for preflight, and a complete owned cat
   await assert.rejects(assertRuntimeMigrationScope(full.client, schema, role, 'reconcile'), {
     reason: 'unexpected_catalog',
   });
+});
+
+it('refuses, before the deploy, a name of an index of the reads that a relation already has', async () => {
+  // In every layout that still has `20261228120000_m4a_read_indexes` ahead, an empty schema included, a relation of
+  // either name (an index on another table, a sequence, a view) would fail the deploy; the current catalog has them.
+  const layouts: [string, (f: ReturnType<typeof fixture>) => void][] = [
+    [
+      'empty',
+      (f) => {
+        f.objects.length = 0;
+        f.coordinator({
+          enums: [],
+          history_shape: false,
+          launch_column: false,
+          read_index_names_taken: false,
+        });
+      },
+    ],
+    [
+      'pre_m4a_read_indexes',
+      (f) => {
+        f.withoutReadIndexes();
+      },
+    ],
+    [
+      'pre_m4a_send_results',
+      (f) => {
+        f.withoutSendResults();
+      },
+    ],
+    [
+      'pre_m4a_records',
+      (f) => {
+        f.withoutM4aRecords();
+      },
+    ],
+    [
+      'pre_artifact_copy_attempts',
+      (f) => {
+        f.withoutCopyTables();
+      },
+    ],
+    [
+      'pre_snapshot_equality',
+      (f) => {
+        f.withoutCopyTables();
+        f.coordinator({ equality_column: false, revision_columns: 0 });
+      },
+    ],
+    [
+      'pre_launch_attempts',
+      (f) => {
+        f.withoutCopyTables();
+        f.coordinator({ equality_column: false, revision_columns: 0, launch_column: false });
+      },
+    ],
+  ];
+  for (const [layout, to] of layouts) {
+    const free = fixture();
+    to(free);
+    assert.equal(await assertRuntimeMigrationScope(free.client, schema, role, 'preflight'), layout);
+    const taken = fixture();
+    to(taken);
+    taken.coordinator({ read_index_names_taken: true });
+    for (const phase of ['preflight', 'bundled_preflight'] as const) {
+      await assert.rejects(assertRuntimeMigrationScope(taken.client, schema, role, phase), {
+        reason: 'unexpected_catalog',
+      });
+    }
+    assert.equal(taken.mutation(), undefined);
+  }
+  // The query looks at every relation of the schema by those two names, whatever its kind or table.
+  const f = fixture();
+  await assertRuntimeMigrationScope(f.client, schema, role, 'preflight');
+  const coordinator = f.queries.find(({ text }) => text.includes('/* acl: coordinator */'));
+  assert.ok(
+    coordinator?.text.includes(
+      "WHERE c.relname IN ('m4a_observations_run_event_idx', 'm4a_requests_rollback_of_run_idx')) AS read_index_names_taken",
+    ),
+  );
+  assert.equal(await assertRuntimeMigrationScope(f.client, schema, role, 'reconcile'), 'managed');
 });
 
 it('refuses a half-present, drifted or mismatched pair of copy tables before Prisma', async () => {
@@ -465,7 +560,12 @@ it('allows a missing bundled runtime only for the read-only catalog check', asyn
   const f = fixture();
   f.objects.length = 0;
   f.admission.runtime_safe = false;
-  f.coordinator({ enums: [], history_shape: false, launch_column: false });
+  f.coordinator({
+    enums: [],
+    history_shape: false,
+    launch_column: false,
+    read_index_names_taken: false,
+  });
   assert.equal(
     await assertRuntimeMigrationScope(f.client, schema, role, 'bundled_preflight'),
     'empty',

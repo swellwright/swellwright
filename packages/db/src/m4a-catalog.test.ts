@@ -79,7 +79,7 @@ it('adds the two indexes of the reads, and nothing else, on top of the send resu
   // They are plain indexes on exactly the columns of the migration, compared as not unique; every other index is unique.
   const expected = [
     "('m4a_observations', 'm4a_observations_run_event_idx', false, ARRAY['run_id', 'event_seq']::text[], false, 3)",
-    "('m4a_requests', 'm4a_requests_rollback_of_run_idx', false, ARRAY['rollback_of_run_id']::text[], false, 3)",
+    "('m4a_requests', 'm4a_requests_rollback_of_run_idx', false, ARRAY['rollback_of_run_id', 'audit_seq']::text[], false, 3)",
   ];
   const indexes = M4A_CTES.slice(
     M4A_CTES.indexOf('m4a_expected_indexes('),
@@ -103,7 +103,7 @@ it('adds the two indexes of the reads, and nothing else, on top of the send resu
     statements,
     [
       'CREATE INDEX "m4a_observations_run_event_idx" ON "m4a_observations"("run_id", "event_seq");',
-      'CREATE INDEX "m4a_requests_rollback_of_run_idx" ON "m4a_requests"("rollback_of_run_id");',
+      'CREATE INDEX "m4a_requests_rollback_of_run_idx" ON "m4a_requests"("rollback_of_run_id", "audit_seq");',
     ].join('\n'),
   );
 });

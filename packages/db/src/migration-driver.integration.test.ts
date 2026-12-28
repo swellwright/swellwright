@@ -1036,7 +1036,7 @@ it(
       assert.deepEqual(await readIndexes(), []);
       // One index of the reads made ahead of its migration is a layout nobody shipped (neither shape holds).
       await client.query(
-        `CREATE INDEX m4a_requests_rollback_of_run_idx ON ${quoted}.m4a_requests (rollback_of_run_id)`,
+        `CREATE INDEX m4a_requests_rollback_of_run_idx ON ${quoted}.m4a_requests (rollback_of_run_id, audit_seq)`,
       );
       try {
         await assert.rejects(
@@ -1048,13 +1048,42 @@ it(
       } finally {
         await client.query(`DROP INDEX ${quoted}.m4a_requests_rollback_of_run_idx`);
       }
+      // A relation of that name on any other table would make the CREATE INDEX of the migration fail inside the deploy,
+      // and its failed row would block every retry: refused in preflight, the deploy is never called and the history
+      // stays exactly as it was.
+      const historyRows = async () =>
+        (
+          await client.query<Record<string, unknown>>(
+            `SELECT migration_name, checksum, finished_at, rolled_back_at, applied_steps_count
+               FROM ${history} ORDER BY migration_name`,
+          )
+        ).rows;
+      const kept = await historyRows();
+      for (const name of READ_INDEXES) {
+        await client.query(`CREATE INDEX ${aclIdentifier(name)} ON ${quoted}.runs (id)`);
+        try {
+          let deployed = false;
+          await assert.rejects(
+            runCoordinator(owner, runtime, () => {
+              deployed = true;
+              assert.fail('Rejected preflight reached deploy.');
+            }),
+            { code: 'PREFLIGHT' },
+            name,
+          );
+          assert.equal(deployed, false, name);
+          assert.deepEqual(await historyRows(), kept, name);
+        } finally {
+          await client.query(`DROP INDEX ${quoted}.${aclIdentifier(name)}`);
+        }
+      }
       await runCoordinator(owner, runtime);
       assert.deepEqual(await readIndexes(), [
         { name: 'm4a_observations_run_event_idx', unique: false, columns: ['run_id', 'event_seq'] },
         {
           name: 'm4a_requests_rollback_of_run_idx',
           unique: false,
-          columns: ['rollback_of_run_id'],
+          columns: ['rollback_of_run_id', 'audit_seq'],
         },
       ]);
       const applied = await client.query<{ migration_name: string }>(

@@ -247,10 +247,16 @@ for (const [label, sql] of [
   ['a missing index of the observations of a run', 'DROP INDEX {S}.m4a_observations_run_event_idx'],
   ['a missing index of the rollbacks of a run', 'DROP INDEX {S}.m4a_requests_rollback_of_run_idx'],
   [
-    // A unique index in its place would refuse a second rollback of a run.
+    // The catalog says what the migration made: a plain index, not a unique one in its place.
     'an index of the rollbacks that is unique',
     `DROP INDEX {S}.m4a_requests_rollback_of_run_idx;
-     CREATE UNIQUE INDEX m4a_requests_rollback_of_run_idx ON {S}.m4a_requests (rollback_of_run_id)`,
+     CREATE UNIQUE INDEX m4a_requests_rollback_of_run_idx ON {S}.m4a_requests (rollback_of_run_id, audit_seq)`,
+  ],
+  [
+    // Without the order of the audit entries the latest rollback would be sorted, not read off the index.
+    'an index of the rollbacks without their order',
+    `DROP INDEX {S}.m4a_requests_rollback_of_run_idx;
+     CREATE INDEX m4a_requests_rollback_of_run_idx ON {S}.m4a_requests (rollback_of_run_id)`,
   ],
   [
     'an index of the observations on its columns in another order',

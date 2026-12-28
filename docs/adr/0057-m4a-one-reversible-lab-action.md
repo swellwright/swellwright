@@ -673,10 +673,13 @@ The reads of slice 5 (PR 5a, 2026-12-28):
   `rollbackRunId` is the latest rollback requested, by the order of their audit entries.
 - The two reads that would otherwise scan a whole table have an index each (migration
   `20261228120000_m4a_read_indexes`, two plain b-tree indexes and nothing else): `m4a_observations (run_id, event_seq)`
-  for the observations of a run and the look a partial rollback stands on, and `m4a_requests (rollback_of_run_id)` for
-  the latest rollback of an apply run. The exact M4a catalog that the migration coordinator demands and the runtime
-  attests has them, as plain and not unique; a database with the send results and without them is the layout
-  `pre_m4a_read_indexes`, which the coordinator upgrades and nothing else admits.
+  for the observations of a run and the look a partial rollback stands on, and `m4a_requests (rollback_of_run_id,
+  audit_seq)` for the latest rollback of an apply run in the order of its audit entries. The exact M4a catalog that the
+  migration coordinator demands and the runtime attests has them, as plain and not unique; a database with the send
+  results and without them is the layout `pre_m4a_read_indexes`, which the coordinator upgrades and nothing else admits.
+  In every layout that still has the migration ahead, an empty schema included, the coordinator refuses in preflight a
+  schema in which any relation already has either name (an index on another table, say), before the deploy and with
+  the history untouched: its `CREATE INDEX` would otherwise fail inside the deploy and its failed row block every retry.
 - Accepted limit: the public numbers are counted on every read, over the run's own events, so a read costs time linear in
   the history of that one run. That history grows only by what people and the executor do with the run (a request, a
   decision, a revocation, a send, observations, an outcome, a resolution), never by reads, and no public number is

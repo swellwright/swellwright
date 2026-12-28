@@ -55,11 +55,15 @@ const SEND_RESULT_OBJECTS: ReadonlySet<string> = new Set([
   'm4a_send_results_check',
 ]);
 
-/** The objects that `20261228120000_m4a_read_indexes` added: two indexes, nothing else. */
-const READ_INDEX_OBJECTS: ReadonlySet<string> = new Set([
+/**
+ * The names of the two indexes that `20261228120000_m4a_read_indexes` adds, and nothing else. While that migration is
+ * still ahead, no relation of the schema may have either name: its `CREATE INDEX` would fail inside the deploy.
+ */
+export const M4A_READ_INDEXES = [
   'm4a_observations_run_event_idx',
   'm4a_requests_rollback_of_run_idx',
-]);
+] as const;
+const READ_INDEX_OBJECTS: ReadonlySet<string> = new Set(M4A_READ_INDEXES);
 
 /** The version number an object (of the table `table`, named as in the sets above) first appears in. */
 const sinceOf = (table: string, name: string): number =>
@@ -476,7 +480,7 @@ const INDEXES: readonly Index[] = [
   pk('m4a_send_results', 'attempt_id'),
   // `20261228120000_m4a_read_indexes`.
   ix('m4a_observations', 'm4a_observations_run_event_idx', 'run_id', 'event_seq'),
-  ix('m4a_requests', 'm4a_requests_rollback_of_run_idx', 'rollback_of_run_id'),
+  ix('m4a_requests', 'm4a_requests_rollback_of_run_idx', 'rollback_of_run_id', 'audit_seq'),
 ];
 
 /** `[table, name, columns, referenced table, referenced columns, referenced index, deferred]`; all RESTRICT, MATCH SIMPLE. */

@@ -6,6 +6,7 @@ import {
   M4A_AUDITED_TABLES,
   M4A_AUDIT_ROUTINE,
   M4A_CTES,
+  M4A_READ_INDEXES,
   M4A_RECORDS_SHAPE,
   M4A_ROUTINE,
   M4A_SEND_RESULTS_SHAPE,
@@ -684,6 +685,8 @@ const COORDINATOR = `/* acl: coordinator */
     ${M4A_SHAPE} AS m4a_shape,
     ${M4A_SEND_RESULTS_SHAPE} AS m4a_send_results_shape,
     ${M4A_RECORDS_SHAPE} AS m4a_records_shape,
+    EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN scope s ON s.oid = c.relnamespace
+             WHERE c.relname IN (${M4A_READ_INDEXES.map((name) => `'${name}'`).join(', ')})) AS read_index_names_taken,
     ((SELECT count(*) FROM columns) = 8 AND NOT EXISTS (
       SELECT 1 FROM expected e LEFT JOIN columns c USING (name)
        WHERE c.name IS NULL OR c.atttypid <> e.type OR c.atttypmod <> e.modifier
@@ -1045,6 +1048,7 @@ export async function assertRuntimeMigrationScope(
     m4a_shape: boolean;
     m4a_send_results_shape: boolean;
     m4a_records_shape: boolean;
+    read_index_names_taken: boolean;
     history_shape: boolean;
   }>(COORDINATOR, [schema]);
   const reject = () =>
@@ -1053,7 +1057,13 @@ export async function assertRuntimeMigrationScope(
       'The existing migration catalog does not match a supported layout.',
     );
   if (scope?.extra !== false) throw reject();
-  if (phase !== 'reconcile' && inventory.length === 0 && scope.enums.length === 0) return 'empty';
+  // While `20261228120000_m4a_read_indexes` is still ahead (every layout but `managed`), a relation of either of its
+  // names, on any table and of any kind, would make its `CREATE INDEX` fail inside the deploy and leave a failed row in
+  // the history that blocks every retry: it is refused here, before the deploy and with the history untouched.
+  if (phase !== 'reconcile' && inventory.length === 0 && scope.enums.length === 0) {
+    if (scope.read_index_names_taken) throw reject();
+    return 'empty';
+  }
   // All the tables of one migration or none: each migration is atomic, so a half-present set is drift.
   const copyHeld = inventory.some(({ name }) => COPY_TABLES.includes(name));
   const m4aHeld = inventory.some(
@@ -1089,7 +1099,7 @@ export async function assertRuntimeMigrationScope(
     (phase === 'reconcile' && !(sendHeld && scope.m4a_shape))
   )
     throw reject();
-  return sendHeld
+  const layout: ManagedMigrationLayout = sendHeld
     ? scope.m4a_shape
       ? 'managed'
       : 'pre_m4a_read_indexes'
@@ -1102,6 +1112,9 @@ export async function assertRuntimeMigrationScope(
           : scope.launch_column
             ? 'pre_snapshot_equality'
             : 'pre_launch_attempts';
+  // In `managed` the names are the two indexes themselves, which the exact M4a shape has just compared.
+  if (layout !== 'managed' && scope.read_index_names_taken) throw reject();
+  return layout;
 }
 
 function sameNames(actual: readonly string[], expected: readonly string[]): boolean {
