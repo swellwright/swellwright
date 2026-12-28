@@ -66,6 +66,10 @@ import {
   type HealthResponse,
   HealthResponseSchema,
   type LoginRequest,
+  type M4aEventPage,
+  M4aEventPageSchema,
+  type M4aRunView,
+  M4aRunViewSchema,
   type ConnectPanelRequest,
   type ConnectPanelWithTokenRequest,
   type PanelConfigProfileAnswer,
@@ -727,6 +731,23 @@ export const getCommandOutput = (
 
 export const cancelCommandRun = (id: string): Promise<CommandRunView> =>
   send('POST', `/command-runs/${id}/cancel`, undefined, CommandRunViewSchema);
+/**
+ * One saved run of the M4a lab action (`runs:read`), read from committed records (ADR 0057). The console only reads:
+ * this and `listM4aRunEvents` are the whole client of M4a, and neither sends a body. `id` is the canonical lower-case
+ * UUID; the server answers any other spelling with the same 404 as an unknown run.
+ */
+export const getM4aRun = (id: string): Promise<M4aRunView> =>
+  send('GET', `/runs/${encodeURIComponent(id)}`, undefined, M4aRunViewSchema);
+
+/** The events of an M4a run with a number above `after` (0 starts at the first), oldest first (`runs:read`). */
+export const listM4aRunEvents = (id: string, after: number): Promise<M4aEventPage> =>
+  send(
+    'GET',
+    `/runs/${encodeURIComponent(id)}/events${queryString({ after })}`,
+    undefined,
+    M4aEventPageSchema,
+  );
+
 /** The catalogue of built-in artifacts (`servers:read`), each file checked against its manifest. */
 export const listArtifacts = (): Promise<ArtifactList> =>
   send('GET', '/artifacts', undefined, ArtifactListSchema);

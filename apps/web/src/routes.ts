@@ -25,6 +25,7 @@ export const ROUTES = {
       SCRIPTS: '/dashboard/operations/scripts',
       SCENARIOS: '/dashboard/operations/scenarios',
       SCHEDULES: '/dashboard/operations/schedules',
+      M4A: '/dashboard/operations/m4a',
     },
     MONITORING: {
       ROOT: '/dashboard/monitoring',

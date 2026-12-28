@@ -11,5 +11,5 @@
     "declarationMap": false,
     "sourceMap": false
   },
-  "include": ["src", "vite.config.ts"]
+  "include": ["src", "dev", "vite.config.ts"]
 }

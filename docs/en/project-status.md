@@ -109,8 +109,13 @@ revoke, resolve a lost attempt), for the owner only, with a cookie session, `run
 fresh step-up for an approval or a resolution. **In every build they answer 503 `m4a_disabled`
 after those checks and write or read nothing**: only tests compose a port that carries the
 commands out, against the emulator. The authority of a command is bound to the one HTTP request
-and its route, and a rollback is checked inside its transaction against the run of its path. No
-route cancels, retries or resumes a run, and there is no screen or real receiver; no action has
+and its route, and a rollback is checked inside its transaction against the run of its path. The
+console has a read-only screen of one saved run (PR 6; "Operations, M4a lab marker",
+`/dashboard/operations/m4a?run=<run ID>`, for `runs:read`): it only reads the two routes above,
+polls them one request at a time, and draws every control off with its reason; the confirmations
+that would send a command are PR 7, and the screen has no code that could send one. A look with
+made-up runs is served by the development server only (`apps/web/dev/m4a-preview.html`).
+No route cancels, retries or resumes a run, and there is no real receiver; no action has
 been run and no host was contacted: the emulator proves nothing about a server, its clock or a
 restore.
 

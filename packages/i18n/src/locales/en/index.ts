@@ -8,6 +8,7 @@ import { commands } from './commands.js';
 import { common } from './common.js';
 import { dashboard } from './dashboard.js';
 import { errors } from './errors.js';
+import { m4a } from './m4a.js';
 import { nav } from './nav.js';
 import { overview } from './overview.js';
 import { panel } from './panel.js';
@@ -45,4 +46,5 @@ export const en = {
   baseline,
   dashboard,
   apiConsole,
+  m4a,
 } as const;

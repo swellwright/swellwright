@@ -8,6 +8,7 @@ import {
   IconCirclesRelation,
   IconCode,
   IconDevices,
+  IconFlask,
   IconHexagon,
   IconKey,
   IconListCheck,
@@ -156,6 +157,14 @@ const navigation = (t: TFunction<Namespace[]>): readonly GatedSection[] => [
         icon: IconPlayerPlay,
         // Runs of scripts and commands on servers (ADR 0038) are read with the servers; the engine's runs (phase 4) join this page.
         permission: 'servers:read',
+      },
+      {
+        id: 'm4a',
+        name: t('nav:m4a'),
+        href: ROUTES.DASHBOARD.OPERATIONS.M4A,
+        icon: IconFlask,
+        // The one lab action of M4a (ADR 0057): a saved run is read with `runs:read`; no write is built into the screen.
+        permission: 'runs:read',
       },
       {
         id: 'scripts',
