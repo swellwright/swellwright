@@ -346,6 +346,30 @@ const emptyLedger = (): LedgerState => ({
   removed: new Set(),
 });
 
+/**
+ * What the control plane asks of the receiver authority behind a port besides the steps' three operations (ADR 0057,
+ * Delivery slice 4c.1): the revocation of an approval in its order. The steps never get it: their port has three
+ * operations only.
+ */
+export interface M4aEmulatorRevoker {
+  /** The installation epoch of the receiver. */
+  readonly targetEpoch: number;
+  /** Asks once for the revocation of an approval (see `M4aReceiverEmulator.revoke`): its answer, nothing more. */
+  revoke(approvalId: string): M4aRevocationAck;
+}
+
+/** The revoker of each emulator, by the frozen port it gave out: no other object has one. */
+const REVOKERS = new WeakMap<object, M4aEmulatorRevoker>();
+
+/**
+ * The revoker of the emulator whose own port this is, or null for any other object (a disabled port, a wrapper around a
+ * port, a copy of one). A revocation is ordered by the same receiver that admits what the port sends, or by none: a
+ * revoker is never given beside a port. Only the composition of the executor names it (`m4a-trusted-sources.test.ts`).
+ */
+export function m4aRevokerOf(port: unknown): M4aEmulatorRevoker | null {
+  return typeof port === 'object' && port !== null ? (REVOKERS.get(port) ?? null) : null;
+}
+
 export class M4aReceiverEmulator {
   readonly mode = 'emulator' as const;
   /** It never contacts a host; the screen of a later slice says so. */
@@ -451,6 +475,14 @@ export class M4aReceiverEmulator {
       dispatchRemove: (request: M4aDispatchRequest) => this.dispatch('remove', request),
       observe: (request: M4aObserveRequest) => this.observe(request),
     });
+    // Asked through the method of this object, so a fault a test puts on `revoke` is the one the revoker meets.
+    REVOKERS.set(
+      this.port,
+      Object.freeze({
+        targetEpoch: this.targetEpoch,
+        revoke: (approvalId: string) => this.revoke(approvalId),
+      }),
+    );
   }
 
   // -----------------------------------------------------------------------------------------------------------------

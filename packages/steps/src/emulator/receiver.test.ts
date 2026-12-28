@@ -18,6 +18,7 @@ import {
   M4A_RECEIVER_CRASH_POINTS,
   M4aEmulatedCrash,
   createM4aEmulator,
+  m4aRevokerOf,
   type M4aEmulatorOptions,
   type M4aReceiverEmulator,
 } from './receiver.js';
@@ -403,6 +404,40 @@ describe('the M4a receiver emulator', () => {
   });
 
   describe('revocation', () => {
+    it('is reached beside the port only through the emulator’s own port, and asks the emulator itself', () => {
+      const emulator = make();
+      const other = make({ targetEpoch: M4A_EMULATOR_DEFAULTS.targetEpoch + 1 });
+      const revoker = m4aRevokerOf(emulator.port);
+      assert.ok(revoker !== null);
+      assert.ok(Object.isFrozen(revoker));
+      assert.equal(revoker.targetEpoch, M4A_EMULATOR_DEFAULTS.targetEpoch);
+      assert.equal(m4aRevokerOf(other.port)?.targetEpoch, M4A_EMULATOR_DEFAULTS.targetEpoch + 1);
+      // A copy of the port, a wrapper around it, the emulator itself or anything else has none.
+      for (const value of [
+        { ...emulator.port },
+        Object.create(emulator.port) as object,
+        emulator,
+        null,
+        'port',
+      ]) {
+        assert.equal(m4aRevokerOf(value), null);
+      }
+      // The steps' port has its three operations only.
+      assert.deepEqual(Object.keys(emulator.port).sort(), [
+        'dispatchCreate',
+        'dispatchRemove',
+        'mode',
+        'observe',
+      ]);
+      // It asks through the emulator's own method, so the order and the faults are the emulator's.
+      const made = envelope(emulator, 'apply', 0x10);
+      const ack = revoker.revoke(made.claim.id);
+      assert.deepEqual(ack, emulator.revocation(made.claim.id));
+      assert.equal(ack.state, 'effective');
+      assert.deepEqual(revoker.revoke(made.claim.id), ack);
+      assert.equal(other.revocation(made.claim.id).state, 'pending');
+    });
+
     it('refuses after a revocation that took its place in the order first', async () => {
       const emulator = make();
       const made = envelope(emulator, 'apply', 0x10);

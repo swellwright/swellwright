@@ -91,6 +91,9 @@ again inside each transaction, and settle after a send only on the result its wi
 (a second migration); every generic entry point of the run stores refuses an M4a run. The
 executor inside the worker loop (slices 4b.1 and 4b.2) exists and is tested against the emulator,
 but no configuration composes it, so every build stays disabled and no worker asks for M4a work.
+The revocation of an approval (slice 4c.1) is a transaction of the orchestration and a pass of
+that composition which asks the emulator behind its own port; it ends future admission only, and
+the resolution of a lost attempt (slice 4c.2) is not built.
 There is no route, screen or real
 receiver, no action has been run and no host was contacted: the emulator proves nothing about
 a server, its clock or a restore.

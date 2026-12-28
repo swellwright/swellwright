@@ -538,6 +538,38 @@ Slice 4b.2 (2026-12-28; execution stays disabled in every build, no route, no ho
 - Audit: the nine `m4a.*` actions of `M4A_AUDIT_ACTIONS` are in the public catalogue (`AuditActionSchema`) and so in
   the API document; the document names M4a nowhere else, and no route or error code of M4a is registered.
 
+Slice 4c.1 (2026-12-28; emulator only, no route, no UI, no migration, execution still disabled in every build):
+
+- The request: `M4aOrchestrationStore.requestRevoke({ runId, request, authority })`, a person's transaction under the
+  locks of the run and then of the key of the revocation, on the authority of the operation `revoke` for the run. The
+  session is checked inside it (a live owner; no step-up, as the contract requires one for an approval and a
+  resolution only), before any replay: a repeat is the same content of the same person, after the session was checked
+  again, and the same key and content of another person is refused. It must name the approval the run's decision
+  granted, with no revocation asked before. It writes the revocation `pending`, its event and its strict audit, needs
+  no hold, asks no receiver, and moves nothing else: a pending revocation does not keep the approval from admitting.
+- The pass: `advanceRevoke(runId)` is a method of the executor's one composition (`m4a-decisions.ts`), not a command of
+  a person. It reads the committed revocation (none, for a request whose commit is unknown and not read back: nothing
+  is carried); an effective one is returned and the receiver is not asked. Otherwise it reads the installation last,
+  asks the receiver authority behind the composition's own port once (`m4aRevokerOf`: an emulator's own frozen port has
+  one; a wrapper, a copy or the disabled port has none, so a revoker is never given beside a port), reads the
+  installation again after the answer, and records only that answer. An identity that is not the binding's asks or
+  records nothing. A receiver that is down, busy or lost the request or the answer leaves it `pending`, which is not
+  "the revocation did not happen"; the next pass asks the same request again, which the receiver orders once. There is
+  no retry loop. Every store and installation call is made only while the composition is open, the receiver is asked
+  only then, an answer that arrives after the close is not recorded, and the pass counts with the composition's calls.
+- The acknowledgement: the receiver's place and time reach the store only sealed by this process from the live answer
+  (`@swellwright/engine/m4a-revocation-issuer`, kept out of the engine's index; the composition's decisions are its one
+  product caller). The one writer, `recordRevocationAck`, checks the seal before any lock, and under the lock of the run
+  that the revocation is of, that the acknowledgement answers exactly that request (run, approval, idempotency key, the
+  installation epoch of the request). It refuses a place at or before an admission the store holds, from the winner's
+  recorded send result or from a settlement (the receiver cannot have admitted after a revocation it had ordered). An
+  unknown commit is read back by the approval ID before anything else. The audit is the system's. The receiver's clock
+  is not compared with the store's.
+- What it does not prove: an effective revocation ends future admission only. It does not undo an operation admitted
+  before it in the receiver order, and it is not evidence that an attempt had no effect (an attempt the receiver never
+  saw included): resolving a lost attempt is slice 4c.2. The source guard (`m4a-trusted-sources.test.ts`) and the
+  product entry test hold every other module away from the issuer, the decisions and the revoker.
+
 Reused rather than rebuilt: `planRun` (creation and `queue` are separate steps there), the PostgreSQL run store with
 its lock, fence and events, and strict audit inside a caller's transaction. No new scheduler, queue or general policy
 framework is part of M4a.

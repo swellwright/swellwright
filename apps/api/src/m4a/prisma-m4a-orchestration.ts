@@ -25,11 +25,16 @@ import {
   m4aOneTime,
   m4aReadExecution,
   m4aRecordHeldObservation,
+  m4aRecordRevocationAck,
+  m4aRequestRevoke,
   m4aRequestRun,
   m4aReserveForExecution,
   m4aSettle,
   m4aSnapshot,
   type JsonValue,
+  type M4aRevocationAckInput,
+  type M4aRevocationRecord,
+  type M4aRevokeInput,
   type M4aCancelInput,
   type M4aCancelResult,
   type M4aClaimInput,
@@ -421,7 +426,33 @@ export class PrismaM4aOrchestrationStore extends PrismaM4aRecords implements M4a
       (u) => m4aRecordHeldObservation(u, input),
     );
   }
+
+  async requestRevoke(given: M4aRevokeInput): Promise<M4aWrite<M4aRevocationRecord>> {
+    const input = m4aSnapshot(given);
+    const attemptId = await this.attemptOf(input.runId);
+    return this.orchestrate(
+      'requestRevoke',
+      { runId: input.runId, attemptId },
+      m4aAuthorityContext(input.authority),
+      (u) => m4aRequestRevoke(u, input),
+    );
+  }
+
+  async recordRevocationAck(given: M4aRevocationAckInput): Promise<M4aWrite<M4aRevocationRecord>> {
+    const input = m4aSnapshot(given);
+    // The run the acknowledgement names, for the lookup after an unknown outcome: the transaction checks it under its
+    // lock, after the seal (a value that is not an identifier is refused there, before a lock is taken).
+    const named: unknown = (input.ack as { readonly runId?: unknown } | null | undefined)?.runId;
+    const runId = typeof named === 'string' && M4A_ID.test(named) ? named : null;
+    const attemptId = runId === null ? null : await this.attemptOf(runId);
+    return this.orchestrate('recordRevocationAck', { runId, attemptId }, null, (u) =>
+      m4aRecordRevocationAck(u, input),
+    );
+  }
 }
+
+/** A lower-case canonical UUID, as every M4a identifier is. */
+const M4A_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 
 /** The product's orchestration: the planner is the steps package's, over the configuration and the stored facts. */
 class ProductM4aOrchestration extends PrismaM4aOrchestrationStore {

@@ -18,6 +18,7 @@ import { m4aClaimOf, m4aIds, m4aPlan, m4aRunBinding } from '../testing/m4a-store
 import { InvalidDataError } from '../store.js';
 import { MemoryM4aOrchestrationStore, MemoryM4aStore } from './memory-store.js';
 import { m4aIssueObservation, m4aUnsealObservation } from './observation-seal.js';
+import { m4aIssueRevocationAck, m4aUnsealRevocationAck } from './revocation-seal.js';
 import {
   M4aAuthorityError,
   m4aClaimNext,
@@ -434,7 +435,7 @@ describe('the M4a orchestration in memory', () => {
       { ...grant, sessionId: 'not-a-uuid' },
       { ...grant, sessionEpoch: '-1' },
       { ...grant, sessionEpoch: '01' },
-      { ...grant, operation: 'revoke' as never },
+      { ...grant, operation: 'resolve' as never },
       { ...grant, subject: '' },
     ]) {
       assert.throws(
@@ -504,6 +505,60 @@ describe('the seal of an M4a observation', () => {
       { ...look(), envelopeHash: 7 },
     ]) {
       assert.throws(() => m4aIssueObservation(incomplete as never), InvalidDataError);
+    }
+  });
+});
+
+describe('the seal of a receiver’s acknowledgement of a revocation', () => {
+  const ack = () => ({
+    runId: m4aIds(37).run,
+    approvalId: m4aIds(37).approval,
+    idempotencyKey: m4aIds(37).decisionKey,
+    targetEpoch: 3,
+    receiverSeq: 12,
+    effectiveAt: '2026-12-26T10:00:00.000Z',
+  });
+
+  it('is not in the public index of the engine: its issuer is behind its own entry, its check is not exported', async () => {
+    const index: Record<string, unknown> = await import('../index.js');
+    for (const name of ['m4aIssueRevocationAck', 'm4aUnsealRevocationAck']) {
+      assert.equal(name in index, false, name);
+    }
+    const entry: Record<string, unknown> = await import('../m4a-revocation-issuer.js');
+    assert.equal(entry['m4aIssueRevocationAck'], m4aIssueRevocationAck);
+    assert.deepEqual(Object.keys(entry), ['m4aIssueRevocationAck']);
+  });
+
+  it('covers every field, is a frozen copy, and is checked field for field', () => {
+    const given = ack();
+    const sealed = m4aIssueRevocationAck(given);
+    assert.ok(Object.isFrozen(sealed));
+    assert.match(sealed.seal, /^[0-9a-f]{64}$/);
+    // A change of the caller's object afterwards is not what was sealed.
+    given.receiverSeq = 1;
+    assert.equal(sealed.receiverSeq, 12);
+    assert.deepEqual(m4aUnsealRevocationAck(sealed), ack());
+    assert.deepEqual(m4aUnsealRevocationAck(structuredClone(sealed)), ack());
+    for (const key of Object.keys(ack()) as (keyof ReturnType<typeof ack>)[]) {
+      const changed = {
+        ...sealed,
+        [key]: key === 'targetEpoch' || key === 'receiverSeq' ? sealed[key] + 1 : 'x',
+      };
+      assert.throws(() => m4aUnsealRevocationAck(changed), InvalidDataError, key);
+      const missing = Object.fromEntries(Object.entries(sealed).filter(([name]) => name !== key));
+      assert.throws(() => m4aUnsealRevocationAck(missing), InvalidDataError, key);
+    }
+    // The seal in other letters is not the seal.
+    assert.throws(
+      () => m4aUnsealRevocationAck({ ...sealed, seal: sealed.seal.toUpperCase() }),
+      InvalidDataError,
+    );
+    for (const incomplete of [
+      { ...ack(), receiverSeq: undefined },
+      { ...ack(), targetEpoch: '3' },
+      { ...ack(), effectiveAt: 12 },
+    ]) {
+      assert.throws(() => m4aIssueRevocationAck(incomplete as never), InvalidDataError);
     }
   });
 });

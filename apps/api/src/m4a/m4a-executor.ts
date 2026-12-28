@@ -33,6 +33,10 @@
 // Singleness across processes is not established here, and is a precondition of ever composing an execution in the
 // product, which no configuration does (ADR 0057, Delivery, slice 4b.2).
 //
+// The composition also carries a person's revocation to the same receiver (`advanceRevoke`, slice 4c.1, see
+// `m4a-decisions.ts`): an internal method, counted with its calls and stopped by its close, never a second factory with
+// a receiver of its own.
+//
 // Only the allowlist of `m4a-trusted-sources.test.ts` may name the composition.
 
 import { M4A_EVIDENCE_MAX_AGE_SECONDS, type M4aPlan } from '@swellwright/contracts';
@@ -70,6 +74,7 @@ import {
 } from '@swellwright/steps';
 
 import { createM4aAdapters, type M4aAdapters } from './m4a-adapters.js';
+import { createM4aDecisions, type M4aDecisions, type M4aDecisionsStore } from './m4a-decisions.js';
 import {
   m4aExecutionFacts,
   m4aIsBindingInstallation,
@@ -80,10 +85,15 @@ import type { M4aScopeSettleInput, M4aSendScope } from './m4a-sender-adapter.js'
 /** The store an execution is composed over: the orchestration and the records' own commits of the send. */
 export type M4aExecutionStore = Pick<
   M4aOrchestrationStore,
-  'claimNextM4a' | 'reserveForExecution' | 'readExecution' | 'settle' | 'recordHeldObservation'
+  | 'claimNextM4a'
+  | 'reserveForExecution'
+  | 'readExecution'
+  | 'settle'
+  | 'recordHeldObservation'
+  | 'recordRevocationAck'
 > &
   Pick<M4aExecutionRecords, 'claimDispatch' | 'abandonDispatch' | 'recordSendResult'> &
-  Pick<M4aRecordReads, 'getObservation' | 'getAttempt'>;
+  Pick<M4aRecordReads, 'getObservation' | 'getAttempt' | 'getRequest' | 'getRevocation'>;
 
 /** The holder writes of the run store the executor makes, and its read of the steps. */
 export type M4aExecutionRuns = Pick<
@@ -131,6 +141,8 @@ export interface M4aExecutionPorts {
   readonly orchestration: Pick<M4aOrchestrationStore, 'settle' | 'recordHeldObservation'>;
   readonly reads: Pick<M4aRecordReads, 'getObservation'>;
   readonly facts: Pick<M4aOrchestrationStore, 'readExecution'>;
+  /** The decisions' own (slice 4c.1): the writer of a receiver's acknowledgement of a revocation, and two reads. */
+  readonly decisions: M4aDecisionsStore;
 }
 
 /**
@@ -175,11 +187,19 @@ export function m4aExecutionPorts(
     facts: Object.freeze({
       readExecution: (input) => store.readExecution(input),
     } satisfies M4aExecutionPorts['facts']),
+    decisions: Object.freeze({
+      recordRevocationAck: (input) => store.recordRevocationAck(input),
+      getRequest: (runId) => store.getRequest(runId),
+      getRevocation: (approvalId) => store.getRevocation(approvalId),
+    } satisfies M4aExecutionPorts['decisions']),
   });
 }
 
-/** A live composition of the executor: its port, until it is closed. */
-export interface M4aExecution extends M4aExecutionPort {
+/**
+ * A live composition of the executor: its port, until it is closed, and the decisions it carries to its receiver
+ * (slice 4c.1, `m4a-decisions.ts`). The worker is given the port; `advanceRevoke` is the composition's own.
+ */
+export interface M4aExecution extends M4aExecutionPort, M4aDecisions {
   /**
    * Ends the composition: it claims nothing more. A call on its way is not stopped (the worker's stop does that); the
    * returned promise settles once none is left, and only then may another composition of the process be made.
@@ -236,6 +256,13 @@ export function createM4aExecution(deps: M4aExecutionDeps): M4aExecution | null 
   let open = true;
   let active = 0;
   const idle: (() => void)[] = [];
+  // The same receiver, store and installation as the executor's: a closed composition asks and writes nothing more.
+  const decisions = createM4aDecisions({
+    receiver,
+    store: ports.decisions,
+    installation,
+    stopped: () => !open,
+  });
   // The process's one composition is given up only once it is closed AND none of its calls is on its way.
   const release = (): void => {
     if (open || active > 0) {
@@ -256,6 +283,18 @@ export function createM4aExecution(deps: M4aExecutionDeps): M4aExecution | null 
       active += 1;
       try {
         return await executor.tryRunM4a(worker, life);
+      } finally {
+        active -= 1;
+        release();
+      }
+    },
+    async advanceRevoke(runId: string) {
+      if (!open) {
+        return { kind: 'stopped' } as const;
+      }
+      active += 1;
+      try {
+        return await decisions.advanceRevoke(runId);
       } finally {
         active -= 1;
         release();
