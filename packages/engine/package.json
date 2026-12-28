@@ -14,6 +14,10 @@
       "types": "./dist/m4a-authority-issuer.d.ts",
       "default": "./dist/m4a-authority-issuer.js"
     },
+    "./m4a-no-effect-issuer": {
+      "types": "./dist/m4a-no-effect-issuer.d.ts",
+      "default": "./dist/m4a-no-effect-issuer.js"
+    },
     "./m4a-observation-issuer": {
       "types": "./dist/m4a-observation-issuer.d.ts",
       "default": "./dist/m4a-observation-issuer.js"

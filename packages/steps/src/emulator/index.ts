@@ -21,6 +21,8 @@ export {
   type M4aMutation,
   type M4aQueuedDelivery,
   type M4aReceiverCrashPoint,
+  type M4aRefusalInspection,
+  type M4aRefusalProof,
   type M4aRevocationAck,
   type M4aRevocationFault,
   type M4aRevocationRequest,

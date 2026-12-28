@@ -18,6 +18,7 @@ import { m4aClaimOf, m4aIds, m4aPlan, m4aRunBinding } from '../testing/m4a-store
 import { InvalidDataError } from '../store.js';
 import { MemoryM4aOrchestrationStore, MemoryM4aStore } from './memory-store.js';
 import { m4aIssueObservation, m4aUnsealObservation } from './observation-seal.js';
+import { m4aIssueNoEffect, m4aUnsealNoEffect, type M4aNoEffectToSeal } from './no-effect-seal.js';
 import { m4aIssueRevocationAck, m4aUnsealRevocationAck } from './revocation-seal.js';
 import {
   M4aAuthorityError,
@@ -44,6 +45,7 @@ runM4aOrchestrationContract('memory', (options) => {
       }
     },
     ...(options.hooks === undefined ? {} : { hooks: options.hooks }),
+    ...(options.installation === undefined ? {} : { installation: options.installation }),
   });
   return Promise.resolve({
     store,
@@ -435,7 +437,7 @@ describe('the M4a orchestration in memory', () => {
       { ...grant, sessionId: 'not-a-uuid' },
       { ...grant, sessionEpoch: '-1' },
       { ...grant, sessionEpoch: '01' },
-      { ...grant, operation: 'resolve' as never },
+      { ...grant, operation: 'resolve_no_effect' as never },
       { ...grant, subject: '' },
     ]) {
       assert.throws(
@@ -559,6 +561,85 @@ describe('the seal of a receiver’s acknowledgement of a revocation', () => {
       { ...ack(), effectiveAt: 12 },
     ]) {
       assert.throws(() => m4aIssueRevocationAck(incomplete as never), InvalidDataError);
+    }
+  });
+});
+
+describe('the seal of the evidence of no effect of a lost attempt', () => {
+  const evidence = (): M4aNoEffectToSeal => ({
+    evidenceId: m4aIds(38).decisionKey,
+    observationId: m4aIds(38).key,
+    runId: m4aIds(38).run,
+    attemptId: m4aIds(38).attempt,
+    purpose: 'reconcile',
+    observedAt: T0,
+    targetAlias: 'lab-one',
+    targetEpoch: 3,
+    accessRevision: 4,
+    destinationRevision: 7,
+    slot: 'absent',
+    ownerAttemptId: null,
+    unrelatedEntries: 'unchanged',
+    noLateWriter: 'proven',
+    ledger: 'consistent',
+    hostPin: 'SHA256:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPA',
+    envelopeHash: 'a'.repeat(64),
+    operation: 'create',
+    approvalId: m4aIds(38).approval,
+    sourceAttemptId: null,
+    refusalSeq: 12,
+  });
+
+  it('is not in the public index of the engine: its issuer is behind its own entry, its check is not exported', async () => {
+    const index: Record<string, unknown> = await import('../index.js');
+    for (const name of ['m4aIssueNoEffect', 'm4aUnsealNoEffect']) {
+      assert.equal(name in index, false, name);
+    }
+    const entry: Record<string, unknown> = await import('../m4a-no-effect-issuer.js');
+    assert.equal(entry['m4aIssueNoEffect'], m4aIssueNoEffect);
+    assert.deepEqual(Object.keys(entry), ['m4aIssueNoEffect']);
+  });
+
+  it('covers every field, is a frozen copy, and is checked field for field', () => {
+    const given = evidence();
+    const sealed = m4aIssueNoEffect(given);
+    assert.ok(Object.isFrozen(sealed));
+    assert.match(sealed.seal, /^[0-9a-f]{64}$/);
+    // A change of the caller's object afterwards is not what was sealed.
+    (given as { refusalSeq: number }).refusalSeq = 1;
+    assert.equal(sealed.refusalSeq, 12);
+    const {
+      evidenceId,
+      hostPin,
+      envelopeHash,
+      operation,
+      approvalId,
+      sourceAttemptId,
+      refusalSeq,
+      ...look
+    } = evidence();
+    assert.deepEqual(m4aUnsealNoEffect(structuredClone(sealed)), {
+      evidenceId,
+      observation: look,
+      refusal: { hostPin, envelopeHash, operation, approvalId, sourceAttemptId, refusalSeq },
+    });
+    for (const key of Object.keys(evidence()) as (keyof M4aNoEffectToSeal)[]) {
+      const value = sealed[key];
+      const changed = { ...sealed, [key]: typeof value === 'number' ? value + 1 : 'x' };
+      assert.throws(() => m4aUnsealNoEffect(changed), InvalidDataError, key);
+      const missing = Object.fromEntries(Object.entries(sealed).filter(([name]) => name !== key));
+      assert.throws(() => m4aUnsealNoEffect(missing), InvalidDataError, key);
+    }
+    assert.throws(() => m4aUnsealNoEffect({ ...sealed, extra: 1 }), InvalidDataError);
+    assert.throws(
+      () => m4aUnsealNoEffect({ ...sealed, seal: sealed.seal.toUpperCase() }),
+      InvalidDataError,
+    );
+    for (const incomplete of [
+      { ...evidence(), refusalSeq: undefined },
+      { ...evidence(), approvalId: { id: 'x' } },
+    ]) {
+      assert.throws(() => m4aIssueNoEffect(incomplete as never), InvalidDataError);
     }
   });
 });

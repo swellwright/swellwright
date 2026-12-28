@@ -46,6 +46,7 @@ import {
   type M4aApprovalClaim,
   type M4aDispatchRequest,
   type M4aDispatchResult,
+  type M4aObservationFinding,
   type M4aObserveRequest,
   type M4aObserveResult,
   type M4aReceiverPort,
@@ -365,9 +366,45 @@ const emptyLedger = (): LedgerState => ({
 });
 
 /**
+ * What the control plane asks the receiver about a lost attempt (slice 4c.2): the look it would make of the slot for the
+ * attempt (the installation it expects, the sealed binding, the access current now and the helper it trusts), and what
+ * the attempt was sent as: its operation and its approval.
+ */
+export interface M4aRefusalInspection {
+  /** An observe request that names the attempt (`attempt` not null). */
+  readonly look: M4aObserveRequest;
+  readonly operation: Operation;
+  readonly approvalId: string;
+}
+
+/**
+ * The receiver's final refusal of exactly the inspected attempt, from ONE turn of the receiver: what its look found of the
+ * slot then, and what its own record of the refusal names. The names are the receiver's (its installation, its ledger
+ * record), never copied from the request: the caller compares them with what it holds.
+ */
+export interface M4aRefusalProof {
+  /** The finding of the look made in the same turn, as `observe` would have answered it. */
+  readonly finding: M4aObservationFinding;
+  readonly refused: {
+    /** The installation of the receiver that holds the record: its epoch and its host key. */
+    readonly targetEpoch: number;
+    readonly hostPin: string;
+    readonly attemptId: string;
+    /** The envelope the refused attempt was delivered with. */
+    readonly envelopeHash: string;
+    readonly operation: Operation;
+    readonly approvalId: string;
+    /** For a remove, the create it was to undo; null for a create. */
+    readonly sourceAttemptId: string | null;
+    /** The place of the refusal in the receiver order: a refusal without one is not final. */
+    readonly refusalSeq: number;
+  };
+}
+
+/**
  * What the control plane asks of the receiver authority behind a port besides the steps' three operations (ADR 0057,
- * Delivery slice 4c.1): the revocation of an approval in its order. The steps never get it: their port has three
- * operations only.
+ * Delivery slices 4c.1 and 4c.2): the revocation of an approval in its order, and a read-only inspection of the record of
+ * a lost attempt. The steps never get it: their port has three operations only.
  */
 export interface M4aEmulatorRevoker {
   /**
@@ -375,6 +412,17 @@ export interface M4aEmulatorRevoker {
    * nothing more. It is written, when its turn comes, only if that installation is the receiver's.
    */
   revoke(request: M4aRevocationRequest): M4aRevocationAck;
+  /**
+   * Whether the receiver durably refused exactly this attempt (slice 4c.2), read in one turn and writing nothing (no
+   * dispatch, no ledger write): the proof, or null when it is not one. Null when the receiver is down or busy with an
+   * operation, the look would not be answered (another installation, another host key, a helper it cannot identify or
+   * that is not the trusted one, access that is not current, a binding that does not hash to itself), its ledger is not
+   * consistent, or its record of the attempt is anything but a recorded refusal (`state` `refused`, a refusal with its
+   * place in the order, no admission, no effect) of this envelope, this operation, this approval and this source. An
+   * attempt the receiver never saw, one it refused without recording, one it admitted (whatever the slot shows now), and
+   * a revocation of its approval are not proofs.
+   */
+  inspectRefusal(request: M4aRefusalInspection): M4aRefusalProof | null;
 }
 
 /** The revoker of each emulator, by the frozen port it gave out: no other object has one. */
@@ -461,6 +509,8 @@ export class M4aReceiverEmulator {
   private readonly revocationFaults: M4aRevocationFault[] = [];
   /** How many requests the control plane's revoker made. */
   private asked = 0;
+  /** How many inspections of a lost attempt the control plane's revoker made (slice 4c.2). */
+  private inspected = 0;
   private readonly mutationLog: M4aMutation[] = [];
   private readonly events: M4aJournalEntry[] = [];
 
@@ -510,6 +560,10 @@ export class M4aReceiverEmulator {
             throw new Error('The transport failed before the request reached the receiver.');
           }
           return this.#order(request, fault);
+        },
+        inspectRefusal: (request: M4aRefusalInspection): M4aRefusalProof | null => {
+          this.inspected += 1;
+          return this.#inspect(request);
         },
       }),
     );
@@ -615,6 +669,11 @@ export class M4aReceiverEmulator {
     return this.asked;
   }
 
+  /** How many inspections of a lost attempt the control plane's revoker made, whatever they answered (slice 4c.2). */
+  inspectionsAsked(): number {
+    return this.inspected;
+  }
+
   /** Delivers a queued request now. Returns the receiver's answer, which goes nowhere, or `null` if the receiver died. */
   deliver(id: number): M4aDispatchResult | null {
     if (this.busy) {
@@ -689,6 +748,80 @@ export class M4aReceiverEmulator {
     }
     const ack = this.#apply(key, expected);
     return fault === 'ack_lost' ? { state: 'pending' } : ack;
+  }
+
+  /**
+   * The inspection of a lost attempt (see `M4aEmulatorRevoker.inspectRefusal`): one synchronous turn, so the look, the
+   * ledger record and the installation it names are of one moment. Its request is read once, here; anything it cannot
+   * read is no proof. It writes nothing but the journal entry of the look.
+   */
+  #inspect(given: unknown): M4aRefusalProof | null {
+    let look: unknown;
+    let operation: unknown;
+    let approvalId: unknown;
+    try {
+      ({ look, operation, approvalId } = structuredClone(given) as M4aRefusalInspection);
+    } catch {
+      return null;
+    }
+    const request = M4aObserveRequestSchema.safeParse(look);
+    const approval = z.uuid().safeParse(approvalId);
+    if (
+      !request.success ||
+      request.data.attempt === null ||
+      (operation !== 'create' && operation !== 'remove') ||
+      !approval.success ||
+      approval.data !== approval.data.toLowerCase()
+    ) {
+      return null;
+    }
+    const binding = request.data.attempt.binding;
+    // An operation in hand may change the slot within this turn: nothing it shows now is a proof.
+    if (this.busy || (operation === 'create') !== (binding.direction === 'apply')) {
+      return null;
+    }
+    const seen = this.look(request.data);
+    if (
+      seen.kind !== 'terminal' ||
+      seen.finding.ledger !== 'consistent' ||
+      seen.finding.noLateWriter !== 'proven' ||
+      seen.finding.envelopeHash !== binding.envelopeHash ||
+      seen.finding.targetEpoch !== this.targetEpoch ||
+      binding.hostPin !== this.hostPin
+    ) {
+      return null;
+    }
+    const known = this.ledger.records.get(binding.attemptId);
+    if (
+      known?.state !== 'refused' ||
+      known.refusal === null ||
+      known.refusalSeq === null ||
+      !Number.isSafeInteger(known.refusalSeq) ||
+      known.refusalSeq < 1 ||
+      known.admission !== null ||
+      known.effect !== null ||
+      known.markerInode !== null ||
+      known.attemptId !== binding.attemptId ||
+      known.envelopeHash !== binding.envelopeHash ||
+      known.operation !== operation ||
+      known.approvalId !== approval.data ||
+      known.sourceAttemptId !== binding.rollbackOfAttemptId
+    ) {
+      return null;
+    }
+    return Object.freeze({
+      finding: Object.freeze({ ...seen.finding }),
+      refused: Object.freeze({
+        targetEpoch: this.targetEpoch,
+        hostPin: this.hostPin,
+        attemptId: known.attemptId,
+        envelopeHash: known.envelopeHash,
+        operation: known.operation,
+        approvalId: known.approvalId,
+        sourceAttemptId: known.sourceAttemptId,
+        refusalSeq: known.refusalSeq,
+      }),
+    });
   }
 
   /**

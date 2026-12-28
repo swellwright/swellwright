@@ -41,6 +41,7 @@ import { AuditService, type AuditInput, type AuditWriter } from '../audit/audit.
 import {
   PrismaRunStore,
   RESOURCE_LOCK_NAMESPACE,
+  RUN_LOCK_NAMESPACE,
   resourceLockName,
 } from '../engine/prisma-run-store.js';
 import { createApiFixture, databaseUrl } from '../test-support.js';
@@ -142,6 +143,47 @@ async function blockedBy(tx: Prisma.TransactionClient): Promise<void> {
   throw new Error('Nothing waited for the lock within 10 s.');
 }
 
+/**
+ * Whether another connection waits, within `ms`, for the advisory lock of the run `runId` that this transaction holds
+ * (`pg_advisory_xact_lock(RUN_LOCK_NAMESPACE, hashtext(runId))`, the lock of every M4a write of the run): a waiter for any
+ * other lock of the transaction is not one. The two-key form of the lock shows its keys as `classid` and `objid` (an
+ * unsigned copy of the signed key), with `objsubid` 2.
+ */
+async function waitsForRun(
+  tx: Prisma.TransactionClient,
+  runId: string,
+  ms: number,
+): Promise<boolean> {
+  const [self] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const [row] = await tx.$queryRaw<{ n: number }[]>`
+      SELECT count(*)::int AS n
+        FROM pg_locks l
+       WHERE l.locktype = 'advisory'
+         AND NOT l.granted
+         AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+         AND l.classid::bigint = ${RUN_LOCK_NAMESPACE}::bigint
+         AND l.objid::bigint = (hashtext(${runId})::bigint & 4294967295)
+         AND l.objsubid = 2
+         AND ${self?.pid ?? -1}::int = ANY(pg_blocking_pids(l.pid))`;
+    if ((row?.n ?? 0) > 0) {
+      return true;
+    }
+    if (Date.now() >= deadline) {
+      return false;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+/** Waits until another connection waits for the lock of the run `runId` this transaction holds; bounded, as `blockedBy`. */
+async function blockedOnRun(tx: Prisma.TransactionClient, runId: string): Promise<void> {
+  if (!(await waitsForRun(tx, runId, 10_000))) {
+    throw new Error(`Nothing waited for the lock of the run ${runId} within 10 s.`);
+  }
+}
+
 /** A transaction that holds its locks while a test waits for a waiter: longer than the client's default of 5 s. */
 const HOLDING = { maxWait: 10_000, timeout: 20_000 } as const;
 
@@ -204,6 +246,7 @@ async function make(options: M4aOrchestrationTestOptions): Promise<
     store: new StandOrchestration(database, audit, options.planner, {
       hooks: options.hooks ?? {},
       clock: options.clock,
+      ...(options.installation === undefined ? {} : { installation: options.installation }),
     }),
     runs: new PrismaRunStore(client, { clock: options.clock }),
     audit: async () =>
@@ -221,6 +264,7 @@ async function make(options: M4aOrchestrationTestOptions): Promise<
         store: new StandOrchestration(actor, audit, options.planner, {
           hooks,
           clock: options.clock,
+          ...(options.installation === undefined ? {} : { installation: options.installation }),
         }),
         runs: new PrismaRunStore(actor.client, { clock: options.clock }),
         database: actor,
@@ -541,9 +585,10 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
 
   /**
    * Hooks of a store on its own connection: its first `operation` pauses before its commit, holding its locks, until
-   * another connection waits for one of them (`blockedBy`). `entered` resolves when it pauses.
+   * another connection waits for the lock of the run `runId` (`blockedOnRun`): a waiter for another of its locks (the
+   * slot, a resource, a session row) does not let it go. `entered` resolves when it pauses.
    */
-  function pauseBeforeCommit(operation: string) {
+  function pauseBeforeCommit(operation: string, runId: string) {
     const at: { store: StandOrchestration | null } = { store: null };
     let entered = (): void => undefined;
     const paused = new Promise<void>((resolve) => {
@@ -559,7 +604,7 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
         const tx = at.store?.latest;
         assert.ok(tx !== null && tx !== undefined);
         entered();
-        await blockedBy(tx);
+        await blockedOnRun(tx, runId);
       },
     };
     return { at, hooks, paused };
@@ -591,7 +636,7 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
       const { ids, plan, claim, send, until } = await claimedSend(a, clock, n);
       const won = await a.store.claimDispatch(send);
       assert.equal(won.kind, 'claimed');
-      const pause = pauseBeforeCommit('claimNextM4a');
+      const pause = pauseBeforeCommit('claimNextM4a', ids.run);
       const b = await a.open(pause.hooks);
       pause.at.store = b.store;
       // The lease ran out; the takeover holds the run while the winner's record of its answer waits for it.
@@ -654,7 +699,7 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
         }),
         { kind: 'recorded', replayed: false },
       );
-      const pause = pauseBeforeCommit('claimNextM4a');
+      const pause = pauseBeforeCommit('claimNextM4a', ids.run);
       const b = await a.open(pause.hooks);
       pause.at.store = b.store;
       clock.time = until + 1;
@@ -736,6 +781,34 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
     });
   });
 
+  // The barrier of the races below (slice 4c.2 fixes the one of 4c.1): it lets a paused transaction go only once another
+  // connection waits for the lock of ITS run. A waiter for any other lock it holds (another run's, the audit chain's,
+  // which the other files on the database take too) is not the race, and does not let it go. Runs 0x72 and 0x73.
+  it('lets a barrier on the lock of a run go only for a waiter of that very lock', async () => {
+    await withTwo(async (a, b) => {
+      const mine = m4aIds(0x72).run;
+      const other = m4aIds(0x73).run;
+      const c = await a.open();
+      const waiters: Promise<unknown>[] = [];
+      const waitFor = (database: Database, runId: string) =>
+        database.client.$transaction(async (w) => {
+          await w.$executeRaw`SELECT pg_advisory_xact_lock(${RUN_LOCK_NAMESPACE}::int, hashtext(${runId}))`;
+        }, HOLDING);
+      await a.database.client.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(${RUN_LOCK_NAMESPACE}::int, hashtext(${mine}))`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(${RUN_LOCK_NAMESPACE}::int, hashtext(${other}))`;
+        // A waiter for the other run's lock: the generic barrier (4c.1's) lets go at it, this one does not.
+        waiters.push(waitFor(b.database, other));
+        await blockedBy(tx);
+        assert.equal(await waitsForRun(tx, mine, 500), false);
+        // A waiter for this run's lock: it lets go.
+        waiters.push(waitFor(c.database, mine));
+        assert.equal(await waitsForRun(tx, mine, 10_000), true);
+      }, HOLDING);
+      await Promise.all(waiters);
+    });
+  });
+
   // Slice 4c.1: the receiver's acknowledgement of a revocation and the admission of the send, each on its own connection
   // and each held before its commit until the other waits for the run. Runs 0x70 and 0x71, apart from every other file.
   it('orders a revocation’s acknowledgement and the admission its winner records, in both orders', async () => {
@@ -778,7 +851,7 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
         const outcome = (error: unknown) => error;
         if (first === 'admission') {
           // The winner's record of the admission holds the run until the acknowledgement of the same place waits for it.
-          const pause = pauseBeforeCommit('recordSendResult');
+          const pause = pauseBeforeCommit('recordSendResult', ids.run);
           const p = await a.open(pause.hooks);
           pause.at.store = p.store;
           const recording = p.store.recordSendResult(result);
@@ -798,7 +871,7 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
           return;
         }
         // The acknowledgement holds the run until the winner's record of an admission at the same place waits for it.
-        const pause = pauseBeforeCommit('recordRevocationAck');
+        const pause = pauseBeforeCommit('recordRevocationAck', ids.run);
         const p = await a.open(pause.hooks);
         pause.at.store = p.store;
         const acking = p.store.recordRevocationAck({ ack: ackAt(place) });

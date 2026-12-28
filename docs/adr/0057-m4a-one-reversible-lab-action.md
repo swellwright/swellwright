@@ -573,6 +573,44 @@ Slice 4c.1 (2026-12-28; emulator only, no route, no UI, no migration, execution 
   saw included): resolving a lost attempt is slice 4c.2. The source guard (`m4a-trusted-sources.test.ts`) and the
   product entry test hold every other module away from the issuer, the decisions and the revoker.
 
+Slice 4c.2 (2026-12-28; emulator only, no route, no UI, no migration, execution still disabled in every build):
+
+- The receiver's proof: the receiver authority behind the composition's own port gains `inspectRefusal`, a read-only
+  inspection in one turn of the receiver (no dispatch, no ledger write). It answers a proof only for a final refusal it
+  recorded, with its place in the receiver order, of exactly the inspected attempt, envelope, operation, approval and
+  source, at its own installation (epoch and host key), with a consistent ledger and the look made in the same turn. An
+  attempt it never saw, one it admitted (whatever the slot shows), one it refused without a record, a busy or down
+  receiver, and an effective revocation of the approval prove nothing.
+- The owner's read: `M4aOrchestrationStore.readLost({ runId, authority })` checks, under the locks of the run and its
+  slot, a live owner's authority for the operation `resolve` and that the run's attempt is `lost`, unresolved and the
+  holder of its guard. It writes nothing; the composition asks its receiver only after it, so nobody else has the
+  receiver asked.
+- The evidence: `prepareNoEffect(runId, authority)` is a method of the executor's one composition
+  (`m4a-decisions.ts`), one pass: `readLost`, the installation read last before the receiver is asked and again after
+  it answered (its identity and revisions unchanged), and the answer of THIS call sealed by this process
+  (`@swellwright/engine/m4a-no-effect-issuer`, outside the engine's index; the decisions are its one product caller)
+  with the look's and the evidence's IDs it makes and the trusted clock read before the receiver. The one writer,
+  `recordNoEffectEvidence`, checks the seal before any lock and, under the locks of the run and its slot with a live
+  owner's session, that every name is the run's own (attempt still lost and holding its guard, envelope, operation of
+  its direction, approval, source of a remove, host key and epoch), that the look shows the slot as no effect leaves it
+  (a create: empty; a remove: the marker of its source), was made strictly after the claim of the send, no later than
+  now and within the 300-second window, with the access revisions current now, and is the newest look of the slot once
+  written. It writes the look (`purpose: 'reconcile'`) and the evidence together, releases nothing and has no audit
+  of its own. An unknown commit is read back by its own evidence ID; no proof is kept for a later pass.
+- The resolution: `M4aOrchestrationStore.resolve` is the one release of a lost guard (`proven_no_effect`), on the
+  authority of an owner with a fresh step-up, replays included, under the locks of the run, the key and the slot. It
+  needs the run's lost attempt, unresolved and the holder of its guard, and evidence the store holds for it on a
+  reconcile look made with the access current now; the rules of the records check it again at that moment (unused,
+  after the claim of the send, within the window, no newer look of the slot). It writes the resolution, the release,
+  its event, its strict audit and the key in one transaction; the attempt keeps its `lost` outcome and the run stays
+  at `awaiting_input`. A repeat of the key is only the same person's.
+- The installation through the commit: the evidence and the resolution decide on the installation as a source holds it
+  through their commit (`M4aInstallationHold`), released only after the transaction ended. The product has no such
+  source (`createPrismaM4aOrchestration` gives none), so both write nothing in the product: a durable installation state
+  the transaction can lock is still the prerequisite named above. Only test stands pass a controlled source.
+- Not covered: a real disconnect at COMMIT, the uniqueness of the receiver authority across processes, and the HTTP
+  binding of the authority (PR 5).
+
 Reused rather than rebuilt: `planRun` (creation and `queue` are separate steps there), the PostgreSQL run store with
 its lock, fence and events, and strict audit inside a caller's transaction. No new scheduler, queue or general policy
 framework is part of M4a.

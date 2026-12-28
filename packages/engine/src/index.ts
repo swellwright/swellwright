@@ -249,6 +249,8 @@ export {
 export type { M4aSealedObservation } from './m4a/observation-seal.js';
 // The type of a sealed acknowledgement of a revocation only: its issuer is `@swellwright/engine/m4a-revocation-issuer`.
 export type { M4aSealedRevocationAck } from './m4a/revocation-seal.js';
+// The type of sealed evidence of no effect only: its issuer is `@swellwright/engine/m4a-no-effect-issuer`.
+export type { M4aNoEffectRefusal, M4aSealedNoEffect } from './m4a/no-effect-seal.js';
 export {
   MemoryM4aOrchestrationStore,
   MemoryM4aStore,
@@ -256,6 +258,7 @@ export {
   guardedWrite as m4aGuardedWrite,
   type M4aStoreHooks,
   type MemoryAuditEntry,
+  type MemoryM4aOrchestrationOptions,
   type MemoryM4aState,
   type MemoryM4aStoreOptions,
   type MemoryRunEvent,
@@ -271,15 +274,25 @@ export {
   m4aDecide,
   m4aOneTime,
   m4aReadExecution,
+  m4aReadLost,
   m4aRecordHeldObservation,
+  m4aRecordNoEffectEvidence,
   m4aRecordRevocationAck,
   m4aRequestRevoke,
   m4aRequestRun,
   m4aReserveForExecution,
+  m4aResolve,
   m4aSettle,
   type M4aExecutionRead,
   type M4aExecutionReadInput,
+  type M4aHeldInstallation,
   type M4aHeldObservationInput,
+  type M4aInstallationHold,
+  type M4aLostRead,
+  type M4aLostReadInput,
+  type M4aNoEffectEvidenceInput,
+  type M4aNoEffectEvidenceWrite,
+  type M4aResolveInput,
   type M4aRevocationAckInput,
   type M4aRevokeInput,
   type M4aAuthority,

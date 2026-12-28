@@ -1,6 +1,8 @@
 // The M4a orchestration over PostgreSQL (ADR 0057, Delivery slice 4a): the engine's transactions (`m4aRequestRun`,
 // `m4aDecide`, `m4aClaimNext`, `m4aReserveForExecution`, `m4aSettle`, `m4aCancel`, and of slice 4b the holder's read
-// `m4aReadExecution` and its writer of a sealed observation `m4aRecordHeldObservation`) over one durable transaction
+// `m4aReadExecution` and its writer of a sealed observation `m4aRecordHeldObservation`, of slice 4c.1 the revocation
+// `m4aRequestRevoke` and `m4aRecordRevocationAck`, of slice 4c.2 the owner's read of a lost attempt `m4aReadLost`,
+// the evidence of no effect `m4aRecordNoEffectEvidence` and the resolution `m4aResolve`) over one durable transaction
 // each, in which the rows of the run store (`runs`, `run_steps`, `run_events`, `resource_locks`) and the M4a records
 // with their strict audit change together or not at all. The locks are the run store's and the records' own advisory locks, in their
 // order: the run, the idempotency key, the slot, the resources of the plan, each before the first audit entry; a person's
@@ -24,14 +26,24 @@ import {
   m4aDecide,
   m4aOneTime,
   m4aReadExecution,
+  m4aReadLost,
   m4aRecordHeldObservation,
+  m4aRecordNoEffectEvidence,
   m4aRecordRevocationAck,
   m4aRequestRevoke,
   m4aRequestRun,
   m4aReserveForExecution,
+  m4aResolve,
   m4aSettle,
   m4aSnapshot,
   type JsonValue,
+  type M4aAttemptRecord,
+  type M4aInstallationHold,
+  type M4aLostRead,
+  type M4aLostReadInput,
+  type M4aNoEffectEvidenceInput,
+  type M4aNoEffectEvidenceWrite,
+  type M4aResolveInput,
   type M4aRevocationAckInput,
   type M4aRevocationRecord,
   type M4aRevokeInput,
@@ -207,10 +219,37 @@ function prismaM4aRunUnit(
   schema: Prisma.Sql,
   audit: PrismaM4aAuditor,
   clock: M4aClock,
+  installation: M4aInstallationHold | null,
+  held: (() => void)[],
 ): M4aRunUnit {
   return {
     ...prismaM4aUnit(tx, audit, clock),
     readClock: () => clock(),
+    async installation() {
+      if (installation === null) {
+        return null;
+      }
+      let hold: Awaited<ReturnType<M4aInstallationHold['hold']>>;
+      try {
+        // Held until the transaction has ended (`orchestrate`): after its COMMIT, or after it rolled back.
+        hold = await installation.hold();
+      } catch {
+        // A source that cannot hold it now holds nothing: the transaction writes nothing on evidence.
+        return null;
+      }
+      held.push(() => {
+        hold.release();
+      });
+      const given = hold.installation;
+      return {
+        targetAlias: given.targetAlias,
+        targetEpoch: given.targetEpoch,
+        hostPin: given.hostPin,
+        helperDigest: given.helperDigest,
+        accessRevision: given.accessRevision,
+        destinationRevision: given.destinationRevision,
+      };
+    },
     async lockRunId(runId) {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(${RUN_LOCK_NAMESPACE}::int, hashtext(${runId}))`;
     },
@@ -305,6 +344,12 @@ export interface PrismaM4aOrchestrationOptions {
   readonly hooks?: M4aStoreHooks;
   /** The control plane's trusted clock (the engine's worker clock port). */
   readonly clock?: M4aClock;
+  /**
+   * The source that holds the installation through a transaction (slice 4c.2): without one, the evidence of no effect and
+   * its resolution write nothing. The product has none (`createPrismaM4aOrchestration` gives none): a durable installation
+   * the transaction can lock is a prerequisite of ADR 0057, Delivery. Only a test stand passes its controlled source.
+   */
+  readonly installation?: M4aInstallationHold;
 }
 
 /**
@@ -314,6 +359,7 @@ export interface PrismaM4aOrchestrationOptions {
  */
 export class PrismaM4aOrchestrationStore extends PrismaM4aRecords implements M4aOrchestrationStore {
   private readonly schema: Prisma.Sql;
+  private readonly installationSource: M4aInstallationHold | null;
 
   protected constructor(
     database: Database,
@@ -323,17 +369,39 @@ export class PrismaM4aOrchestrationStore extends PrismaM4aRecords implements M4a
   ) {
     super(database.client, m4aStrictAuditor(audit), options.hooks ?? {}, options.clock ?? Date.now);
     this.schema = database.schemaIdentifier;
+    this.installationSource = options.installation ?? null;
   }
 
-  private orchestrate<T>(
+  private async orchestrate<T>(
     operation: string,
     ids: { readonly runId: string | null; readonly attemptId: string | null },
     context: M4aRequestContext | null,
     body: (u: M4aRunUnit) => Promise<T>,
   ): Promise<T> {
-    return this.transact(operation, ids, (tx) =>
-      body(m4aOneTime(prismaM4aRunUnit(tx, this.schema, this.audit, this.clock), context)),
-    );
+    // What the unit held of the installation is let go only once the transaction has ended: `$transaction` settles
+    // after its COMMIT (or its rollback), and the hook after the commit has run by then.
+    const held: (() => void)[] = [];
+    try {
+      return await this.transact(operation, ids, (tx) =>
+        body(
+          m4aOneTime(
+            prismaM4aRunUnit(
+              tx,
+              this.schema,
+              this.audit,
+              this.clock,
+              this.installationSource,
+              held,
+            ),
+            context,
+          ),
+        ),
+      );
+    } finally {
+      for (const release of held.splice(0)) {
+        release();
+      }
+    }
   }
 
   /** The attempt ID planned for a run, for the lookup after an unknown outcome (read before the transaction). */
@@ -449,10 +517,54 @@ export class PrismaM4aOrchestrationStore extends PrismaM4aRecords implements M4a
       m4aRecordRevocationAck(u, input),
     );
   }
+
+  async recordNoEffectEvidence(given: M4aNoEffectEvidenceInput): Promise<M4aNoEffectEvidenceWrite> {
+    const input = m4aSnapshot(given);
+    // The run the evidence names, for the lookup after an unknown outcome: the transaction checks it under its lock,
+    // after the seal.
+    const named: unknown = (input.evidence as { readonly runId?: unknown } | null | undefined)
+      ?.runId;
+    const runId = typeof named === 'string' && M4A_ID.test(named) ? named : null;
+    const attemptId = runId === null ? null : await this.attemptOf(runId);
+    return this.orchestrate(
+      'recordNoEffectEvidence',
+      { runId, attemptId },
+      m4aAuthorityContext(input.authority),
+      (u) => m4aRecordNoEffectEvidence(u, input),
+    );
+  }
+
+  async readLost(given: M4aLostReadInput): Promise<M4aLostRead> {
+    const input = m4aSnapshot(given);
+    // Checked as a value: a caller outside the type system may pass anything; the transaction refuses it then.
+    const attemptId = m4aIdOrNull(input.runId) === null ? null : await this.attemptOf(input.runId);
+    return this.orchestrate(
+      'readLost',
+      { runId: input.runId, attemptId },
+      m4aAuthorityContext(input.authority),
+      (u) => m4aReadLost(u, input),
+    );
+  }
+
+  async resolve(given: M4aResolveInput): Promise<M4aWrite<M4aAttemptRecord>> {
+    const input = m4aSnapshot(given);
+    // Checked as a value: a caller outside the type system may pass anything; the transaction refuses it then.
+    const attemptId = m4aIdOrNull(input.runId) === null ? null : await this.attemptOf(input.runId);
+    return this.orchestrate(
+      'resolve',
+      { runId: input.runId, attemptId },
+      m4aAuthorityContext(input.authority),
+      (u) => m4aResolve(u, input),
+    );
+  }
 }
 
 /** A lower-case canonical UUID, as every M4a identifier is. */
 const M4A_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+
+/** The value when it is an M4a identifier, otherwise null. */
+const m4aIdOrNull = (value: unknown): string | null =>
+  typeof value === 'string' && M4A_ID.test(value) ? value : null;
 
 /** The product's orchestration: the planner is the steps package's, over the configuration and the stored facts. */
 class ProductM4aOrchestration extends PrismaM4aOrchestrationStore {
