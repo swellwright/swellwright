@@ -236,7 +236,9 @@ unchanged history and a retained guard whenever the outcome is unknown.
 ## Delivery
 
 In order of dependency. Slices 1 to 4 exist (2 to 4 are not wired into the product), and slice 5: the two reads
-(PR 5a) and the three commands (PR 5b), which answer `m4a_disabled` in the product (below); the others are planned.
+(PR 5a) and the three commands (PR 5b), which answer `m4a_disabled` in the product (below); slice 6, a read-only
+screen; and slice 7, the acceptance on the emulator ([`docs/en/m4a-acceptance.md`](../en/m4a-acceptance.md)), which
+proves nothing about a host.
 
 | Slice | Work | Depends on |
 | --- | --- | --- |
@@ -802,8 +804,8 @@ Slice 6 (2026-12-28; read only, no API, database or executor change; execution s
   to contain none (no verb other than GET, no switch, no environment variable, no stored flag, no import of a fixture).
 - The controls the design needs (request a run, approve, reject, revoke, request a rollback, resolve a lost attempt)
   are drawn off, each with the reason, and have no handler. The working confirmations (the step-up with its code, the
-  evidence reference, the fresh read before a decision) are slice 7, together with the proof against the emulator: this
-  slice neither builds nor probes them.
+  evidence reference, the fresh read before a decision) come with the slice that connects execution in the product,
+  not with slice 7 (whose proof is against the emulator only): this slice neither builds nor probes them.
 - Wording follows the rules of this ADR and is held by tests on the contract's own fixtures: a claimed send is not an
   admission (only the receiver's record is); an unknown outcome is never drawn as success; staleness is the server's
   `stale` state, never a deadline compared with the browser's clock; a revocation that is pending is only "asked for, not confirmed as in effect" (never that the approval stays in force: it may be out of date at once), and one in effect neither undoes an admission nor releases the slot; a `rollback_partial` is "only partly confirmed" with what is still open and no claim about the marker, and a linked run is not said to undo the other; a `lost` attempt stays `lost` after its guard is
@@ -823,7 +825,36 @@ Slice 6 (2026-12-28; read only, no API, database or executor change; execution s
 - A look at the screen with made-up runs is `apps/web/dev/m4a-preview.html`, served only by the development server
   (the product build starts from `index.html`); it answers every `/api/` call itself and has no fall-back to a real
   server. See `apps/web/README.md`.
-- Not covered: the screen in a browser against a real API with a real session; the confirmations of slice 7.
+- Not covered: the screen in a browser against a real API with a real session; the console's confirmations, which come with the slice that connects execution.
+
+Slice 7 (2026-12-28; tests and documentation only, emulator only; no product code, route, migration or screen
+changes, and execution stays disabled in every build):
+
+- The trace from every obligation of "Acceptance and relationship to prior decisions" and of the mandatory negative
+  tests to the test that holds it is [`docs/en/m4a-acceptance.md`](../en/m4a-acceptance.md), with the gaps named there.
+- Added: `packages/steps/src/emulator/receiver-clock.test.ts`, the slice's obligation as a matrix (create and remove;
+  start and end of the window, end of the approval, expiry of the evidence; the receiver's clock ahead and behind;
+  admission recorded with its place in the receiver order before the effect and the answer);
+  `apps/api/src/m4a/m4a-acceptance.test.ts`, the same failure scenarios through the product's executor and stores, on
+  memory and on PostgreSQL with two stores on two connections and two processes, counting the receiver's changes; and
+  `apps/api/src/m4a/m4a-acceptance-http.test.ts`, apply and rollback, revocation, a lost send with its evidence and
+  resolution, and a refusal on the receiver's clock through the registered routes with a signed-in owner (PostgreSQL
+  only; the commands are carried out by the test composition, as in `m4a-commands-pg.test.ts`).
+- After the first review: the two-worker race pauses the first claim before its commit with the run's lock held and
+  asks the second meanwhile; a strict audit that is down (approval; settlement after the effect), and an owner that
+  died before recording while the receiver died between the effect and its terminal record (the emulator's `after_effect` crash), with a cancel pending, run on both backends with two connections; every
+  boundary of the receiver's clock is taken at the millisecond for a create and a remove, and the physical slot is
+  checked; sends are counted apart from changes; the acceptance files have target epochs of their own (71, 72), and
+  the barriers of `prisma-m4a-orchestration.test.ts` wait for one connection's PID on the named lock.
+- Fifteen mutations of the built code (clock bound, receiver clock, admission record, revocation order, ledger replay,
+  takeover path, live lease, lost run as work, partial rollback, the physical slot of a remove and of a create, the
+  turn of the memory writes, a strict audit that is down, a revocation at the reservation, and at the claim of the
+  send too) are each killed by the new memory tests; the PostgreSQL and HTTP cases were not run under mutation.
+- No product defect was found.
+- Not covered: everything on a disposable host; a connection cut while PostgreSQL answers a `COMMIT`; a restore of the
+  control plane's database; the two preconditions of composing an execution in the product (above, slice 4b.2), which
+  local recomposition in a test does not prove; and the working confirmations in the console, which come with the
+  slice that connects execution (slice 6, above) and are not built here.
 
 Reused rather than rebuilt: `planRun` (creation and `queue` are separate steps there), the PostgreSQL run store with
 its lock, fence and events, and strict audit inside a caller's transaction. No new scheduler, queue or general policy

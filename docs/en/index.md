@@ -54,5 +54,6 @@ Swellwright is a self-hosted service for deploying and operating Remnawave fleet
 | [security.md](security.md) | threat model, vault, access methods, terminal, audit |
 | [api.md](api.md) | OpenAPI conventions, resource groups, events |
 | [roadmap.md](roadmap.md) | phases and acceptance criteria |
+| [m4a-acceptance.md](m4a-acceptance.md) | M4a on the emulator: obligations traced to tests, gaps and mutations |
 
 The complete design (data model, scenario catalog, engine, testing, risks) is in [`design/`](design/00-index.md); annotated screens are in [`design/wireframes/`](design/wireframes/README.md). The documents were written in Russian first and are kept in sync with the originals in [`../ru/design/`](../ru/design/00-index.md).

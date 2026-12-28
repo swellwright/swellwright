@@ -140,32 +140,71 @@ class SilentAudit extends AuditService {
 }
 
 /**
- * Waits until another connection waits for a lock this transaction holds (a row lock or an advisory lock), so a test
- * changes what the waiter will find only once it is really waiting. Bounded: a waiter that never comes fails the test.
+ * The connection a test expects to wait: the backend of an actor with a pool of one (`waiterOn`), and, for an advisory
+ * lock, exactly which one (its two-key form, `pg_advisory_xact_lock(namespace, hashtext(name))`).
  */
-async function blockedBy(tx: Prisma.TransactionClient): Promise<void> {
+interface Waiter {
+  readonly pid: number;
+  readonly advisory?: { readonly namespace: number; readonly name: string };
+}
+
+/**
+ * Waits until the expected connection waits, ungranted, for a lock this transaction holds (a row lock, or the advisory
+ * lock it names), so a test changes what the waiter will find only once it is really waiting. Another connection
+ * blocked by this one (a test of another file on the same database, which shares advisory locks) does not count.
+ * Bounded: a waiter that never comes fails the test.
+ */
+async function blockedBy(tx: Prisma.TransactionClient, waiter: Waiter): Promise<void> {
   const [self] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+  const own = self?.pid ?? -1;
+  const lock = waiter.advisory;
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
-    const [row] = await tx.$queryRaw<{ n: number }[]>`
-      SELECT count(*)::int AS n FROM pg_stat_activity WHERE ${self?.pid ?? -1}::int = ANY(pg_blocking_pids(pid))`;
+    const [row] =
+      lock === undefined
+        ? await tx.$queryRaw<{ n: number }[]>`
+            SELECT count(*)::int AS n
+              FROM pg_locks l
+             WHERE l.pid = ${waiter.pid}::int
+               AND NOT l.granted
+               AND ${own}::int = ANY(pg_blocking_pids(l.pid))`
+        : await tx.$queryRaw<{ n: number }[]>`
+            SELECT count(*)::int AS n
+              FROM pg_locks l
+             WHERE l.pid = ${waiter.pid}::int
+               AND NOT l.granted
+               AND l.locktype = 'advisory'
+               AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+               AND l.classid::bigint = ${lock.namespace}::bigint
+               AND l.objid::bigint = (hashtext(${lock.name})::bigint & 4294967295)
+               AND l.objsubid = 2
+               AND ${own}::int = ANY(pg_blocking_pids(l.pid))`;
     if ((row?.n ?? 0) > 0) {
       return;
     }
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  throw new Error('Nothing waited for the lock within 10 s.');
+  throw new Error(`The connection ${String(waiter.pid)} did not wait for the lock within 10 s.`);
+}
+
+/** The backend of a connection of an actor with a pool of one: every call of the actor runs on it. */
+async function pidOf(database: Database): Promise<number> {
+  const [row] = await database.client.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+  assert.ok(row !== undefined);
+  return row.pid;
 }
 
 /**
  * Whether another connection waits, within `ms`, for the advisory lock of the run `runId` that this transaction holds
  * (`pg_advisory_xact_lock(RUN_LOCK_NAMESPACE, hashtext(runId))`, the lock of every M4a write of the run): a waiter for any
  * other lock of the transaction is not one. The two-key form of the lock shows its keys as `classid` and `objid` (an
- * unsigned copy of the signed key), with `objsubid` 2.
+ * unsigned copy of the signed key), with `objsubid` 2. Only the connection `pid` counts: the run IDs of the shared
+ * contracts repeat across the files that share the database, and so do the advisory locks named after them.
  */
 async function waitsForRun(
   tx: Prisma.TransactionClient,
   runId: string,
+  pid: number,
   ms: number,
 ): Promise<boolean> {
   const [self] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
@@ -175,6 +214,7 @@ async function waitsForRun(
       SELECT count(*)::int AS n
         FROM pg_locks l
        WHERE l.locktype = 'advisory'
+         AND l.pid = ${pid}::int
          AND NOT l.granted
          AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
          AND l.classid::bigint = ${RUN_LOCK_NAMESPACE}::bigint
@@ -191,10 +231,48 @@ async function waitsForRun(
   }
 }
 
-/** Waits until another connection waits for the lock of the run `runId` this transaction holds; bounded, as `blockedBy`. */
-async function blockedOnRun(tx: Prisma.TransactionClient, runId: string): Promise<void> {
-  if (!(await waitsForRun(tx, runId, 10_000))) {
-    throw new Error(`Nothing waited for the lock of the run ${runId} within 10 s.`);
+/** Waits until the connection `pid` waits for the lock of the run `runId` this transaction holds; bounded, as `blockedBy`. */
+async function blockedOnRun(
+  tx: Prisma.TransactionClient,
+  runId: string,
+  pid: number,
+): Promise<void> {
+  if (!(await waitsForRun(tx, runId, pid, 10_000))) {
+    throw new Error(
+      `The connection ${String(pid)} did not wait for the lock of the run ${runId} within 10 s.`,
+    );
+  }
+}
+
+/**
+ * Waits until `work` reaches its pause (`paused`), bounded to 10 s. An operation that ends, or fails, before its pause
+ * (a transaction timeout, a refusal) fails the test at once, with that end as the cause, instead of hanging the file.
+ */
+async function reachedBefore(
+  paused: Promise<void>,
+  work: Promise<unknown>,
+  label: string,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      paused,
+      work.then(
+        (value: unknown) => {
+          throw new Error(`${label}: ended before its pause`, { cause: value });
+        },
+        (error: unknown) => {
+          throw new Error(`${label}: failed before its pause`, { cause: error });
+        },
+      ),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`${label}: never reached its pause within 10 s`));
+        }, 10_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -247,7 +325,10 @@ function sessionsOf(database: Database): M4aTestSessions {
 async function makeRaw(options: M4aOrchestrationTestOptions): Promise<
   M4aOrchestrationUnderTest & {
     readonly database: Database;
-    readonly open: (hooks?: M4aStoreHooks) => Promise<{
+    readonly open: (
+      hooks?: M4aStoreHooks,
+      poolSize?: number,
+    ) => Promise<{
       store: StandOrchestration;
       runs: PrismaRunStore;
       database: Database;
@@ -275,8 +356,8 @@ async function makeRaw(options: M4aOrchestrationTestOptions): Promise<
         })
       ).map((row) => ({ seq: Number(row.seq), action: row.action })),
     sessions: sessionsOf(database),
-    open: async (hooks: M4aStoreHooks = {}) => {
-      const actor = await isolated.openActor();
+    open: async (hooks: M4aStoreHooks = {}, poolSize?: number) => {
+      const actor = await isolated.openActor(poolSize);
       opened.push(actor);
       return {
         store: new StandOrchestration(actor, audit, options.planner, {
@@ -305,9 +386,14 @@ async function make(options: M4aOrchestrationTestOptions) {
   return {
     ...made,
     store: m4aCommandBound(made.store),
-    open: async (hooks?: M4aStoreHooks) => {
-      const other = await made.open(hooks);
+    open: async (hooks?: M4aStoreHooks, poolSize?: number) => {
+      const other = await made.open(hooks, poolSize);
       return { ...other, store: m4aCommandBound(other.store) };
+    },
+    /** A store on a connection of its own (a pool of one), and its backend: the connection a barrier waits for. */
+    waiter: async () => {
+      const other = await made.open({}, 1);
+      return { ...other, store: m4aCommandBound(other.store), pid: await pidOf(other.database) };
     },
   };
 }
@@ -497,15 +583,17 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
     await withTwo(async (a, b, clock) => {
       const { ids, plan } = await request(a.store, 47);
       clock.time = T0 + MIN;
-      // The sign-out holds the session row while the approval waits for it; the approval then finds no session.
+      // The sign-out holds the session row while the approval waits for it; the approval then finds no session. The
+      // approval runs on a connection of its own, and the barrier waits for that very connection.
+      const w = await a.waiter();
       let settled: Promise<unknown> = Promise.resolve(null);
       await b.database.client.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT 1 FROM ${b.database.schemaIdentifier}."sessions" WHERE id = ${OWNER_SESSION}::uuid FOR UPDATE`;
-        settled = a.store.decide(approve(47, plan.binding.envelopeHash, plan.planHash)).then(
+        settled = w.store.decide(approve(47, plan.binding.envelopeHash, plan.planHash)).then(
           () => 'decided',
           (error: unknown) => error,
         );
-        await blockedBy(tx);
+        await blockedBy(tx, { pid: w.pid });
         await tx.session.deleteMany({ where: { id: OWNER_SESSION } });
       }, HOLDING);
       const value = await settled;
@@ -529,15 +617,20 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
       assert.ok(key !== undefined);
       let renewal: Promise<unknown> = Promise.resolve(null);
       // Another transaction decides about the lock of the run's resource; the renewal starts with its lease live, says a
-      // time well inside it, and waits. The lease runs out while it waits.
+      // time well inside it, and waits. The lease runs out while it waits. The renewal runs on a connection of its own,
+      // and the barrier waits for that connection on that very lock.
+      const w = await a.waiter();
       await b.database.client.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(${RESOURCE_LOCK_NAMESPACE}::int, hashtext(${resourceLockName(key)}))`;
         clock.time = until - 1;
-        renewal = a.runs.renewLease(claim, { now: T0 + 2 * MIN + 1, leaseMs: LEASE }).then(
+        renewal = w.runs.renewLease(claim, { now: T0 + 2 * MIN + 1, leaseMs: LEASE }).then(
           () => 'renewed',
           (error: unknown) => error,
         );
-        await blockedBy(tx);
+        await blockedBy(tx, {
+          pid: w.pid,
+          advisory: { namespace: RESOURCE_LOCK_NAMESPACE, name: resourceLockName(key) },
+        });
         clock.time = until;
       }, HOLDING);
       const value = await renewal;
@@ -581,19 +674,24 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
         });
         const slotLock = m4aSlotLockName(request51.targetEpoch, request51.slot);
         let settled: Promise<unknown> = Promise.resolve(null);
+        // The operation runs on a connection of its own, and the barrier waits for that connection on this slot's lock.
+        const w = await a.waiter();
         // Another transaction holds the slot (as any look at it does).
         await b.database.client.$transaction(async (tx) => {
           await tx.$executeRaw`SELECT pg_advisory_xact_lock(${M4A_SLOT_LOCK_NAMESPACE}::int, hashtext(${slotLock}))`;
           clock.time = until - 1;
           settled = (
             operation === 'write'
-              ? a.store.recordHeldObservation({ claim, observation })
-              : a.store.readExecution({ claim })
+              ? w.store.recordHeldObservation({ claim, observation })
+              : w.store.readExecution({ claim })
           ).then(
             () => 'done',
             (error: unknown) => error,
           );
-          await blockedBy(tx);
+          await blockedBy(tx, {
+            pid: w.pid,
+            advisory: { namespace: M4A_SLOT_LOCK_NAMESPACE, name: slotLock },
+          });
           clock.time = until;
         }, HOLDING);
         const value = await settled;
@@ -621,10 +719,11 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
 
   /**
    * Hooks of a store on its own connection: its first `operation` pauses before its commit, holding its locks, until
-   * another connection waits for the lock of the run `runId` (`blockedOnRun`): a waiter for another of its locks (the
-   * slot, a resource, a session row) does not let it go. `entered` resolves when it pauses.
+   * the connection `waiter` (a pool of one, `waiter()`) waits for the lock of the run `runId` (`blockedOnRun`): a waiter
+   * for another of its locks (the slot, a resource, a session row), or another connection, does not let it go; a
+   * waiter that never comes fails it after 10 s. `paused` resolves when it pauses: wait for it with `reachedBefore`.
    */
-  function pauseBeforeCommit(operation: string, runId: string) {
+  function pauseBeforeCommit(operation: string, runId: string, waiter: { readonly pid: number }) {
     const at: { store: StandOrchestration | null } = { store: null };
     let entered = (): void => undefined;
     const paused = new Promise<void>((resolve) => {
@@ -640,7 +739,7 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
         const tx = at.store?.latest;
         assert.ok(tx !== null && tx !== undefined);
         entered();
-        await blockedOnRun(tx, runId);
+        await blockedOnRun(tx, runId, waiter.pid);
       },
     };
     return { at, hooks, paused };
@@ -672,17 +771,19 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
       const { ids, plan, claim, send, until } = await claimedSend(a, clock, n);
       const won = await a.store.claimDispatch(send);
       assert.equal(won.kind, 'claimed');
-      const pause = pauseBeforeCommit('claimNextM4a', ids.run);
+      // The winner's record runs on a connection of its own, the one the pause waits for.
+      const w = await a.waiter();
+      const pause = pauseBeforeCommit('claimNextM4a', ids.run, w);
       const b = await a.open(pause.hooks);
       pause.at.store = b.store;
       // The lease ran out; the takeover holds the run while the winner's record of its answer waits for it.
       clock.time = until + 1;
       const taken = b.store.claimNextM4a({ workerId: 'm4a-worker-b', leaseMs: LEASE });
-      await pause.paused;
+      await reachedBefore(pause.paused, taken, 'the takeover');
       const terminal = m4aTerminalOf(n, 'created', T0 + 2 * MIN + 2, 70, {
         envelopeHash: plan.binding.envelopeHash,
       });
-      const write = await a.store
+      const write = await w.store
         .recordSendResult({
           runId: ids.run,
           attemptId: ids.attempt,
@@ -735,13 +836,14 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
         }),
         { kind: 'recorded', replayed: false },
       );
-      const pause = pauseBeforeCommit('claimNextM4a', ids.run);
+      const w = await a.waiter();
+      const pause = pauseBeforeCommit('claimNextM4a', ids.run, w);
       const b = await a.open(pause.hooks);
       pause.at.store = b.store;
       clock.time = until + 1;
       const taken = b.store.claimNextM4a({ workerId: 'm4a-worker-b', leaseMs: LEASE });
-      await pause.paused;
-      const settling = await a.store
+      await reachedBefore(pause.paused, taken, 'the takeover');
+      const settling = await w.store
         .settle({ claim, outcome: lostOf(n), sendToken: won.sendToken })
         .then(
           () => 'settled',
@@ -976,12 +1078,13 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
         const outcome = (error: unknown) => error;
         if (first === 'admission') {
           // The winner's record of the admission holds the run until the acknowledgement of the same place waits for it.
-          const pause = pauseBeforeCommit('recordSendResult', ids.run);
+          const w = await a.waiter();
+          const pause = pauseBeforeCommit('recordSendResult', ids.run, w);
           const p = await a.open(pause.hooks);
           pause.at.store = p.store;
           const recording = p.store.recordSendResult(result);
-          await pause.paused;
-          const refused = await a.store
+          await reachedBefore(pause.paused, recording, 'the record of the admission');
+          const refused = await w.store
             .recordRevocationAck({ ack: ackAt(place) })
             .then(outcome, outcome);
           assert.deepEqual(await recording, { kind: 'recorded', replayed: false });
@@ -996,12 +1099,13 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
           return;
         }
         // The acknowledgement holds the run until the winner's record of an admission at the same place waits for it.
-        const pause = pauseBeforeCommit('recordRevocationAck', ids.run);
+        const w = await a.waiter();
+        const pause = pauseBeforeCommit('recordRevocationAck', ids.run, w);
         const p = await a.open(pause.hooks);
         pause.at.store = p.store;
         const acking = p.store.recordRevocationAck({ ack: ackAt(place) });
-        await pause.paused;
-        assert.deepEqual(await a.store.recordSendResult(result), {
+        await reachedBefore(pause.paused, acking, 'the acknowledgement');
+        assert.deepEqual(await w.store.recordSendResult(result), {
           kind: 'recorded',
           replayed: false,
         });

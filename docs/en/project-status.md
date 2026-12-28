@@ -113,8 +113,14 @@ and its route, and a rollback is checked inside its transaction against the run 
 console has a read-only screen of one saved run (PR 6; "Operations, M4a lab marker",
 `/dashboard/operations/m4a?run=<run ID>`, for `runs:read`): it only reads the two routes above,
 polls them one request at a time, and draws every control off with its reason; the confirmations
-that would send a command are PR 7, and the screen has no code that could send one. A look with
+that would send a command come with the slice that connects execution; the screen has no code that could send one. A look with
 made-up runs is served by the development server only (`apps/web/dev/m4a-preview.html`).
+The acceptance on the emulator (slice 7, [m4a-acceptance.md](m4a-acceptance.md)) traces each
+obligation of the ADR to its test and adds tests for the receiver's own clock with skew in both
+directions, the whole path on memory and PostgreSQL with two connections, and the routes over
+HTTP, counting every change the emulator made; its PostgreSQL cases run only where a test database
+is configured (CI). It proves nothing about a host, a real `COMMIT` loss or a database restore,
+and the product still composes no executor.
 No route cancels, retries or resumes a run, and there is no real receiver; no action has
 been run and no host was contacted: the emulator proves nothing about a server, its clock or a
 restore.
