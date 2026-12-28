@@ -413,19 +413,29 @@ function clientRequest(
     : { idempotencyKey: key, sourceAttemptId: source };
 }
 
-/** The requester asks for the n-th run at `at`: the intent and the server's identifiers, nothing planned by the caller. */
+/** The run a rollback is asked for (the run of its path) and the attempt of it the rollback undoes. */
+interface M4aRollbackSource {
+  readonly run: string;
+  readonly attempt: string;
+}
+
+/**
+ * The requester asks for the n-th run at `at`: the intent and the server's identifiers, nothing planned by the caller. A
+ * rollback names the run it is asked for, as the route's path does, and the attempt of that run it undoes.
+ */
 async function requested(
   t: Suite,
   n: number,
   direction: M4aDirection = 'apply',
-  source: string | null = null,
+  source: M4aRollbackSource | null = null,
   at = T0,
 ) {
   const ids = m4aIds(n);
-  const { runPlan, plan } = m4aBoundPlan(n, direction, source);
+  const { runPlan, plan } = m4aBoundPlan(n, direction, source?.attempt ?? null);
   t.clock.time = at;
   const write = await t.store.requestRun({
-    request: clientRequest(n, source),
+    request: clientRequest(n, source?.attempt ?? null),
+    ...(source === null ? {} : { sourceRunId: source.run }),
     ids: m4aRunIdsOf(n),
     authority: m4aAuthorityFor('request', ids.key, REQUESTER_SESSION, REQUESTER),
   });
@@ -450,7 +460,7 @@ async function approved(
   t: Suite,
   n: number,
   direction: M4aDirection = 'apply',
-  source: string | null = null,
+  source: M4aRollbackSource | null = null,
 ) {
   const r = await requested(t, n, direction, source);
   t.clock.time = T0 + 2 * MIN;
@@ -637,10 +647,12 @@ export function runM4aOrchestrationContract(
         assert.equal(replay.run.id, ids.run);
         assert.equal(await t.runs.getRun(m4aRunIdsOf(0x99).runId), null);
         assert.deepEqual(await actions(t), ['m4a.run.requested']);
-        // The key with other content (a rollback) is refused.
+        // The key with other content (a rollback of the attempt of that very run, so that it passes the check of its
+        // source and reaches the key) is refused.
         await assert.rejects(
           t.store.requestRun({
-            request: { idempotencyKey: ids.key, sourceAttemptId: m4aTestId(77) },
+            request: { idempotencyKey: ids.key, sourceAttemptId: ids.attempt },
+            sourceRunId: ids.run,
             ids: m4aRunIdsOf(2),
             authority: m4aAuthorityFor('request', ids.key, REQUESTER_SESSION, REQUESTER),
           }),
@@ -1473,7 +1485,7 @@ export function runM4aOrchestrationContract(
       await withSuite(make, {}, async (t) => {
         // A rollback of an attempt that does not exist is refused, writing nothing.
         await assert.rejects(
-          requested(t, 18, 'rollback', m4aTestId(0x7777)),
+          requested(t, 18, 'rollback', { run: m4aIds(17).run, attempt: m4aTestId(0x7777) }),
           refusedWith('m4a_rollback_unavailable'),
         );
         assert.equal(await t.runs.getRun(m4aIds(18).run), null);
@@ -1483,7 +1495,7 @@ export function runM4aOrchestrationContract(
         await recorded(t, 19, claim, sendToken, terminal as unknown as JsonValue);
         t.clock.time = T0 + 5 * MIN;
         await t.store.settle({ claim, outcome: succeeded, sendToken });
-        const r = await requested(t, 20, 'rollback', source.attempt, T0 + 5 * MIN + 1);
+        const r = await requested(t, 20, 'rollback', source, T0 + 5 * MIN + 1);
         t.clock.time = T0 + 6 * MIN;
         const decided = await t.store.decide({
           runId: r.ids.run,
@@ -1508,6 +1520,66 @@ export function runM4aOrchestrationContract(
         assert.equal(cancelled.kind, 'cancelled');
         assert.equal(cancelled.run.state, 'cancelled');
         assert.equal(await t.store.getAttempt(r.ids.attempt), null);
+      });
+    });
+
+    it('undoes only the attempt of the run the rollback is asked for, on its first request and on a repeat', async () => {
+      await withSuite(make, {}, async (t) => {
+        // The source: a verified apply (run 0xa0); another run of the same person, still waiting (0xa1).
+        const { ids: source, claim, sendToken } = await sent(t, 0xa0);
+        const { terminal, succeeded } = await checkpointed(t, 0xa0, claim);
+        await recorded(t, 0xa0, claim, sendToken, terminal as unknown as JsonValue);
+        t.clock.time = T0 + 5 * MIN;
+        await t.store.settle({ claim, outcome: succeeded, sendToken });
+        const other = await requested(t, 0xa1, 'apply', null, T0 + 5 * MIN);
+        const n = 0xa2;
+        const key = m4aIds(n).key;
+        const ask = (sourceRunId: unknown): Promise<unknown> =>
+          t.store.requestRun({
+            request: { idempotencyKey: key, sourceAttemptId: source.attempt },
+            sourceRunId: sourceRunId as string,
+            ids: m4aRunIdsOf(n),
+            authority: m4aAuthorityFor('request', key, REQUESTER_SESSION, REQUESTER),
+          });
+        t.clock.time = T0 + 5 * MIN + 1;
+        const audit = await actions(t);
+        const planned = t.planner.planned();
+        // The attempt of one run, asked for through another run (an existing one, or one that does not exist): refused
+        // under the locks of the transaction, and nothing is planned or written.
+        for (const runId of [other.ids.run, m4aTestId(0x7778)]) {
+          await assert.rejects(ask(runId), (error: unknown) => {
+            assert.ok(error instanceof M4aRefusedError, String(error));
+            assert.equal(error.code, 'm4a_rollback_unavailable');
+            assert.deepEqual(error.details, { reason: 'source_not_succeeded' });
+            return true;
+          });
+        }
+        // No run at all, or not an ID: refused before anything is read.
+        await assert.rejects(ask(undefined), InvalidDataError);
+        await assert.rejects(ask('not-a-run'), InvalidDataError);
+        // A new run names no run to undo.
+        await assert.rejects(
+          t.store.requestRun({
+            request: { idempotencyKey: m4aIds(0xa3).key },
+            sourceRunId: source.run,
+            ids: m4aRunIdsOf(0xa3),
+            authority: m4aAuthorityFor('request', m4aIds(0xa3).key, REQUESTER_SESSION, REQUESTER),
+          }),
+          InvalidDataError,
+        );
+        assert.equal(t.planner.planned(), planned);
+        assert.equal(await t.runs.getRun(m4aIds(n).run), null);
+        assert.equal(await t.store.findRequest(key), null);
+        assert.deepEqual(await actions(t), audit);
+        // Through its own run it is the rollback; a repeat through another run is refused too, and replays nothing.
+        const first = (await ask(source.run)) as { readonly replayed: boolean };
+        assert.equal(first.replayed, false);
+        const recordedAudit = await actions(t);
+        await assert.rejects(ask(other.ids.run), refusedWith('m4a_rollback_unavailable'));
+        assert.deepEqual(await actions(t), recordedAudit);
+        const again = (await ask(source.run)) as { readonly replayed: boolean };
+        assert.equal(again.replayed, true);
+        assert.deepEqual(await actions(t), recordedAudit);
       });
     });
 
@@ -1678,7 +1750,7 @@ export function runM4aOrchestrationContract(
           t.clock.time = T0 + 5 * MIN;
           await t.store.settle({ claim, outcome: succeeded, sendToken });
           // The rollback of that create is another run on the same physical slot: its holder reads the look of the create.
-          const r = await requested(t, 45, 'rollback', source.attempt, T0 + 5 * MIN + 1);
+          const r = await requested(t, 45, 'rollback', source, T0 + 5 * MIN + 1);
           t.clock.time = T0 + 6 * MIN;
           await t.store.decide({
             runId: r.ids.run,
@@ -1705,7 +1777,7 @@ export function runM4aOrchestrationContract(
           t.clock.time = T0 + 5 * MIN;
           await t.store.settle({ claim, outcome: succeeded, sendToken });
           // Its rollback, reserved, sent and answered terminal, both steps checkpointed.
-          const r = await requested(t, 48, 'rollback', source.attempt, T0 + 5 * MIN + 1);
+          const r = await requested(t, 48, 'rollback', source, T0 + 5 * MIN + 1);
           t.clock.time = T0 + 6 * MIN;
           await t.store.decide({
             runId: r.ids.run,
@@ -2851,7 +2923,7 @@ async function lostRollback(t: Suite, s: number, n: number) {
   await recorded(t, s, claim, sendToken, terminal as unknown as JsonValue);
   t.clock.time = T0 + 5 * MIN;
   await t.store.settle({ claim, outcome: succeeded, sendToken });
-  const r = await requested(t, n, 'rollback', source.attempt, T0 + 5 * MIN + 1);
+  const r = await requested(t, n, 'rollback', source, T0 + 5 * MIN + 1);
   t.clock.time = T0 + 6 * MIN;
   await t.store.decide({
     runId: r.ids.run,

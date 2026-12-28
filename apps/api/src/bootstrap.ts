@@ -172,6 +172,16 @@ async function buildApp(
       bodyParser: false,
     },
   );
+  configureApp(app, config);
+  return app;
+}
+
+/**
+ * Wires every cross-cutting piece into an application made of the module (`AppModule.register`): the request id and
+ * the safe headers, the body parser, the console's files, the prefix, the error envelope and the contract's checks.
+ * Exported for a test that makes the module with providers of its own; `createApp` is the only product caller.
+ */
+export function configureApp(app: NestExpressApplication, config: AppConfig): void {
   app.disable('x-powered-by');
   // Behind a reverse proxy the address of the connection is the proxy's. Only the proxies named in the
   // configuration may say who the client is, or anyone could write any address into the audit chain.
@@ -218,5 +228,4 @@ async function buildApp(
     );
   }
   app.enableShutdownHooks();
-  return app;
 }

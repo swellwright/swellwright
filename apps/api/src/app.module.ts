@@ -57,6 +57,8 @@ import { enginePorts } from './engine/engine-ports.js';
 import { type EngineTuning, EngineRunner } from './engine/engine-runner.js';
 import { EngineRunsService } from './engine/engine-runs.service.js';
 import { PrismaRunStore } from './engine/prisma-run-store.js';
+import { M4aCommandController } from './m4a/m4a-command.controller.js';
+import { M4A_COMMANDS_DISABLED, type M4aCommandPort } from './m4a/m4a-http-commands.js';
 import { M4aReadController } from './m4a/m4a-read.controller.js';
 import { M4aReadModel } from './m4a/m4a-read-model.js';
 import {
@@ -69,6 +71,7 @@ import {
   ENGINE_CATALOGUE,
   ENGINE_PORTS,
   ENGINE_TUNING,
+  M4A_COMMANDS,
   M4A_EXECUTION,
   PASSWORD_HASHER,
   PLUGIN_NETWORK,
@@ -132,6 +135,11 @@ export interface EngineOptions {
    * disabled and no loop asks for M4a work.
    */
   readonly m4a?: M4aExecutionPort;
+  /**
+   * The port of the three M4a commands in a test (ADR 0057, PR 5b). Production composes none: the commands answer
+   * `m4a_disabled` through `M4A_COMMANDS_DISABLED`, whatever the configuration says.
+   */
+  readonly m4aCommands?: M4aCommandPort;
 }
 
 export interface AppOptions {
@@ -220,6 +228,7 @@ export class AppModule implements OnApplicationShutdown {
         PanelConsoleController,
         DashboardController,
         M4aReadController,
+        M4aCommandController,
       ],
       providers: [
         { provide: CONFIG, useValue: config },
@@ -306,6 +315,8 @@ export class AppModule implements OnApplicationShutdown {
             new M4aReadModel(db, clock),
           inject: [DATABASE, CLOCK],
         },
+        // The commands (PR 5b): disabled unless a test composes them, so nothing is written or read.
+        { provide: M4A_COMMANDS, useValue: options.engine?.m4aCommands ?? M4A_COMMANDS_DISABLED },
         EngineRunner,
         EngineRunsService,
         PluginRuntime,

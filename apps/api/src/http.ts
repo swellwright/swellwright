@@ -258,22 +258,70 @@ export class ApiExceptionFilter implements ExceptionFilter {
 }
 
 /**
+ * What the contract made of one request: the route whose shapes checked it and the values they gave, a deep copy, frozen
+ * once (`undefined` for a part the route does not declare). Nothing the handler or anybody else does to the request
+ * afterwards changes it.
+ */
+export interface ValidatedRequest {
+  readonly route: RouteDef;
+  readonly params: unknown;
+  readonly query: unknown;
+  readonly body: unknown;
+}
+
+/** Only the interceptor below adds to it, by the identity of the request object it checked. */
+const VALIDATED = new WeakMap<object, ValidatedRequest>();
+
+function deepFrozen<T>(value: T): T {
+  if (typeof value === 'object' && value !== null && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) {
+      deepFrozen(child);
+    }
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/** The values the contract gave for this very request object, or null when no contract checked it. */
+export function validatedRequestOf(req: object): ValidatedRequest | null {
+  return VALIDATED.get(req) ?? null;
+}
+
+/**
  * Validates the request body of a route against its contract before the handler runs (after the guards,
  * so an unauthenticated caller gets 401 and not a description of the schema). Path and query values are
- * checked too; Express exposes them read-only, so handlers read those raw until a route needs them typed.
+ * checked too; Express exposes them read-only, so handlers read those raw until a route needs them typed, or take
+ * them from `validatedRequestOf`.
  */
 @Injectable()
 export class ContractRequestInterceptor implements NestInterceptor {
   intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
     const route = Reflect.getMetadata(ROUTE_METADATA, context.getHandler()) as RouteDef | undefined;
     const shape = route?.request;
-    if (shape) {
+    if (route && shape) {
       const req = context.switchToHttp().getRequest<Request>();
+      let body: unknown;
       if (shape.body) {
-        req.body = shape.body.parse(req.body);
+        body = shape.body.parse(req.body);
+        req.body = body;
       }
-      shape.params?.parse(req.params);
-      shape.query?.parse(req.query);
+      const params: unknown = shape.params?.parse(req.params);
+      const query: unknown = shape.query?.parse(req.query);
+      let copy: ValidatedRequest | null = null;
+      try {
+        copy = Object.freeze({
+          route,
+          params: deepFrozen(structuredClone(params)),
+          query: deepFrozen(structuredClone(query)),
+          body: deepFrozen(structuredClone(body)),
+        });
+      } catch {
+        // A value the contract made that cannot be copied (none does today): nothing is kept, and a handler that needs
+        // the copy refuses the request.
+      }
+      if (copy !== null) {
+        VALIDATED.set(req, copy);
+      }
     }
     return next.handle();
   }

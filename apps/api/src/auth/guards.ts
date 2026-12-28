@@ -210,10 +210,7 @@ export function can(auth: AuthContext, permission: Permission): boolean {
     : hasPermission(auth.user.role, permission);
 }
 
-/**
- * What the authentication guard established of a principal, as it was when the guard set it on the request. Kept by the
- * identity of the context object the guard produced: a context built, copied or changed anywhere else has none.
- */
+/** What the authentication guard established of a principal, as it was when the guard set it on the request. */
 export interface GuardPrincipal {
   readonly via: AuthContext['via'];
   readonly stage: AuthContext['stage'];
@@ -222,30 +219,48 @@ export interface GuardPrincipal {
   readonly sessionEpoch: bigint | null;
 }
 
-/** Only `AuthGuard` below adds to it. */
-const AUTHENTICATED = new WeakMap<AuthContext, GuardPrincipal>();
-
-function authenticated(auth: AuthContext): AuthContext {
-  // Frozen: a holder of what `guardPrincipalOf` answers cannot change what the guard saw.
-  AUTHENTICATED.set(
-    auth,
-    Object.freeze({
-      via: auth.via,
-      stage: auth.stage,
-      sessionId: auth.sessionId,
-      userId: auth.user.id,
-      sessionEpoch: auth.sessionEpoch,
-    }),
-  );
-  return auth;
+/**
+ * What the authentication guard established of one request: the registered route it reached, its principal, and where
+ * it came from (the client address and the request ID as they were when the guard ran).
+ */
+export interface GuardedRequest {
+  readonly route: RouteDef;
+  readonly principal: GuardPrincipal;
+  readonly origin: { readonly ip: string | null; readonly requestId: string | null };
 }
 
 /**
- * The principal the authentication guard produced for this context on a request, or null if the guard did not produce
- * this object (for what needs more than the shape of a context: the authority of an M4a request, ADR 0057).
+ * Kept by the identity of the request object the guard ran on: a request built, copied or changed anywhere else has
+ * none, and a principal is never moved from one request to another. Only `AuthGuard` below adds to it.
  */
-export function guardPrincipalOf(auth: AuthContext): GuardPrincipal | null {
-  return AUTHENTICATED.get(auth) ?? null;
+const GUARDED = new WeakMap<object, GuardedRequest>();
+
+function authenticated(req: AuthedRequest, route: RouteDef, auth: AuthContext): void {
+  // Frozen: a holder of what `guardedRequestOf` answers cannot change what the guard saw.
+  const meta = requestMeta(req);
+  GUARDED.set(
+    req,
+    Object.freeze({
+      route,
+      principal: Object.freeze({
+        via: auth.via,
+        stage: auth.stage,
+        sessionId: auth.sessionId,
+        userId: auth.user.id,
+        sessionEpoch: auth.sessionEpoch,
+      }),
+      origin: Object.freeze({ ip: meta.ip ?? null, requestId: meta.requestId ?? null }),
+    }),
+  );
+  req.auth = auth;
+}
+
+/**
+ * The route and the principal the authentication guard produced for this very request object, or null when the guard
+ * did not authenticate it (for what needs more than the shape of a request: the authority of an M4a command, ADR 0057).
+ */
+export function guardedRequestOf(req: object): GuardedRequest | null {
+  return GUARDED.get(req) ?? null;
 }
 
 /** Resolves the session cookie and enforces the `auth` level the route declares in the contract. */
@@ -283,7 +298,7 @@ export class AuthGuard implements CanActivate {
         if (!auth) {
           throw new UnauthorizedException('Authentication required.');
         }
-        req.auth = authenticated(auth);
+        authenticated(req, route, auth);
         return true;
       }
     }
@@ -308,24 +323,47 @@ export class AuthGuard implements CanActivate {
     if (auth?.stage !== wanted) {
       throw new UnauthorizedException('Authentication required.');
     }
-    req.auth = authenticated(auth);
+    authenticated(req, route, auth);
     return true;
   }
 }
 
 /**
- * Enforces `stepUp` (ADR 0017): the session must have proved the second factor within the step-up window.
- * Runs after the permission guard, so someone who may not do this at all hears 403 `forbidden`, not a request
- * for a code. A cookie session only: the guard refuses anything without one.
+ * Whether the body of a request asks for what `stepUpWhen` names: an object whose own `field` is one of `values`. Read
+ * before the body is validated, from the parsed JSON the contract will check: a body that does not have that field with
+ * one of those values cannot become one that does (the contract keeps every value as it is), so it needs no code here
+ * and is then checked against the contract.
+ */
+export function asksForStepUp(when: NonNullable<RouteDef['stepUpWhen']>, body: unknown): boolean {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    return false;
+  }
+  if (!Object.hasOwn(body, when.field)) {
+    return false;
+  }
+  const value: unknown = (body as Record<string, unknown>)[when.field];
+  return typeof value === 'string' && (when.values as readonly string[]).includes(value);
+}
+
+/**
+ * Enforces `stepUp` (ADR 0017): the session must have proved the second factor within the step-up window, and
+ * `stepUpWhen`, the same for a request whose body asks for one of the named values. Runs after the permission guard
+ * (and its check of the role), so someone who may not do this at all hears 403 `forbidden`, not a request for a code.
+ * A cookie session only: the guard refuses anything without one.
  */
 @Injectable()
 export class StepUpGuard implements CanActivate {
   canActivate(context: ExecutionContext): boolean {
     const route = routeOf(context);
-    if (!route.stepUp) {
+    const req = context.switchToHttp().getRequest<AuthedRequest>();
+    const needed =
+      route.stepUp === true ||
+      (route.stepUpWhen !== undefined &&
+        asksForStepUp(route.stepUpWhen, (req as { body?: unknown }).body));
+    if (!needed) {
       return true;
     }
-    const auth = context.switchToHttp().getRequest<AuthedRequest>().auth;
+    const auth = req.auth;
     if (!auth) {
       throw new UnauthorizedException('Authentication required.');
     }
@@ -337,9 +375,18 @@ export class StepUpGuard implements CanActivate {
 }
 
 /**
+ * Whether the caller is the owner as `ownerOnly` asks (ADR 0057): a cookie session of a user whose role, read from the
+ * user row on this request, is `owner`. An API token never is, whatever it carries.
+ */
+export function isOwnerSession(auth: AuthContext): boolean {
+  return auth.via === 'session' && auth.user.role === 'owner';
+}
+
+/**
  * Enforces the `permission` a route declares (ADR 0015) against the role of the signed-in user, read from the
- * user row on this request, so a changed role or a disabled user takes effect at once. Runs after
- * `AuthGuard`. A refusal is recorded in the audit chain and answers 403.
+ * user row on this request, so a changed role or a disabled user takes effect at once, and then `ownerOnly` (only the
+ * owner, whatever the permission allows another role). Runs after `AuthGuard`. A refusal is recorded in the audit chain
+ * and answers 403.
  */
 @Injectable()
 export class PermissionGuard implements CanActivate {
@@ -349,7 +396,7 @@ export class PermissionGuard implements CanActivate {
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const route = routeOf(context);
-    if (!route.permission) {
+    if (!route.permission && !route.ownerOnly) {
       return true;
     }
     const req = context.switchToHttp().getRequest<AuthedRequest>();
@@ -358,7 +405,8 @@ export class PermissionGuard implements CanActivate {
       // A permission on a route nobody signed in can reach is a mistake in the contract: refuse, do not allow.
       throw new UnauthorizedException('Authentication required.');
     }
-    if (can(auth, route.permission)) {
+    const permitted = route.permission === undefined || can(auth, route.permission);
+    if (permitted && (!route.ownerOnly || isOwnerSession(auth))) {
       return true;
     }
     if (this.deniedEvents.hit(auth.user.id)) {
@@ -367,7 +415,12 @@ export class PermissionGuard implements CanActivate {
         outcome: 'denied',
         actor: { id: auth.user.id, name: auth.user.username },
         object: { type: 'route', id: route.operationId },
-        details: { permission: route.permission, via: auth.via },
+        details: {
+          ...(route.permission === undefined ? {} : { permission: route.permission }),
+          // The permission was there: only the owner may call the route.
+          ...(permitted ? { owner_only: true } : {}),
+          via: auth.via,
+        },
         meta: requestMeta(req),
       });
     }

@@ -421,14 +421,22 @@ function idsOf(n: number) {
   return { ids: m4aIds(M4A_SHARED_RUNS + n), runIds: m4aRunIdsOf(M4A_SHARED_RUNS + n) };
 }
 
-/** The n-th apply (or the rollback of `rollbackOf`), requested and approved by another owner; not claimed. */
-async function approvedRun(t: Stand, n: number, rollbackOf?: string) {
+/**
+ * The n-th apply (or the rollback of the attempt of the run `rollbackOf`, asked for through that run), requested and
+ * approved by another owner; not claimed.
+ */
+async function approvedRun(
+  t: Stand,
+  n: number,
+  rollbackOf?: { readonly run: string; readonly attempt: string },
+) {
   const { ids, runIds } = idsOf(n);
   const written = await t.store.requestRun({
     request:
       rollbackOf === undefined
         ? { idempotencyKey: ids.key }
-        : { idempotencyKey: ids.key, sourceAttemptId: rollbackOf },
+        : { idempotencyKey: ids.key, sourceAttemptId: rollbackOf.attempt },
+    ...(rollbackOf === undefined ? {} : { sourceRunId: rollbackOf.run }),
     ids: runIds,
     authority: m4aAuthorityFor('request', ids.key, REQUESTER_SESSION, REQUESTER),
   });
@@ -581,7 +589,7 @@ function suite(backend: Backend, skip: string | false): void {
         },
         takenAt: t.clock(),
       };
-      const { ids } = await approvedRun(t, 3, apply.ids.attempt);
+      const { ids } = await approvedRun(t, 3, apply.ids);
       const outcome = await apply.port.tryRunM4a(worker, lifeOf());
       assert.deepEqual(outcome, { kind: 'rolled_back', runId: ids.run });
       assert.deepEqual(apply.asked, { creates: 1, removes: 1, observes: 2 });
@@ -2208,7 +2216,7 @@ function suite(backend: Backend, skip: string | false): void {
             },
             takenAt: t.clock(),
           };
-          const rollback = await approvedRun(t, n + 1, source.attempt);
+          const rollback = await approvedRun(t, n + 1, source);
           t.emulator.planDeliveries({ delivery: 'held' });
           const sent = await port.tryRunM4a(worker, lifeOf());
           assert.equal(sent?.kind, 'awaiting_input');

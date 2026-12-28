@@ -33,3 +33,8 @@ export const ENGINE_TUNING = Symbol('ENGINE_TUNING');
  * composes one, so the build stays disabled and no loop asks for M4a work. Only a test puts one in.
  */
 export const M4A_EXECUTION = Symbol('M4A_EXECUTION');
+/**
+ * The port the three M4a commands are carried out through (`M4aCommandPort`, ADR 0057, PR 5b): in the product always the
+ * disabled one (`M4A_COMMANDS_DISABLED`), which answers `m4a_disabled` and reaches no store. Only a test puts another in.
+ */
+export const M4A_COMMANDS = Symbol('M4A_COMMANDS');

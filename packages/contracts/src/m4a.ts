@@ -6,8 +6,9 @@ import { DestinationRevisionSchema, FingerprintSchema } from './servers.js';
 // The contract of M4a: one reversible action on one disposable lab target (ADR 0057).
 //
 // What is decided here is only the shape of the data. The route registry has the two read routes of a run and its
-// events (`getM4aRun`, `listM4aRunEvents`, Delivery PR 5a); no route writes yet, and the policy, the steps and the store
-// live in their own packages. Three rules shape every schema:
+// events (`getM4aRun`, `listM4aRunEvents`, Delivery PR 5a) and the three commands (`createM4aRun`,
+// `requestM4aRollback`, `decideM4aRun`, PR 5b), which answer `m4a_disabled` in every build; the policy, the steps and
+// the store live in their own packages. Three rules shape every schema:
 //   - The caller never names a host, a path, a command, a credential, a payload or an executable. A request carries an
 //     idempotency key and, where a decision or a rollback needs one, the identity of what it refers to. The target is one
 //     configured disposable host that the server knows by an alias; the marker slot is fixed.
@@ -1547,8 +1548,8 @@ export const M4aEventPageSchema = z
 export type M4aEventPage = z.infer<typeof M4aEventPageSchema>;
 
 // ---------------------------------------------------------------------------------------------------------------
-// Errors. The envelope is the one of `ApiError`; the codes are listed here until the routes are registered, and the
-// API slice adds them to `ERROR_CODES` together with the routes.
+// Errors. The envelope is the one of `ApiError`; the codes are listed here and are part of `ERROR_CODES` since the
+// commands are registered (PR 5b), each with the one HTTP status it is answered with (`M4A_ERROR_STATUS`).
 
 export const M4A_ERROR_CODES = [
   // The build is `disabled`. Or the receiver is disarmed: `disarm_confirmed` is a lock the receiver acknowledged,
@@ -1597,6 +1598,33 @@ export const M4A_ERROR_MESSAGES = {
   m4a_rollback_unavailable: 'The rollback is not available.',
   m4a_resolution_refused: 'The resolution was refused.',
 } as const satisfies Record<M4aErrorCode, string>;
+
+/**
+ * The HTTP status each code is answered with: 400 for an action that does not exist, 409 for a refusal on the state of
+ * the run, its approval, its slot or its key, 503 for what the server cannot do now (a disabled build, a disarmed
+ * receiver, a reservation whose commit is unknown).
+ */
+export const M4A_ERROR_STATUS = {
+  m4a_disabled: 503,
+  m4a_disarmed: 503,
+  m4a_unsupported_action: 400,
+  m4a_approval_stale: 409,
+  m4a_decision_conflict: 409,
+  m4a_idempotency_mismatch: 409,
+  m4a_slot_blocked: 409,
+  m4a_guard_held: 409,
+  m4a_commit_unknown: 503,
+  m4a_admission_refused: 409,
+  m4a_rollback_unavailable: 409,
+  m4a_resolution_refused: 409,
+} as const satisfies Record<M4aErrorCode, 400 | 409 | 503>;
+
+/**
+ * The text of `write_unknown` (an error code of `ERROR_CODES`, not of M4a): a command whose commit is not known to have
+ * happened or not. It says nothing about a send, which no command makes.
+ */
+export const M4A_WRITE_UNKNOWN_MESSAGE =
+  'The request may or may not have been recorded. Repeat it with the same idempotency key, then read the run.';
 
 export const M4A_ERROR_REASON_LIST = [
   'build_disabled',
@@ -1667,8 +1695,10 @@ export const M4aErrorSchema = z
         ),
       requestId: z
         .string()
-        .regex(/^[A-Za-z0-9_-]{1,64}$/u)
-        .describe('Made by the server; also sent in the x-request-id response header.'),
+        .regex(/^[A-Za-z0-9._-]{1,64}$/u)
+        .describe(
+          'Made by the server, or the `x-request-id` of the request when it has this form; also sent in the x-request-id response header.',
+        ),
       details: M4aErrorDetailsSchema,
     }),
   })

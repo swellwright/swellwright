@@ -250,7 +250,8 @@ const sealOf = (grant: M4aAuthorityGrant): string =>
 
 /**
  * Seals what the API verified of a person's request into the authority the transactions take. The API calls it only
- * from the session it authenticated (`apps/api/src/m4a/m4a-authority.ts`); the transaction still checks the session row
+ * from the session it authenticated, for the one command of the one request that carries it
+ * (`apps/api/src/m4a/m4a-http-commands.ts`); the transaction still checks the session row
  * itself, inside its locks. Malformed grants are refused (`InvalidDataError`).
  */
 export function m4aIssueAuthority(given: M4aAuthorityGrant): M4aAuthority {
@@ -451,6 +452,12 @@ export interface M4aInstallationHold {
 /** A person's request for a run: the client's request, the identifiers the server chose, and the person's authority. */
 export interface M4aRunRequestInput {
   readonly request: CreateM4aRunRequest | RequestM4aRollbackRequest;
+  /**
+   * For a rollback, and only for one: the run the person asked to roll back (the run of `POST /runs/{id}/rollback`).
+   * The transaction checks, under its locks and before any replay or write, that the attempt the request undoes is the
+   * one this run asked for; otherwise it writes nothing (`m4a_rollback_unavailable`).
+   */
+  readonly sourceRunId?: string;
   readonly ids: M4aRunIds;
   /** Of the operation `request`, for the idempotency key of the request. */
   readonly authority: M4aAuthority;
@@ -1128,6 +1135,13 @@ export async function m4aRequestRun(
   const input = m4aSnapshot(given);
   const clientRequest = m4aClientRequest(input.request);
   checkIds(input.ids);
+  // Checked as a value: a caller outside the type system may pass anything.
+  const sourceRunId: unknown = input.sourceRunId;
+  if ('sourceAttemptId' in clientRequest) {
+    m4aAssertId(sourceRunId, 'The run the rollback undoes');
+  } else if (sourceRunId !== undefined) {
+    invalid('A request for a new run names no run to undo.');
+  }
   const key = clientRequest.idempotencyKey;
   const target = m4aSnapshot(await planner.slotOf(clientRequest));
   // Run, key, slot: the order of every M4a write, all of them before the session is read and the clock after it. Nobody
@@ -1136,6 +1150,14 @@ export async function m4aRequestRun(
   await u.lockKey(key);
   await u.lockSlot(target.targetEpoch, target.slot);
   const { actor, now } = await authorize(u, input.authority, 'request', key, 'recorded');
+  if ('sourceAttemptId' in clientRequest) {
+    // The attempt a rollback undoes is the one of the run it was asked for, before a replay and before any write: a
+    // request for one run never undoes the attempt of another. A request record never changes its run.
+    const of = await u.requestByAttempt(clientRequest.sourceAttemptId);
+    if (of === null || of.runId !== sourceRunId) {
+      throw new M4aRefusedError('m4a_rollback_unavailable', { reason: 'source_not_succeeded' });
+    }
+  }
   const replay = await m4aRequestReplay(u, clientRequest);
   if (replay !== null) {
     // A repeat is the same person's: another one's request with the same key is another request, refused.

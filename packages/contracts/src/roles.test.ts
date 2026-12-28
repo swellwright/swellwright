@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
+import type { z } from 'zod';
+
 import { buildOpenApi } from './openapi.js';
+import type { RouteDef } from './routes.js';
 import {
   AUDIT_ACTIONS,
   AuditDetailsSchema,
@@ -233,6 +236,50 @@ describe('step-up authentication on routes', () => {
       'updateSecret',
       'updateUser',
     ]);
+  });
+
+  it('is asked by the body only where a route says which field and values, on a session route, never with `stepUp`', () => {
+    const conditional = routes.filter((r) => 'stepUpWhen' in r);
+    assert.deepEqual(
+      conditional.map((r) => r.operationId),
+      ['decideM4aRun'],
+    );
+    for (const route of conditional) {
+      const def = route as RouteDef;
+      const when = def.stepUpWhen;
+      assert.ok(when);
+      assert.equal(def.auth, 'session', def.operationId);
+      assert.ok(!('stepUp' in def), `${def.operationId} declares both kinds of step-up`);
+      // Each value is a value of the discriminator of the body, as the contract parses it.
+      const body = def.request?.body;
+      assert.ok(body, `${def.operationId} has a body to read the field from`);
+      const options = (body as unknown as { options: readonly z.ZodObject[] }).options;
+      const seen = options.map((option) => {
+        const literal = option.shape[when.field] as z.ZodLiteral<string>;
+        return literal.value;
+      });
+      for (const value of when.values) {
+        assert.ok(seen.includes(value), `${def.operationId}: ${value}`);
+      }
+      assert.equal(new Set(when.values).size, when.values.length);
+    }
+    // The permission of the commands is not one that always needs a code: a rejection and a revocation need none.
+    assert.ok(!STEP_UP_PERMISSIONS.includes('runs:execute'));
+  });
+
+  it('keeps the owner-only routes to a cookie session and a permission of their own', () => {
+    const owners = routes.filter((r) => 'ownerOnly' in r).map((r) => r as RouteDef);
+    assert.deepEqual(
+      owners.map((r) => r.operationId),
+      ['createM4aRun', 'requestM4aRollback', 'decideM4aRun'],
+    );
+    for (const route of owners) {
+      assert.equal(route.ownerOnly, true);
+      assert.equal(route.auth, 'session', route.operationId);
+      assert.equal(route.permission, 'runs:execute', route.operationId);
+    }
+    // The operator holds the permission: the role is what keeps the commands with the owner.
+    assert.ok(hasPermission('operator', 'runs:execute'));
   });
 
   it('marks the operations in the OpenAPI description and names the error code', () => {
