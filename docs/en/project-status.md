@@ -2,7 +2,7 @@
 
 Pre-alpha, not a production release. Phases 1–3 are largely built, phase 4 has its engine
 core and protective slices but no workflow a person can start, and phases 5–10 have not
-begun. Status as of 2026-12-26, `main` at `c3657fb`. API description version: 0.34.0.
+begun. Status as of 2026-12-26, `main` at `c3657fb`. API description version: 0.35.0.
 Current code, contracts and accepted ADRs establish what is implemented; the design
 documents describe the target.
 
@@ -97,9 +97,12 @@ resolution of a lost attempt (slice 4c.2) releases a lost guard only on the emul
 refusal of exactly that attempt and an owner's fresh step-up; it needs a source that holds the
 installation through the commit, which the product does not have, so there it writes no evidence
 and resolves nothing (a look of the slot can still be recorded, which only refutes).
-There is no route, screen or real
-receiver, no action has been run and no host was contacted: the emulator proves nothing about
-a server, its clock or a restore.
+Two read routes exist (PR 5a, OpenAPI 0.35.0): `GET /runs/{id}` and `GET /runs/{id}/events`
+show an M4a run and its public events from committed records, in one read-only snapshot, to a
+session or token with `runs:read`; they ask no receiver and write nothing. No route starts,
+approves, revokes, cancels or rolls back a run, and there is no screen or real receiver; no
+action has been run and no host was contacted: the emulator proves nothing about a server, its
+clock or a restore.
 
 The M4 rollback criterion ("restores the pre-run snapshot") is read as
 [ADR 0054](../adr/0054-m4-policy-admission-and-recovery.md) defines it: restore only the

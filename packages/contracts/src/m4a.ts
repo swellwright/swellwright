@@ -5,8 +5,9 @@ import { DestinationRevisionSchema, FingerprintSchema } from './servers.js';
 
 // The contract of M4a: one reversible action on one disposable lab target (ADR 0057).
 //
-// What is decided here is only the shape of the data. There is no route yet (the route registry and the OpenAPI document
-// do not mention any of this until the API slice), no policy, no step and no store. Three rules shape every schema:
+// What is decided here is only the shape of the data. The route registry has the two read routes of a run and its
+// events (`getM4aRun`, `listM4aRunEvents`, Delivery PR 5a); no route writes yet, and the policy, the steps and the store
+// live in their own packages. Three rules shape every schema:
 //   - The caller never names a host, a path, a command, a credential, a payload or an executable. A request carries an
 //     idempotency key and, where a decision or a rollback needs one, the identity of what it refers to. The target is one
 //     configured disposable host that the server knows by an alias; the marker slot is fixed.

@@ -187,6 +187,33 @@ describe('what the product reaches of M4a', () => {
     );
   });
 
+  it('keeps the read side of the runs (PR 5a) to the contract, the database and the rule of a stale approval', async () => {
+    const { imports } = await productImports();
+    const READ_SIDE = ['m4a/m4a-read-model.js', 'm4a/m4a-read.controller.js'];
+    const allowed = new Map<string, readonly string[] | 'any'>([
+      ['@nestjs/common', 'any'],
+      ['@swellwright/contracts', 'any'],
+      ['@swellwright/db', 'any'],
+      // Of the engine only the pure rule of the reservation: no store, no orchestration, no writer, no receiver.
+      ['@swellwright/engine', ['m4aApprovalLapsed']],
+      ['../auth/context.js', ['requireDatabase']],
+      ['../contract-route.js', ['ContractRoute']],
+      ['./m4a-read-model.js', ['M4aReadModel']],
+    ]);
+    const found = imports.filter((entry) => READ_SIDE.includes(entry.file));
+    assert.deepEqual([...new Set(found.map((entry) => entry.file))].sort(), READ_SIDE);
+    for (const { file, names, specifier } of found) {
+      const allow = allowed.get(specifier);
+      assert.ok(allow !== undefined, `${file} imports ${specifier}`);
+      if (allow !== 'any') {
+        assert.ok(
+          names?.every((name) => allow.includes(name)) === true,
+          `${file} takes ${String(names)} of ${specifier}`,
+        );
+      }
+    }
+  });
+
   it('sees each way of reaching too far, and not a comment or an allowed import', () => {
     const of = (file: string, text: string) => violations(importsOf(file, text));
     for (const [file, text] of [

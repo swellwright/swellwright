@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Swellwright API",
-    "version": "0.34.0",
+    "version": "0.35.0",
     "description": "Deploy and operate Remnawave fleets. Unofficial community project.",
     "license": {
       "name": "AGPL-3.0-only",
@@ -66,6 +66,10 @@
     {
       "name": "baselines",
       "description": "Baseline checks of servers over SSH (ADR 0045): documents that say what a healthy server looks like, the closed catalogue of read-only observations they use, runs that compare a server with its baseline, the drift between two runs and the state of the fleet. Starting a run needs `servers:exec` and a fresh authenticator code; editing a baseline needs `servers:write` and one; reading needs `servers:read`. A run changes nothing on a server."
+    },
+    {
+      "name": "runs",
+      "description": "Runs of the workflow engine. For now only the read side of the one M4a action on a disposable lab target (ADR 0057): a run and its events, read from committed records. No route starts, approves, revokes, cancels or rolls back a run yet."
     },
     {
       "name": "dashboard",
@@ -8550,6 +8554,138 @@
           }
         ],
         "x-sw-permission": "servers:read"
+      }
+    },
+    "/runs/{id}": {
+      "get": {
+        "operationId": "getM4aRun",
+        "tags": [
+          "runs"
+        ],
+        "summary": "One run of the M4a lab action",
+        "responses": {
+          "200": {
+            "description": "The run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/M4aRunView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "description": "The run of the one reversible action on the disposable lab target (ADR 0057): its server-built plan with the `mode` it was planned for, the approval, the one attempt and its guard, at most 50 observations (oldest first; those that an outcome or a resolution rests on are always among them), the release of a lost guard, and the link between an apply and its rollback (the latest rollback requested). `dispatchedAt` is the committed claim of the send; an admission and an effective revocation carry their place in the receiver order. A revocation that is only asked for stays `pending` and the approval `approved`. An approval whose time ran out before a send became possible is `stale`, with the reasons. `latestEventSeq`, `reservedEventSeq` and `recordedEventSeq` are numbers of `GET /runs/{id}/events`. Read from one consistent snapshot of what the database committed, in a read-only transaction: no receiver is asked, no lock is taken and nothing is written, not even an audit entry. A run that is not an M4a run, an ID that is not known and an ID that is not in its lower-case form all answer the same 404. A stored record that does not match the contract answers 500 and shows nothing of it.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            }
+          }
+        ],
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-sw-permission": "runs:read"
+      }
+    },
+    "/runs/{id}/events": {
+      "get": {
+        "operationId": "listM4aRunEvents",
+        "tags": [
+          "runs"
+        ],
+        "summary": "The events of an M4a run, page by page",
+        "responses": {
+          "200": {
+            "description": "One page of events.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/M4aEventPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "description": "The public events of the run, oldest first, numbered from 1 without gaps: what the engine keeps for itself (claims, leases, steps, locks) is not shown and leaves no hole in the numbers. Poll with `after` set to the last number seen (0, the default, starts at the first); `limit` is 100 by default and 200 at most. A page past the end is empty and answers `nextAfter` equal to `after`. Each event carries only the facts its kind declares, from closed lists. Read from one consistent snapshot of what the database committed, in a read-only transaction: no receiver is asked, no lock is taken and nothing is written, not even an audit entry. A run that is not an M4a run, an ID that is not known and an ID that is not in its lower-case form all answer the same 404. A stored record that does not match the contract answers 500 and shows nothing of it.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "description": "Return events with a number above this one; 0 (the default) starts at the first.",
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "description": "Events per page, 100 by default.",
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          }
+        ],
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-sw-permission": "runs:read"
       }
     },
     "/panel/api-console/operations": {
@@ -24848,6 +24984,1873 @@
         ],
         "additionalProperties": false,
         "description": "The `details` of a `validation_failed` answer of the console: which field of the request is wrong, and how."
+      },
+      "M4aAction": {
+        "type": "string",
+        "enum": [
+          "lab.marker.create.v1",
+          "lab.marker.remove.v1"
+        ]
+      },
+      "M4aDirection": {
+        "type": "string",
+        "enum": [
+          "apply",
+          "rollback"
+        ]
+      },
+      "M4aMode": {
+        "type": "string",
+        "enum": [
+          "disabled",
+          "emulator"
+        ]
+      },
+      "M4aRunState": {
+        "type": "string",
+        "enum": [
+          "planned",
+          "awaiting_approval",
+          "queued",
+          "running",
+          "paused",
+          "awaiting_input",
+          "succeeded",
+          "failed",
+          "cancelled",
+          "rollback_requested",
+          "rolling_back",
+          "rolled_back",
+          "rollback_partial"
+        ]
+      },
+      "M4aActor": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 100
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "additionalProperties": false,
+        "description": "A person, as the audit log names them."
+      },
+      "M4aExclusion": {
+        "type": "string",
+        "enum": [
+          "receiver_ledger",
+          "tombstones",
+          "audit_history"
+        ],
+        "description": "What a rollback deliberately leaves behind: the receiver ledger, the tombstones of consumed attempts and the audit history are not debris."
+      },
+      "M4aExpectation": {
+        "type": "string",
+        "enum": [
+          "marker_absent",
+          "marker_owned_by_attempt"
+        ],
+        "description": "The preimage the action requires. `marker_absent`: a create needs the slot empty, and any entry blocks it. `marker_owned_by_attempt`: a remove needs the entry that the named create attempt made."
+      },
+      "M4aVerification": {
+        "type": "string",
+        "enum": [
+          "fresh_observation_marker_owned",
+          "fresh_observation_marker_absent"
+        ],
+        "description": "The check that closes the action: a fresh, separate, read-only observation."
+      },
+      "M4aBinding": {
+        "type": "object",
+        "properties": {
+          "envelopeVersion": {
+            "type": "number",
+            "const": 1
+          },
+          "envelopeHash": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "SHA-256 of the canonical admission envelope. A decision names it, so an approval holds for this envelope and no other."
+          },
+          "planHash": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The plan identity of ADR 0048."
+          },
+          "direction": {
+            "$ref": "#/components/schemas/M4aDirection"
+          },
+          "action": {
+            "$ref": "#/components/schemas/M4aAction"
+          },
+          "runId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "attemptId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "description": "Chosen before anything could be sent and never replaced: a lookup after an unknown outcome uses this one."
+          },
+          "rollbackOfAttemptId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a rollback, the exact successful create attempt that it undoes; null for an apply."
+          },
+          "targetEpoch": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647,
+            "description": "The installation epoch of the target that the receiver holds."
+          },
+          "admissionGeneration": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647,
+            "description": "The generation of the receiver admission authority. It is separate from the epoch: a re-arm after a restore starts a new one, and an admission bound to an older generation is refused."
+          },
+          "labSetRevision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647,
+            "description": "The revision of the authorized lab set that holds the exact target and its whole effect scope (P-016)."
+          },
+          "evidenceId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "description": "The mandatory evidence the plan was admitted on (the scoped preimage and the lab-set membership). A reference, never its content."
+          },
+          "evidenceExpiresAt": {
+            "type": "string",
+            "allOf": [
+              {
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              {
+                "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+              }
+            ],
+            "description": "When that evidence stops being enough; an admission must come strictly before it."
+          },
+          "hostPin": {
+            "type": "string",
+            "pattern": "^SHA256:[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$",
+            "description": "The pinned host key the plan was admitted against."
+          },
+          "accessRevision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "destinationRevision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "helperDigest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The digest of the reviewed, provisioned helper. M4a never delivers it; it only names which one the plan trusts."
+          },
+          "slot": {
+            "type": "string",
+            "const": "lab-marker"
+          },
+          "policyVersion": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "notBefore": {
+            "type": "string",
+            "allOf": [
+              {
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              {
+                "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+              }
+            ]
+          },
+          "notAfter": {
+            "type": "string",
+            "allOf": [
+              {
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              {
+                "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+              }
+            ]
+          }
+        },
+        "required": [
+          "envelopeVersion",
+          "envelopeHash",
+          "planHash",
+          "direction",
+          "action",
+          "runId",
+          "attemptId",
+          "rollbackOfAttemptId",
+          "targetEpoch",
+          "admissionGeneration",
+          "labSetRevision",
+          "evidenceId",
+          "evidenceExpiresAt",
+          "hostPin",
+          "accessRevision",
+          "destinationRevision",
+          "helperDigest",
+          "slot",
+          "policyVersion",
+          "notBefore",
+          "notAfter"
+        ],
+        "additionalProperties": false,
+        "description": "What a decision is bound to (ADR 0054, \"Action admission\"): identities, the revisions the plan was admitted against and the validity window. Nothing here is an address, a path or a secret."
+      },
+      "M4aPlan": {
+        "type": "object",
+        "properties": {
+          "workflowKey": {
+            "type": "string",
+            "enum": [
+              "lab.marker.apply.v1",
+              "lab.marker.rollback.v1"
+            ]
+          },
+          "workflowVersion": {
+            "type": "number",
+            "const": 1
+          },
+          "planHash": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/M4aDirection"
+          },
+          "action": {
+            "$ref": "#/components/schemas/M4aAction"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/M4aMode"
+          },
+          "risk": {
+            "type": "string",
+            "const": "high",
+            "description": "Both actions are high risk in M4a v1, in emulator mode too: each needs a separate interactive owner approval and a fresh step-up."
+          },
+          "targetAlias": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,31}$"
+          },
+          "expectation": {
+            "$ref": "#/components/schemas/M4aExpectation"
+          },
+          "verification": {
+            "$ref": "#/components/schemas/M4aVerification"
+          },
+          "inverse": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/M4aAction"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What undoes this action; null for the inverse itself, which has none."
+          },
+          "exclusions": {
+            "maxItems": 3,
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/M4aExclusion"
+            }
+          },
+          "approvalMaxAgeSeconds": {
+            "type": "number",
+            "const": 900
+          },
+          "binding": {
+            "$ref": "#/components/schemas/M4aBinding"
+          }
+        },
+        "required": [
+          "workflowKey",
+          "workflowVersion",
+          "planHash",
+          "direction",
+          "action",
+          "mode",
+          "risk",
+          "targetAlias",
+          "expectation",
+          "verification",
+          "inverse",
+          "exclusions",
+          "approvalMaxAgeSeconds",
+          "binding"
+        ],
+        "additionalProperties": false,
+        "description": "What the server will do and what a person approves: the target by alias, the action, the expected preimage, the verification, the inverse and the exclusions. Built on the server from a registered workflow; no client-supplied plan is ever executed."
+      },
+      "M4aStaleReason": {
+        "type": "string",
+        "enum": [
+          "plan_changed",
+          "envelope_changed",
+          "target_epoch_changed",
+          "admission_generation_changed",
+          "lab_set_changed",
+          "host_pin_changed",
+          "access_revision_changed",
+          "destination_revision_changed",
+          "helper_digest_changed",
+          "policy_version_changed",
+          "approval_age_exceeded",
+          "window_closed",
+          "evidence_expired"
+        ],
+        "description": "Why an approval can no longer be used. A stale or expired approval is never replayed against a new revision, attempt or action; a new request needs a new decision."
+      },
+      "M4aApprovalState": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "approved",
+          "rejected",
+          "revoked",
+          "stale"
+        ],
+        "description": "`pending`: waiting for a person. `approved`: granted and in force. `rejected`: refused by a person. `revoked`: a revocation took effect (a revocation that is only asked for leaves the state at `approved`). `stale`: it no longer matches the revisions or the time it was given for. Reserving it for an attempt is a separate fact (`reservedAt`), not a state."
+      },
+      "M4aRevocation": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "effective"
+            ]
+          },
+          "requestedAt": {
+            "type": "string",
+            "allOf": [
+              {
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              {
+                "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+              }
+            ]
+          },
+          "effectiveAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The receiver's clock when its authority acknowledged the revocation; null while pending. It is shown, and not compared with a time of the control plane."
+          },
+          "receiverSeq": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 2147483647
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The place of the revocation in the serialized order of the receiver authority, which is the order that decides between it and an admission; null while pending."
+          },
+          "recordedEventSeq": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The number of the run event in which the store recorded the revocation as effective; null while pending. It, and not a time, orders the revocation against the reservation."
+          }
+        },
+        "required": [
+          "state",
+          "requestedAt",
+          "effectiveAt",
+          "receiverSeq",
+          "recordedEventSeq"
+        ],
+        "additionalProperties": false,
+        "description": "A revocation. `pending` is only a request and is never reported as effective: an admission that comes first stays admitted."
+      },
+      "M4aApprovalView": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "state": {
+            "$ref": "#/components/schemas/M4aApprovalState"
+          },
+          "planHash": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "envelopeHash": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "requestedBy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/M4aActor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "requestedAt": {
+            "type": "string",
+            "allOf": [
+              {
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              {
+                "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+              }
+            ]
+          },
+          "decidedBy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/M4aActor"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null while pending."
+          },
+          "decidedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "selfApproval": {
+            "type": "boolean",
+            "description": "True when the person who decided is the one who asked: allowed for an interactive owner, and recorded."
+          },
+          "stepUp": {
+            "type": "boolean",
+            "description": "Whether a fresh step-up was verified for this decision."
+          },
+          "validUntil": {
+            "anyOf": [
+              {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The earliest of the decision plus 15 minutes, the end of the window and the expiry of the mandatory evidence. The receiver must admit the operation strictly before it."
+          },
+          "staleReasons": {
+            "maxItems": 13,
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/M4aStaleReason"
+            }
+          },
+          "reservedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When its attempt consumed it, once, before anything could be sent; null before that. The reservation is not evidence of use, and it does not end the approval: a reserved approval can still be revoked or go stale before admission."
+          },
+          "reservedEventSeq": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The number of the run event in which the store recorded the reservation; null exactly when `reservedAt` is. It, and not a time, orders the reservation against an effective revocation."
+          },
+          "revocation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/M4aRevocation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null unless a person asked to revoke it."
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "planHash",
+          "envelopeHash",
+          "requestedBy",
+          "requestedAt",
+          "decidedBy",
+          "decidedAt",
+          "selfApproval",
+          "stepUp",
+          "validUntil",
+          "staleReasons",
+          "reservedAt",
+          "reservedEventSeq",
+          "revocation"
+        ],
+        "additionalProperties": false
+      },
+      "M4aAttemptPhase": {
+        "type": "string",
+        "enum": [
+          "reserved",
+          "dispatched",
+          "resolved"
+        ],
+        "description": "`reserved`: the approval is used, and the intent and the guard are durable; nothing is known to have been sent. `dispatched`: a send was possible. `resolved`: the attempt has an outcome."
+      },
+      "M4aOutcome": {
+        "type": "string",
+        "enum": [
+          "succeeded",
+          "failed",
+          "lost",
+          "rolled_back",
+          "rollback_partial"
+        ],
+        "description": "The recorded outcome of an attempt, never rewritten. `succeeded`: the create is terminal, no late writer remains and a fresh observation verified ownership. `failed`: see `failure`. `lost`: send, admission, effect or writer termination is uncertain; the guard stays. `rolled_back`: the linked rollback completed and a fresh, independent observation confirmed it. `rollback_partial`: the inverse is terminal but cannot be verified; `unverified` lists what is open."
+      },
+      "M4aFailureKind": {
+        "type": "string",
+        "enum": [
+          "definite_rejection",
+          "terminal_accounted",
+          "cancelled_before_send"
+        ],
+        "description": "`definite_rejection`: refused before any possible effect. `terminal_accounted`: the writer ended and everything it did is accounted for. `cancelled_before_send`: a cancel took effect before any send was possible; the attempt record stays and the run is `cancelled`. After a send was possible a cancel is only a request."
+      },
+      "M4aUncertainty": {
+        "type": "string",
+        "enum": [
+          "send",
+          "admission",
+          "effect",
+          "writer_termination"
+        ],
+        "description": "What is not known about a `lost` attempt."
+      },
+      "M4aUnverified": {
+        "type": "string",
+        "enum": [
+          "slot_absent",
+          "unrelated_entries_unchanged",
+          "guard_retained"
+        ],
+        "description": "The postconditions and obligations that a `rollback_partial` leaves open. That a create can reappear is never one of them: a rollback that cannot show the writer has ended is `lost`."
+      },
+      "M4aGuard": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "held",
+              "released"
+            ]
+          },
+          "since": {
+            "type": "string",
+            "allOf": [
+              {
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              {
+                "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+              }
+            ]
+          },
+          "releasedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "state",
+          "since",
+          "releasedAt"
+        ],
+        "additionalProperties": false,
+        "description": "The guard of the physical slot. A lease, a wait, a cancel, an expiry or a restart never releases it while the outcome is unresolved."
+      },
+      "M4aAdmission": {
+        "type": "object",
+        "properties": {
+          "admittedAt": {
+            "type": "string",
+            "allOf": [
+              {
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              {
+                "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+              }
+            ],
+            "description": "The receiver's own clock when it admitted the operation. It is shown, and not compared with a time of the control plane: the receiver checked the window and the deadline on this clock, and only its record is evidence of that."
+          },
+          "receiverSeq": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647,
+            "description": "The place of the admission in the serialized order of the receiver authority, the same order that revocations are given in."
+          }
+        },
+        "required": [
+          "admittedAt",
+          "receiverSeq"
+        ],
+        "additionalProperties": false,
+        "description": "The receiver's record that it admitted the one bounded operation (ADR 0057, late dispatch), from its terminal answer for this attempt, envelope and effect. A send that was merely possible is not an admission, and a result that ran (a success, a rollback, a partial rollback) needs one."
+      },
+      "M4aAttemptView": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/M4aDirection"
+          },
+          "action": {
+            "$ref": "#/components/schemas/M4aAction"
+          },
+          "approvalId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "rollbackOfAttemptId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "phase": {
+            "$ref": "#/components/schemas/M4aAttemptPhase"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/M4aOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null until the attempt is resolved."
+          },
+          "failure": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/M4aFailureKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set exactly when the outcome is `failed`."
+          },
+          "uncertainty": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/M4aUncertainty"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set exactly when the outcome is `lost`."
+          },
+          "unverified": {
+            "maxItems": 3,
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/M4aUnverified"
+            },
+            "description": "Not empty exactly when the outcome is `rollback_partial`."
+          },
+          "verifiedByObservationId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The fresh observation that verified a `succeeded` or `rolled_back` outcome, or that showed no effect for a `terminal_accounted` failure."
+          },
+          "guard": {
+            "$ref": "#/components/schemas/M4aGuard"
+          },
+          "reservedAt": {
+            "type": "string",
+            "allOf": [
+              {
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              {
+                "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+              }
+            ]
+          },
+          "dispatchedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When a send first became possible; null if it never did."
+          },
+          "admission": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/M4aAdmission"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The receiver record of the admission, from its terminal answer for this attempt, envelope and effect: set for `succeeded`, `rolled_back` and `rollback_partial`, and null for a refused, cancelled, lost or unresolved attempt."
+          },
+          "resolvedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "direction",
+          "action",
+          "approvalId",
+          "rollbackOfAttemptId",
+          "phase",
+          "outcome",
+          "failure",
+          "uncertainty",
+          "unverified",
+          "verifiedByObservationId",
+          "guard",
+          "reservedAt",
+          "dispatchedAt",
+          "admission",
+          "resolvedAt"
+        ],
+        "additionalProperties": false,
+        "description": "The one attempt of a run (an approval is used once, for one attempt). Its outcome is recorded once and never overwritten; a later resolution is a separate, linked record."
+      },
+      "M4aObservationView": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "attemptId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The attempt it looked at; null for a look at the slot in general."
+          },
+          "purpose": {
+            "type": "string",
+            "enum": [
+              "verify_apply",
+              "verify_rollback",
+              "reconcile",
+              "inspect"
+            ]
+          },
+          "observedAt": {
+            "type": "string",
+            "allOf": [
+              {
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              {
+                "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+              }
+            ]
+          },
+          "targetAlias": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,31}$"
+          },
+          "targetEpoch": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "accessRevision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "destinationRevision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "slot": {
+            "type": "string",
+            "enum": [
+              "absent",
+              "present_owned",
+              "present_foreign",
+              "unknown"
+            ]
+          },
+          "ownerAttemptId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The attempt that made the entry; set exactly when the slot is `present_owned`."
+          },
+          "unrelatedEntries": {
+            "type": "string",
+            "enum": [
+              "unchanged",
+              "changed",
+              "unknown"
+            ]
+          },
+          "noLateWriter": {
+            "type": "string",
+            "enum": [
+              "proven",
+              "not_proven"
+            ]
+          },
+          "ledger": {
+            "type": "string",
+            "enum": [
+              "consistent",
+              "missing",
+              "restored",
+              "inconsistent",
+              "unreadable"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "attemptId",
+          "purpose",
+          "observedAt",
+          "targetAlias",
+          "targetEpoch",
+          "accessRevision",
+          "destinationRevision",
+          "slot",
+          "ownerAttemptId",
+          "unrelatedEntries",
+          "noLateWriter",
+          "ledger"
+        ],
+        "additionalProperties": false,
+        "description": "The result of a separate, read-only observation, made with currently authorized access. It carries findings from closed lists, never the text the receiver printed."
+      },
+      "M4aResolutionView": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "kind": {
+            "type": "string",
+            "const": "proven_no_effect"
+          },
+          "attemptId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "description": "The original `lost` attempt. Its outcome is not rewritten."
+          },
+          "evidenceId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "description": "The evidence record that the server holds and bound to the attempt. The client points at it; the client's own statement is never evidence."
+          },
+          "observationId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "description": "The fresh observation that the evidence rests on."
+          },
+          "resolvedBy": {
+            "$ref": "#/components/schemas/M4aActor"
+          },
+          "resolvedAt": {
+            "type": "string",
+            "allOf": [
+              {
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              {
+                "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+              }
+            ]
+          },
+          "stepUp": {
+            "type": "boolean",
+            "const": true,
+            "description": "An interactive owner with a fresh step-up."
+          },
+          "evidence": {
+            "type": "object",
+            "properties": {
+              "sender": {
+                "type": "string",
+                "const": "accounted"
+              },
+              "queuedDelivery": {
+                "type": "string",
+                "const": "accounted"
+              },
+              "receiver": {
+                "type": "string",
+                "const": "accounted"
+              },
+              "noEffect": {
+                "type": "string",
+                "const": "proven"
+              },
+              "noRemainingWriter": {
+                "type": "string",
+                "const": "proven"
+              },
+              "slotOwnership": {
+                "type": "string",
+                "const": "confirmed"
+              },
+              "slotRevision": {
+                "type": "string",
+                "const": "confirmed"
+              }
+            },
+            "required": [
+              "sender",
+              "queuedDelivery",
+              "receiver",
+              "noEffect",
+              "noRemainingWriter",
+              "slotOwnership",
+              "slotRevision"
+            ],
+            "additionalProperties": false,
+            "description": "Every item must hold for the record to exist. An absent marker alone is not enough: the sender, a queued delivery and the receiver must all be accounted for."
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "attemptId",
+          "evidenceId",
+          "observationId",
+          "resolvedBy",
+          "resolvedAt",
+          "stepUp",
+          "evidence"
+        ],
+        "additionalProperties": false,
+        "description": "A separate record that releases the guard of a lost attempt, appended with its evidence reference and a strict audit entry in one transaction. This decision sends nothing, and there is no other way to release a lost guard."
+      },
+      "M4aRunView": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/M4aDirection"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/M4aMode"
+          },
+          "state": {
+            "$ref": "#/components/schemas/M4aRunState"
+          },
+          "plan": {
+            "$ref": "#/components/schemas/M4aPlan"
+          },
+          "approval": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/M4aApprovalView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null until the approval is requested."
+          },
+          "attempt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/M4aAttemptView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null until the approval is reserved for it."
+          },
+          "observations": {
+            "maxItems": 50,
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/M4aObservationView"
+            },
+            "description": "Oldest first."
+          },
+          "resolution": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/M4aResolutionView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set only for a `lost` attempt whose guard was released by an owner on bound evidence."
+          },
+          "cancelRequestedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A cancel was asked for. It stays visible: it is a request, not evidence that anything stopped, and it never turns a `lost` attempt into `cancelled`."
+          },
+          "rollbackOfRunId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a rollback run, the successful run it undoes."
+          },
+          "rollbackRunId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For an apply run, the rollback run linked to it, if one was requested."
+          },
+          "requestedBy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/M4aActor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "allOf": [
+              {
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              {
+                "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+              }
+            ]
+          },
+          "finishedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "latestEventSeq": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "The last event number of the run: poll `events?after=` from the last one you saw."
+          }
+        },
+        "required": [
+          "id",
+          "direction",
+          "mode",
+          "state",
+          "plan",
+          "approval",
+          "attempt",
+          "observations",
+          "resolution",
+          "cancelRequestedAt",
+          "rollbackOfRunId",
+          "rollbackRunId",
+          "requestedBy",
+          "createdAt",
+          "finishedAt",
+          "latestEventSeq"
+        ],
+        "additionalProperties": false,
+        "description": "A run of the one M4a action. The retained guard is shown on the attempt even while the engine waits for a decision: `lost` is an outcome of an attempt, not a state of the run."
+      },
+      "M4aEvent": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "at": {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+                  }
+                ]
+              },
+              "type": {
+                "type": "string",
+                "const": "run.created"
+              },
+              "data": {
+                "type": "object",
+                "properties": {
+                  "risk": {
+                    "type": "string",
+                    "const": "high"
+                  }
+                },
+                "required": [
+                  "risk"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "seq",
+              "at",
+              "type",
+              "data"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "at": {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+                  }
+                ]
+              },
+              "type": {
+                "type": "string",
+                "const": "run.request_approval"
+              },
+              "data": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "seq",
+              "at",
+              "type",
+              "data"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "at": {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+                  }
+                ]
+              },
+              "type": {
+                "type": "string",
+                "const": "run.approve"
+              },
+              "data": {
+                "type": "object",
+                "properties": {
+                  "step_up": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "step_up"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "seq",
+              "at",
+              "type",
+              "data"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "at": {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+                  }
+                ]
+              },
+              "type": {
+                "type": "string",
+                "const": "run.reject"
+              },
+              "data": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "seq",
+              "at",
+              "type",
+              "data"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "at": {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+                  }
+                ]
+              },
+              "type": {
+                "type": "string",
+                "const": "run.cancel_requested"
+              },
+              "data": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "seq",
+              "at",
+              "type",
+              "data"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "at": {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+                  }
+                ]
+              },
+              "type": {
+                "type": "string",
+                "const": "m4a.approval.revocation"
+              },
+              "data": {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "enum": [
+                      "pending",
+                      "effective"
+                    ]
+                  }
+                },
+                "required": [
+                  "state"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "seq",
+              "at",
+              "type",
+              "data"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "at": {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+                  }
+                ]
+              },
+              "type": {
+                "type": "string",
+                "const": "m4a.attempt.reserved"
+              },
+              "data": {
+                "type": "object",
+                "properties": {
+                  "guard": {
+                    "type": "string",
+                    "const": "held"
+                  }
+                },
+                "required": [
+                  "guard"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "seq",
+              "at",
+              "type",
+              "data"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "at": {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+                  }
+                ]
+              },
+              "type": {
+                "type": "string",
+                "const": "m4a.attempt.dispatched"
+              },
+              "data": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "seq",
+              "at",
+              "type",
+              "data"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "at": {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+                  }
+                ]
+              },
+              "type": {
+                "type": "string",
+                "const": "m4a.attempt.resolved"
+              },
+              "data": {
+                "type": "object",
+                "properties": {
+                  "outcome": {
+                    "$ref": "#/components/schemas/M4aOutcome"
+                  },
+                  "uncertainty": {
+                    "$ref": "#/components/schemas/M4aUncertainty"
+                  },
+                  "failure": {
+                    "$ref": "#/components/schemas/M4aFailureKind"
+                  },
+                  "guard": {
+                    "type": "string",
+                    "enum": [
+                      "held",
+                      "released"
+                    ]
+                  },
+                  "run_state": {
+                    "$ref": "#/components/schemas/M4aRunState"
+                  }
+                },
+                "required": [
+                  "outcome",
+                  "guard",
+                  "run_state"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "seq",
+              "at",
+              "type",
+              "data"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "at": {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+                  }
+                ]
+              },
+              "type": {
+                "type": "string",
+                "const": "m4a.observation.recorded"
+              },
+              "data": {
+                "type": "object",
+                "properties": {
+                  "purpose": {
+                    "type": "string",
+                    "enum": [
+                      "verify_apply",
+                      "verify_rollback",
+                      "reconcile",
+                      "inspect"
+                    ]
+                  },
+                  "slot": {
+                    "type": "string",
+                    "enum": [
+                      "absent",
+                      "present_owned",
+                      "present_foreign",
+                      "unknown"
+                    ]
+                  },
+                  "no_late_writer": {
+                    "type": "string",
+                    "enum": [
+                      "proven",
+                      "not_proven"
+                    ]
+                  },
+                  "ledger": {
+                    "type": "string",
+                    "enum": [
+                      "consistent",
+                      "missing",
+                      "restored",
+                      "inconsistent",
+                      "unreadable"
+                    ]
+                  }
+                },
+                "required": [
+                  "purpose",
+                  "slot",
+                  "no_late_writer",
+                  "ledger"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "seq",
+              "at",
+              "type",
+              "data"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "at": {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "pattern": "^[^.]*(\\.\\d{1,3})?Z$"
+                  }
+                ]
+              },
+              "type": {
+                "type": "string",
+                "const": "m4a.resolution.recorded"
+              },
+              "data": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "proven_no_effect"
+                  },
+                  "guard": {
+                    "type": "string",
+                    "const": "released"
+                  },
+                  "run_state": {
+                    "type": "string",
+                    "const": "awaiting_input"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "guard",
+                  "run_state"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "seq",
+              "at",
+              "type",
+              "data"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "M4aEventPage": {
+        "type": "object",
+        "properties": {
+          "events": {
+            "maxItems": 200,
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/M4aEvent"
+            },
+            "description": "Oldest first, without gaps."
+          },
+          "nextAfter": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Pass this as `after` next time. It is the number of the last event returned, or the request's `after` when there was none."
+          },
+          "hasMore": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "events",
+          "nextAfter",
+          "hasMore"
+        ],
+        "additionalProperties": false
       }
     },
     "securitySchemes": {

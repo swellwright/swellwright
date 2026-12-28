@@ -235,8 +235,8 @@ unchanged history and a retained guard whenever the outcome is unknown.
 
 ## Delivery
 
-In order of dependency. Slices 1, 2 and 3 and the transactions of slice 4 (4a) exist (slices 2 to 4a are not wired
-into the product); the others are planned.
+In order of dependency. Slices 1 to 4 exist (2 to 4 are not wired into the product), and of slice 5 the two reads
+(PR 5a, below); the others are planned.
 
 | Slice | Work | Depends on |
 | --- | --- | --- |
@@ -637,6 +637,42 @@ Slice 4c.2 (2026-12-28; emulator only, no route, no UI, no migration, execution 
 - Not covered: a real disconnect at COMMIT (the PostgreSQL test simulates a client error between the request for the
   COMMIT and the end of the transaction), the uniqueness of the receiver authority across processes, and the HTTP
   binding of the authority (PR 5).
+
+The reads of slice 5 (PR 5a, 2026-12-28):
+
+- `GET /runs/{id}` and `GET /runs/{id}/events` are registered (OpenAPI 0.35.0), for any session or token that holds
+  `runs:read`; no write route and no M4a error code is registered yet (PR 5b). A read is one RepeatableRead
+  transaction, made read-only before its first statement, over the committed rows only
+  (`apps/api/src/m4a/m4a-read-model.ts`): not the run store, the orchestration, `readExecution` or the executor. It asks no receiver, takes
+  no advisory or resource lock of its own and writes nothing, not even an audit entry (the shared authentication and permission guards keep their own
+  bookkeeping). Every field is selected and mapped by name and the result is parsed with the contract's schema; a stored
+  record that does not fit answers 500 `internal_error` with the fixed text, and the server log names only the paths of
+  the contract that failed. An unknown run, a run of the engine that is not an M4a run and an ID that is not in its
+  lower-case form answer the same 404.
+- What the view adds to the schema's checks: a run that is `queued`, `running`, `paused`, `succeeded`,
+  `rollback_requested`, `rolling_back`, `rolled_back` or `rollback_partial` without a granted decision, or that still
+  waits for a decision that was recorded, is not shown (500). `dispatchedAt` is the committed claim of the send and
+  nothing else; an admission comes only from the outcome that recorded the receiver's terminal answer. A pending
+  revocation leaves the approval `approved` (or `stale`); only an effective one makes it `revoked`, and it releases no
+  guard. An approval that was not used by a claim and whose time ran out is `stale` with the reasons of the reservation
+  (`m4aApprovalLapsed`, the engine's one rule), judged at the API's clock when the read starts. At most 50 observations
+  are shown, oldest first: those that an outcome (its verifying look, or the newest look of the attempt before a partial
+  rollback) or a resolution rests on, and the newest of the others. `rollbackRunId` is the latest rollback requested, by
+  the order of their audit entries.
+- The public events are the eleven kinds of the contract; everything else in a run's timeline (claims, leases, steps,
+  locks, the end of a run) is the engine's own and leaves no gap: the events are numbered from 1 in stored order after
+  that filter and before `after` and the page, which reads `limit + 1` rows (`after` 0 and `limit` 100 by default, 200
+  at most; an empty page answers `nextAfter` equal to `after`). `latestEventSeq`, `reservedEventSeq` and
+  `recordedEventSeq` are on that scale, and each record's event must be of the kind the record wrote. The facts of an
+  event are copied by name from its kind's list: `run.created` shows only the risk of the run row (the writer stores the
+  workflow, the plan hash and the number of steps), `run.cancel_requested` shows nothing (the writer stores the number
+  of its audit entry).
+- Tested without a database: the projection against every example of the contract, the dense cursor over a history
+  with the engine's events, the transaction envelope and that nothing else is called, the error envelope over HTTP and
+  that the application serves the routes behind authentication. Over PostgreSQL (`m4a-reads.test.ts`, runs numbered from
+  `2 * M4A_SHARED_RUNS`): a run the executor finished on the emulator, a decision committed on another connection
+  between two statements of a read, sessions, a pending sign-in, tokens with and without the grant, a bad Bearer next to
+  a valid cookie, the one 404, and that reads change no row.
 
 Reused rather than rebuilt: `planRun` (creation and `queue` are separate steps there), the PostgreSQL run store with
 its lock, fence and events, and strict audit inside a caller's transaction. No new scheduler, queue or general policy
