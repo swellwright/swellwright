@@ -21,6 +21,7 @@ import type { M4aInstallationHold, M4aRunPlanner, M4aSessionRow } from '@swellwr
 import {
   M4A_SHARED_RUNS,
   m4aAuthorityFor,
+  m4aCommandBound,
   m4aIds,
   m4aRunIdsOf,
   m4aSessionRow,
@@ -124,6 +125,8 @@ const snapshotOf = (): M4aPlanningFacts => ({
 class StandOrchestration extends PrismaM4aOrchestrationStore {
   constructor(database: Database, planner: M4aRunPlanner, options: PrismaM4aOrchestrationOptions) {
     super(database, new AuditService(database), planner, options);
+    // Driven as the boundary of the commands drives it: an authority for no command is bound to the write's own.
+    return m4aCommandBound(this);
   }
 
   protected override async assertDurable(tx: Prisma.TransactionClient): Promise<void> {

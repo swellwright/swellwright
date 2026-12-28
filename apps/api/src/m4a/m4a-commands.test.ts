@@ -14,14 +14,18 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import {
   ApiErrorSchema,
   createM4aRunRoute,
+  createSecretRoute,
   decideM4aRunRoute,
+  loginRoute,
   M4A_ERROR_MESSAGES,
   M4A_FIXTURES,
   M4A_WRITE_UNKNOWN_MESSAGE,
   M4aErrorSchema,
   M4aRunViewSchema,
   requestM4aRollbackRoute,
+  unsealVaultRoute,
   type M4aRunView,
+  type RouteDef,
 } from '@swellwright/contracts';
 import type { User } from '@swellwright/db';
 import {
@@ -44,8 +48,13 @@ import type { TokenService } from '../auth/token.service.js';
 import { configureApp } from '../bootstrap.js';
 import { loadConfig } from '../config.js';
 import { ROUTE_METADATA } from '../contract-route.js';
-import { ContractRequestInterceptor } from '../http.js';
+import {
+  ContractRequestInterceptor,
+  KEEPS_VALIDATED_METADATA,
+  validatedRequestOf,
+} from '../http.js';
 import { M4aCommandFailure, m4aCommandAnswer, m4aCommitUnknownNote } from './m4a-command-errors.js';
+import { M4aCommandController } from './m4a-command.controller.js';
 import { m4aTestCommands } from './m4a-commands.test.support.js';
 import {
   executeCurrentM4aCommand,
@@ -462,6 +471,7 @@ describe('the command an M4a request carries', () => {
     operation: Parameters<typeof m4aIssueAuthority>[0]['operation'],
     subject: string,
     requestId: string,
+    command: { readonly request: unknown; readonly sourceRunId?: string },
   ) =>
     m4aIssueAuthority({
       sessionId: elevated.sessionId,
@@ -470,6 +480,7 @@ describe('the command an M4a request carries', () => {
       operation,
       subject,
       context: { ip: '127.0.0.1', requestId },
+      command,
     });
 
   it('is derived from the route, the session and the validated body, with the server’s IDs', async () => {
@@ -487,6 +498,7 @@ describe('the command an M4a request carries', () => {
         status: 201,
         operation: 'request',
         subject: R.rollback.idempotencyKey,
+        sourceRunId: RUN_A,
       },
       {
         path: `/runs/${RUN_A}/decisions`,
@@ -517,7 +529,9 @@ describe('the command an M4a request carries', () => {
         subject: RUN_B,
       },
     ] as const;
-    for (const [index, { path, body, status, operation, subject }] of cases.entries()) {
+    for (const [index, entry] of cases.entries()) {
+      const { path, body, status, operation, subject } = entry;
+      const sourceRunId = 'sourceRunId' in entry ? entry.sourceRunId : undefined;
       const requestId = `trace.case-${String(index)}`;
       const reply = await post(stand, path, body, {
         as: 'elevated',
@@ -527,8 +541,18 @@ describe('the command an M4a request carries', () => {
       M4aRunViewSchema.parse(reply.body);
       const command = stand.seen.at(-1);
       assert.ok(command !== undefined);
-      // Exactly the grant of this session for this operation and subject, with this request's ID and address.
-      assert.deepEqual(command.authority, sealedFor(operation, subject, requestId), path);
+      // Exactly the grant of this session for this operation and subject, with this request's ID and address, for exactly
+      // this command: its validated body, and for a rollback the run of its path.
+      const exact = { request: body, ...(sourceRunId === undefined ? {} : { sourceRunId }) };
+      assert.deepEqual(command.authority, sealedFor(operation, subject, requestId, exact), path);
+      assert.notEqual(command.authority.commandDigest, null, path);
+      // A rollback's authority is not the one of the same body without its run, and never one of another command.
+      if (sourceRunId !== undefined) {
+        assert.notDeepEqual(
+          command.authority,
+          sealedFor(operation, subject, requestId, { request: body }),
+        );
+      }
       assert.deepEqual(command.request, body);
     }
     const [create, rollback, approve, reject, revoke, resolve] = stand.seen;
@@ -558,6 +582,39 @@ describe('the command an M4a request carries', () => {
     // The answer is the view the read side gave for the run the port named.
     assert.deepEqual(stand.reads.slice(-4), [RUN_A, RUN_B, RUN_A, RUN_B]);
     stand.seen.length = 0;
+  });
+
+  it('refuses an ID of the path or the body that is not in its lower-case form with 400, before the port', async () => {
+    const upper = (value: string) => value.toUpperCase();
+    const before = stand.seen.length;
+    for (const [path, body] of [
+      [`/runs/${upper(RUN_A)}/decisions`, R.reject],
+      [`/runs/${upper(RUN_A)}/rollback`, R.rollback],
+      ['/runs/m4a', { idempotencyKey: upper(R.create.idempotencyKey) }],
+      [
+        `/runs/${RUN_A}/rollback`,
+        { ...R.rollback, sourceAttemptId: upper(R.rollback.sourceAttemptId) },
+      ],
+      [
+        `/runs/${RUN_A}/decisions`,
+        { ...R.approve, idempotencyKey: upper(R.approve.idempotencyKey) },
+      ],
+      [`/runs/${RUN_A}/decisions`, { ...R.revoke, approvalId: upper(R.revoke.approvalId) }],
+      [
+        `/runs/${RUN_A}/decisions`,
+        { ...R.resolveNoEffect, attemptId: upper(R.resolveNoEffect.attemptId) },
+      ],
+      [
+        `/runs/${RUN_A}/decisions`,
+        { ...R.resolveNoEffect, evidenceId: upper(R.resolveNoEffect.evidenceId) },
+      ],
+    ] as const) {
+      const reply = await post(stand, path, body, { as: 'elevated' });
+      assert.equal(reply.status, 400, `${path} ${JSON.stringify(body)}`);
+      assert.equal(codeOf(reply), 'validation_failed');
+    }
+    // Never folded and passed on, never read as "no such run".
+    assert.equal(stand.seen.length, before);
   });
 
   it('answers 200 for a repeat of a key, as the port says', async () => {
@@ -653,6 +710,8 @@ describe('what an M4a command answers when it does not succeed', () => {
       [new M4aRefusedError('m4a_rollback_unavailable', { reason: 'source_not_succeeded' }), 409],
       [new M4aRefusedError('m4a_approval_stale', { staleReasons: ['plan_changed'] }), 409],
       [new M4aRefusedError('m4a_unsupported_action'), 400],
+      // An owner's approval of their own request without the confirmation: told which field to send, nothing written.
+      [new M4aRefusedError('m4a_self_approval_unconfirmed'), 400],
       [new M4aRefusedError('m4a_disarmed', { reason: 'disarm_confirmed' }), 503],
     ] as const) {
       fail = () => error;
@@ -660,6 +719,7 @@ describe('what an M4a command answers when it does not succeed', () => {
       assert.equal(reply.status, status, error.code);
       const parsed = M4aErrorSchema.parse(reply.body);
       assert.equal(parsed.error.code, error.code);
+      assert.equal(parsed.error.message, M4A_ERROR_MESSAGES[error.code]);
       assert.deepEqual(parsed.error.details, error.details);
     }
     // A refusal whose details do not fit its code is not passed on as it is.
@@ -762,12 +822,26 @@ describe('what an M4a command answers when it does not succeed', () => {
  * `auth`) and the contract's interceptor for the handler of `route`, as Nest runs them for one request.
  */
 async function throughPipeline(
-  route: typeof createM4aRunRoute | typeof decideM4aRunRoute | typeof requestM4aRollbackRoute,
+  route: RouteDef,
   body: unknown,
   params: Record<string, string> = {},
+  options: {
+    /** The route the guard is told of, when it is not `route`. */
+    readonly guardRoute?: RouteDef;
+    /** Whether the handler asks for the frozen copy (`KeepsValidatedRequest`), as the commands' handlers do. */
+    readonly keeps?: boolean;
+  } = {},
 ): Promise<Request> {
-  const handler = (): void => undefined;
-  Reflect.defineMetadata(ROUTE_METADATA, route, handler);
+  const handlerOf = (of: RouteDef, keeps: boolean) => {
+    const handler = (): void => undefined;
+    Reflect.defineMetadata(ROUTE_METADATA, of, handler);
+    if (keeps) {
+      Reflect.defineMetadata(KEEPS_VALIDATED_METADATA, true, handler);
+    }
+    return handler;
+  };
+  const guarding = handlerOf(options.guardRoute ?? route, true);
+  const handler = handlerOf(route, options.keeps ?? true);
   const headers: Record<string, string> = { cookie: 'sw_session=synthetic' };
   const read = (name: string): string | undefined => headers[name.toLowerCase()];
   const res = { headersSent: false, writableEnded: false, locals: { requestId: 'trace.pipeline' } };
@@ -780,11 +854,13 @@ async function throughPipeline(
     query: {},
     res,
   } as unknown as Request;
-  const context = {
-    getHandler: () => handler,
-    getClass: () => Object,
-    switchToHttp: () => ({ getRequest: () => req }),
-  } as unknown as ExecutionContext;
+  const contextFor = (of: () => void) =>
+    ({
+      getHandler: () => of,
+      getClass: () => Object,
+      switchToHttp: () => ({ getRequest: () => req }),
+    }) as unknown as ExecutionContext;
+  const context = contextFor(handler);
   const person = ELEVATED;
   const sessions = {
     authenticate: () => Promise.resolve(contextOf(person)),
@@ -794,7 +870,7 @@ async function throughPipeline(
       sessions,
       {} as unknown as TokenService,
       DEFAULT_ATTEMPT_POLICY,
-    ).canActivate(context),
+    ).canActivate(contextFor(guarding)),
     true,
   );
   await lastValueFrom(
@@ -913,13 +989,129 @@ describe('the boundary of the M4a commands', () => {
     }
   });
 
-  it('refuses a run of the path that is not in its lower-case form, as the reads do', async () => {
+  it('carries a new pending revocation to the receiver once, and a replay of one never', async () => {
+    const advanced: string[] = [];
+    const answers: { replayed: boolean; effect: unknown }[] = [
+      { replayed: false, effect: null },
+      // The same request again while the revocation is still pending: a replay of what was recorded.
+      { replayed: true, effect: null },
+      { replayed: false, effect: { receiverSeq: 3 } },
+    ];
+    const carried = m4aTestCommands({
+      store: {
+        requestRun: () => Promise.reject(new Error('not in this test')),
+        decide: () => Promise.reject(new Error('not in this test')),
+        requestRevoke: () => {
+          const next = answers.shift();
+          assert.ok(next !== undefined);
+          return Promise.resolve({
+            replayed: next.replayed,
+            record: { effect: next.effect },
+          } as never);
+        },
+        resolve: () => Promise.reject(new Error('not in this test')),
+      },
+      advanceRevoke: (runId) => {
+        advanced.push(runId);
+        return Promise.resolve();
+      },
+    });
+    for (let i = 0; i < 3; i += 1) {
+      const req = await throughPipeline(decideM4aRunRoute, R.revoke, { id: RUN_A });
+      await executeCurrentM4aCommand(req, decideM4aRunRoute, carried, Date.now);
+    }
+    // Only the first: the replay asks nobody, and an effective one needs nobody.
+    assert.deepEqual(advanced, [RUN_A]);
+  });
+
+  it('takes a request only when the guard and the contract each checked it for the route of the handler', async () => {
     const seen: M4aHttpCommand[] = [];
-    const req = await throughPipeline(decideM4aRunRoute, R.reject, { id: RUN_A.toUpperCase() });
-    await assert.rejects(
-      executeCurrentM4aCommand(req, decideM4aRunRoute, port(seen), Date.now),
-      NotFoundError,
+    // The same request, checked by both for the route it is carried out as: the body and the path are valid for it.
+    const both = await throughPipeline(decideM4aRunRoute, R.reject, { id: RUN_A });
+    await executeCurrentM4aCommand(both, decideM4aRunRoute, port(seen), Date.now);
+    assert.equal(seen.length, 1);
+    // The guard checked it for another route, the contract for this one: refused, though the copy is a valid decision.
+    const guardedElsewhere = await throughPipeline(
+      decideM4aRunRoute,
+      R.reject,
+      { id: RUN_A },
+      {
+        guardRoute: createM4aRunRoute,
+      },
     );
-    assert.deepEqual(seen, []);
+    await assert.rejects(
+      executeCurrentM4aCommand(guardedElsewhere, decideM4aRunRoute, port(seen), Date.now),
+      InternalServerErrorException,
+    );
+    // The contract checked it with a definition that only looks like the route (the same shapes, another identity),
+    // the guard for the route itself: refused, though the copy parses as a decision of that route.
+    const lookalike: RouteDef = { ...decideM4aRunRoute };
+    const validatedElsewhere = await throughPipeline(
+      lookalike,
+      R.reject,
+      { id: RUN_A },
+      {
+        guardRoute: decideM4aRunRoute,
+      },
+    );
+    assert.equal(validatedRequestOf(validatedElsewhere)?.route, lookalike);
+    await assert.rejects(
+      executeCurrentM4aCommand(validatedElsewhere, decideM4aRunRoute, port(seen), Date.now),
+      InternalServerErrorException,
+    );
+    // A handler that asks for no copy has none to carry out.
+    const kept = await throughPipeline(
+      decideM4aRunRoute,
+      R.reject,
+      { id: RUN_A },
+      { keeps: false },
+    );
+    assert.equal(validatedRequestOf(kept), null);
+    await assert.rejects(
+      executeCurrentM4aCommand(kept, decideM4aRunRoute, port(seen), Date.now),
+      InternalServerErrorException,
+    );
+    assert.equal(seen.length, 1);
+  });
+
+  it('keeps a frozen copy only for the handlers of the commands: never a password, a passphrase or a secret', async () => {
+    const SECRET = 'hunter2-synthetic';
+    const validated = async (route: RouteDef, body: unknown, keeps: boolean) => {
+      const handler = (): void => undefined;
+      Reflect.defineMetadata(ROUTE_METADATA, route, handler);
+      if (keeps) {
+        Reflect.defineMetadata(KEEPS_VALIDATED_METADATA, true, handler);
+      }
+      const req = { body, params: {}, query: {} } as unknown as Request;
+      const context = {
+        getHandler: () => handler,
+        getClass: () => Object,
+        switchToHttp: () => ({ getRequest: () => req }),
+      } as unknown as ExecutionContext;
+      await lastValueFrom(
+        new ContractRequestInterceptor().intercept(context, { handle: () => of(null) }),
+      );
+      return validatedRequestOf(req);
+    };
+    for (const [route, body] of [
+      [loginRoute, { username: 'owner', password: SECRET }],
+      [unsealVaultRoute, { passphrase: SECRET }],
+      [createSecretRoute, { name: 'synthetic-secret', type: 'ssh_password', value: SECRET }],
+    ] as const) {
+      // Checked by the contract, and nothing of it kept.
+      assert.equal(await validated(route, body, false), null, route.operationId);
+    }
+    // The mark is what keeps a copy, and the three handlers of the commands carry it.
+    assert.deepEqual((await validated(createM4aRunRoute, R.create, true))?.body, R.create);
+    for (const name of ['create', 'rollback', 'decide'] as const) {
+      assert.equal(
+        Reflect.getMetadata(
+          KEEPS_VALIDATED_METADATA,
+          Object.getOwnPropertyDescriptor(M4aCommandController.prototype, name)?.value as object,
+        ),
+        true,
+        name,
+      );
+    }
   });
 });

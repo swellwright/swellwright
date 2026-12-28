@@ -824,7 +824,7 @@ const notIn = (column: string, values: readonly string[]): string =>
   `((${column})::text <> ALL ((ARRAY[${values.map((value) => `'${value}'::character varying`).join(', ')}])::text[]))`;
 /**
  * The closed lists a kept refusal is checked against (the confirmation of no effect of a failed outcome). They are the
- * contract's `M4A_RECEIVER_REFUSAL_CAUSES`, `M4A_STALE_REASONS`, `M4A_POLICY_CHECKS`, `M4A_ERROR_CODES` and
+ * contract's `M4A_RECEIVER_REFUSAL_CAUSES`, `M4A_STALE_REASONS`, `M4A_POLICY_CHECKS`, `M4A_KEPT_ERROR_CODES` and
  * `M4A_ERROR_REASON_LIST`, copied because this package depends on no other; a test of the API keeps them equal.
  */
 export const M4A_CONFIRMATION_CAUSES = [

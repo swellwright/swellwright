@@ -11,6 +11,7 @@ import {
   FenceLostError,
   InvalidDataError,
   M4aCommitUnknownError,
+  M4aRefusedError,
   MemoryEngineDatabase,
   MemoryM4aOrchestrationStore,
   MemoryRunStore,
@@ -20,7 +21,13 @@ import {
   type M4aStoreHooks,
   type NewM4aOutcome,
 } from '@swellwright/engine';
-import { m4aAuthorityFor, m4aIds, m4aRunIdsOf, m4aSessionRow } from '@swellwright/engine/testing';
+import {
+  m4aAuthorityFor,
+  m4aCommandBound,
+  m4aIds,
+  m4aRunIdsOf,
+  m4aSessionRow,
+} from '@swellwright/engine/testing';
 import {
   DISABLED_M4A_RECEIVER,
   M4A_STEP_KEYS,
@@ -137,9 +144,9 @@ function stand(options: { readonly read?: ReadPatch } = {}) {
       return value;
     },
   };
-  const store = new MemoryM4aOrchestrationStore(database, m4aRunPlanner(CONFIG, evidence), {
-    hooks,
-  });
+  const store = m4aCommandBound(
+    new MemoryM4aOrchestrationStore(database, m4aRunPlanner(CONFIG, evidence), { hooks }),
+  );
   const runs = new MemoryRunStore(database);
   database.sessions.set(OWNER_SESSION, m4aSessionRow(OWNER_SESSION, OWNER));
   database.sessions.set(REQUESTER_SESSION, m4aSessionRow(REQUESTER_SESSION, REQUESTER));
@@ -522,7 +529,7 @@ describe('the facts an M4a step sends on', () => {
         },
         authority: m4aAuthorityFor('approve', ids.run, OWNER_SESSION, OWNER),
       }),
-      InvalidDataError,
+      (error) => error instanceof M4aRefusedError && error.code === 'm4a_self_approval_unconfirmed',
     );
     assert.equal(await refused.store.getDecision(ids.run), null);
     // With it, the approval is a confirmed self-approval, and the step sends on it.

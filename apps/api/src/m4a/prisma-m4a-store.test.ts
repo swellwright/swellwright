@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import {
-  M4A_ERROR_CODES,
+  M4A_KEPT_ERROR_CODES,
   M4A_ERROR_REASON_LIST,
   M4A_POLICY_CHECKS,
   M4A_RECEIVER_REFUSAL_CAUSES,
@@ -183,7 +183,7 @@ it('checks a kept refusal against the closed lists of the contract', () => {
   assert.deepEqual([...M4A_CONFIRMATION_CAUSES], [...M4A_RECEIVER_REFUSAL_CAUSES]);
   assert.deepEqual([...M4A_CONFIRMATION_STALE_REASONS], [...M4A_STALE_REASONS]);
   assert.deepEqual([...M4A_CONFIRMATION_CHECKS], [...M4A_POLICY_CHECKS]);
-  assert.deepEqual([...M4A_CONFIRMATION_CODES], [...M4A_ERROR_CODES]);
+  assert.deepEqual([...M4A_CONFIRMATION_CODES], [...M4A_KEPT_ERROR_CODES]);
   assert.deepEqual([...M4A_CONFIRMATION_REASONS], [...M4A_ERROR_REASON_LIST]);
 });
 

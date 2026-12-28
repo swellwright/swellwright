@@ -754,7 +754,15 @@ export function runM4aStoreContract(
             stepUp: true,
             now: T0 + MIN,
           });
-        await assert.rejects(decide(undefined), InvalidDataError);
+        // A refusal of the contract that names what is missing (400 over HTTP), not a malformed write (500); none written.
+        for (const confirm of [undefined, false]) {
+          await assert.rejects(decide(confirm), (error: unknown) => {
+            assert.ok(error instanceof M4aRefusedError, String(error));
+            assert.equal(error.code, 'm4a_self_approval_unconfirmed');
+            return true;
+          });
+        }
+        assert.equal(await t.store.getDecision(ids.run), null);
         const write = await decide(true);
         assert.equal(write.record.selfApproval, true);
       });
@@ -1236,6 +1244,24 @@ export function runM4aStoreContract(
           }),
           refusedWith('m4a_resolution_refused', 'attempt_not_lost'),
         );
+      });
+    });
+
+    it('refuses to revoke the approval of a run still awaiting it as a wrong state, and an unknown approval as none', async () => {
+      await withStore(make, {}, async (t) => {
+        const { ids } = await requested(t, 2);
+        const revoke = (approvalId: string, key: number) =>
+          t.store.requestRevocation({
+            runId: ids.run,
+            request: { decision: 'revoke', idempotencyKey: m4aTestId(key), approvalId },
+            actor: OWNER,
+            now: T0 + MIN,
+          });
+        // Its own approval, not granted yet: 409 over HTTP, never "no such approval".
+        await assert.rejects(revoke(ids.approval, 0x3b1), StateConflictError);
+        // An approval that is not the run's at all is still none.
+        await assert.rejects(revoke(m4aTestId(0x3b9), 0x3b2), NotFoundError);
+        assert.equal(await t.store.getRevocation(ids.approval), null);
       });
     });
 

@@ -16,6 +16,7 @@ import {
 } from '@swellwright/contracts';
 import type { Database, Prisma } from '@swellwright/db';
 import type { M4aInstallationHold, M4aRunPlanner } from '@swellwright/engine';
+import { m4aIssueAuthority } from '@swellwright/engine/m4a-authority-issuer';
 import { M4A_SHARED_RUNS, m4aIds } from '@swellwright/engine/testing';
 import { m4aRunPlanner, type M4aPlanningFacts } from '@swellwright/steps';
 import { M4A_EMULATOR_DEFAULTS, createM4aEmulator } from '@swellwright/steps/emulator';
@@ -335,6 +336,14 @@ describe('the M4a rollback command over PostgreSQL, after a run that succeeded',
     });
     assert.equal(approved.status, 200, JSON.stringify(approved.body));
     t.emulator.clock.advance(SEC);
+    // The send takes a second of the control plane's clock (one clock for the application, the store and the
+    // emulator), so the look after it is a new one: the executor takes as the effect only a look later than the send,
+    // and with a clock that stood still it would answer `lost` (`verification_unavailable`).
+    t.emulator.planDeliveries({
+      pauseAfterAdmission: (emulator) => {
+        emulator.clock.advance(SEC);
+      },
+    });
     // Carried out against the emulator as the worker does: the only approved run of this instance.
     const outcome = await t.execution.tryRunM4a(
       { workerId: 'm4a-commands-pg', leaseMs: 10 * MIN },
@@ -631,7 +640,225 @@ describe('the M4a commands over PostgreSQL', { skip }, () => {
       assert.deepEqual(await counts(database), replayed);
     },
   );
+
+  it('refuses an unconfirmed self-approval and the revocation of an approval not granted yet, writing nothing', async () => {
+    const database = instance.isolated.database;
+    const run = await created(owner, 40);
+    await stepUpAgain(instance, owner, ownerSecret);
+    const before = await counts(database);
+    // The owner's own request, approved without the confirmation or with it false: 400, told which field to send.
+    for (const [key, confirm] of [
+      [41, undefined],
+      [42, false],
+    ] as const) {
+      const reply = await owner.post(`/runs/${run.id}/decisions`, {
+        decision: 'approve',
+        idempotencyKey: keyOf(key),
+        planHash: run.plan.planHash,
+        envelopeHash: run.plan.binding.envelopeHash,
+        ...(confirm === undefined ? {} : { confirmSelfApproval: confirm }),
+      });
+      assert.equal(reply.status, 400, JSON.stringify(reply.body));
+      const { error } = M4aErrorSchema.parse(reply.body);
+      assert.equal(error.code, 'm4a_self_approval_unconfirmed');
+      assert.match(error.message, /confirmSelfApproval/u);
+    }
+    assert.deepEqual(await counts(database), before);
+    // The run's own approval, not granted yet: a state that cannot be revoked (409), not an approval it does not have.
+    const approvalId = run.approval?.id;
+    assert.ok(approvalId !== undefined);
+    const early = await owner.post(`/runs/${run.id}/decisions`, {
+      decision: 'revoke',
+      idempotencyKey: keyOf(43),
+      approvalId,
+    });
+    assert.equal(early.status, 409, JSON.stringify(early.body));
+    assert.equal(errorCode(early), 'conflict');
+    // An approval that is not the run's at all is still none (404).
+    const unknown = await owner.post(`/runs/${run.id}/decisions`, {
+      decision: 'revoke',
+      idempotencyKey: keyOf(44),
+      approvalId: '0193f5a0-7b3c-7000-8000-0000000035fe',
+    });
+    assert.equal(unknown.status, 404, JSON.stringify(unknown.body));
+    assert.equal(errorCode(unknown), 'not_found');
+    assert.deepEqual(await counts(database), before);
+    const shown = M4aRunViewSchema.parse((await owner.get(`/runs/${run.id}`)).body);
+    assert.equal(shown.state, 'awaiting_approval');
+    assert.equal(shown.approval?.revocation ?? null, null);
+  });
+
+  it('replays a pending revocation without asking the receiver again, even once the receiver answers', async () => {
+    assert.ok(booted !== undefined);
+    const { t } = booted;
+    const database = instance.isolated.database;
+    const run = await created(owner, 45);
+    await stepUpAgain(instance, owner, ownerSecret);
+    const approved = await owner.post(`/runs/${run.id}/decisions`, {
+      decision: 'approve',
+      idempotencyKey: keyOf(46),
+      planHash: run.plan.planHash,
+      envelopeHash: run.plan.binding.envelopeHash,
+      confirmSelfApproval: true,
+    });
+    assert.equal(approved.status, 200, JSON.stringify(approved.body));
+    const approvalId = M4aRunViewSchema.parse(approved.body).approval?.id;
+    assert.ok(approvalId !== undefined);
+    // The receiver cannot be reached for the first pass: the revocation is recorded, and stays pending.
+    t.emulator.planRevocations('transport_error');
+    const revoke = { decision: 'revoke', idempotencyKey: keyOf(47), approvalId };
+    const first = await owner.post(`/runs/${run.id}/decisions`, revoke);
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(M4aRunViewSchema.parse(first.body).approval?.revocation?.state, 'pending');
+    // The receiver answers again (the planned fault is used up); the same request is a replay of what was recorded,
+    // not a way to drive the receiver: nobody is asked, and nothing is written, not an event, not an audit entry.
+    const asked = t.emulator.revocationsAsked();
+    const written = await counts(database);
+    const again = await owner.post(`/runs/${run.id}/decisions`, revoke);
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    assert.equal(M4aRunViewSchema.parse(again.body).approval?.revocation?.state, 'pending');
+    assert.equal(t.emulator.revocationsAsked(), asked);
+    assert.deepEqual(await counts(database), written);
+    assert.equal(await database.client.m4aRevocationEffect.count({ where: { runId: run.id } }), 0);
+  });
 });
+
+describe(
+  'the M4a resolution of a lost attempt over PostgreSQL, through the command',
+  { skip },
+  () => {
+    // An instance of its own: the lost attempt holds the slot until it is resolved, which no other test may meet.
+    let booted: Booted | undefined;
+    before(async () => {
+      booted = await bootCommands();
+    });
+    after(async () => {
+      await shutCommands(booted);
+    });
+
+    it('refuses before evidence writing nothing, then releases the guard on prepared evidence and replays', async () => {
+      assert.ok(booted !== undefined);
+      const { instance, t, ownerSecret, ownerId } = booted;
+      const database = instance.isolated.database;
+      // A sign-in of its own, so that the session the evidence is gathered under is exactly this client's.
+      const known = new Set(
+        (
+          await database.client.session.findMany({
+            where: { userId: ownerId },
+            select: { id: true },
+          })
+        ).map((row) => row.id),
+      );
+      const owner = await signInAs(instance, 'owner', ownerSecret);
+      const [session, ...more] = (
+        await database.client.session.findMany({
+          where: { userId: ownerId },
+          select: { id: true, credentialEpoch: true },
+        })
+      ).filter((row) => !known.has(row.id));
+      assert.ok(session !== undefined);
+      assert.deepEqual(more, []);
+
+      const run = await createdBy(booted, owner, 50);
+      await stepUpAgain(instance, owner, ownerSecret);
+      const approved = await owner.post(`/runs/${run.id}/decisions`, {
+        decision: 'approve',
+        idempotencyKey: keyOf(51),
+        planHash: run.plan.planHash,
+        envelopeHash: run.plan.binding.envelopeHash,
+        confirmSelfApproval: true,
+      });
+      assert.equal(approved.status, 200, JSON.stringify(approved.body));
+      const approvalId = M4aRunViewSchema.parse(approved.body).approval?.id;
+      assert.ok(approvalId !== undefined);
+      t.emulator.clock.advance(SEC);
+      // The send is held by the receiver and its answer never comes: the attempt is lost, and its guard is held.
+      t.emulator.planDeliveries({ delivery: 'held' });
+      assert.deepEqual(
+        await t.execution.tryRunM4a(
+          { workerId: 'm4a-commands-pg', leaseMs: 10 * MIN },
+          { signal: new AbortController().signal, call: (work) => work() },
+        ),
+        { kind: 'awaiting_input', runId: run.id, reason: 'm4a_attempt_lost' },
+      );
+      const attemptId = run.plan.binding.attemptId;
+      const held = async () => {
+        const attempt = await t.store.getAttempt(attemptId);
+        assert.ok(attempt !== null);
+        assert.equal(attempt.outcome?.outcome, 'lost');
+        return attempt;
+      };
+      assert.equal((await held()).release, null);
+      const [queued] = t.emulator.pending();
+      assert.ok(queued !== undefined);
+
+      // Before any evidence: refused under the locks, and nothing is written.
+      await stepUpAgain(instance, owner, ownerSecret);
+      const before = await counts(database);
+      const early = await owner.post(`/runs/${run.id}/decisions`, {
+        decision: 'resolve_no_effect',
+        idempotencyKey: keyOf(52),
+        attemptId,
+        evidenceId: '0193f5a0-7b3c-7000-8000-0000000035fd',
+      });
+      assert.equal(early.status, 409, JSON.stringify(early.body));
+      const refusal = M4aErrorSchema.parse(early.body).error;
+      assert.equal(refusal.code, 'm4a_resolution_refused');
+      assert.deepEqual(refusal.details, { reason: 'evidence_insufficient', attemptId });
+      assert.deepEqual(await counts(database), before);
+      assert.equal((await held()).resolution, null);
+      assert.equal((await held()).release, null);
+
+      // The approval is revoked and the held send arrives after it: the receiver refuses it for good and records that.
+      const revoked = await owner.post(`/runs/${run.id}/decisions`, {
+        decision: 'revoke',
+        idempotencyKey: keyOf(53),
+        approvalId,
+      });
+      assert.equal(revoked.status, 200, JSON.stringify(revoked.body));
+      assert.equal(M4aRunViewSchema.parse(revoked.body).approval?.revocation?.state, 'effective');
+      assert.equal(t.emulator.deliver(queued.id)?.kind, 'refused');
+      assert.equal(t.emulator.mutations().total, 0);
+      t.emulator.clock.advance(SEC);
+      // The evidence is gathered outside the command (the POST only names it), under this client's session.
+      const prepared = await t.execution.prepareNoEffect(
+        run.id,
+        m4aIssueAuthority({
+          sessionId: session.id,
+          userId: ownerId,
+          sessionEpoch: session.credentialEpoch.toString(),
+          operation: 'resolve',
+          subject: run.id,
+          context: null,
+        }),
+      );
+      assert.ok(prepared.kind === 'prepared', JSON.stringify(prepared));
+      assert.equal(prepared.attemptId, attemptId);
+      assert.equal((await held()).release, null);
+
+      // The resolution: the guard is released, the attempt stays lost, the run waits for its owner.
+      await stepUpAgain(instance, owner, ownerSecret);
+      const resolve = {
+        decision: 'resolve_no_effect',
+        idempotencyKey: keyOf(54),
+        attemptId,
+        evidenceId: prepared.evidenceId,
+      };
+      const resolved = await owner.post(`/runs/${run.id}/decisions`, resolve);
+      assert.equal(resolved.status, 200, JSON.stringify(resolved.body));
+      const attempt = await held();
+      assert.equal(attempt.resolution?.kind, 'proven_no_effect');
+      assert.notEqual(attempt.release, null);
+      assert.equal(M4aRunViewSchema.parse(resolved.body).state, 'awaiting_input');
+      // The same resolution again: the recorded one, and nothing more is written, not even an audit entry.
+      const written = await counts(database);
+      const again = await owner.post(`/runs/${run.id}/decisions`, resolve);
+      assert.equal(again.status, 200, JSON.stringify(again.body));
+      assert.deepEqual(await counts(database), written);
+      assert.deepEqual((await held()).release, attempt.release);
+    });
+  },
+);
 
 describe('the M4a commands in the product, over PostgreSQL', { skip }, () => {
   let instance: Instance;

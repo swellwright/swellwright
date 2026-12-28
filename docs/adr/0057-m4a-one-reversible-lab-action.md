@@ -723,12 +723,22 @@ The commands of slice 5 (PR 5b, 2026-12-28):
   issuer; the general helper of slice 4a, `m4aAuthorityOf`, is removed). The authentication guard records, by the
   identity of the request object, the registered route it reached, a frozen principal and the request's address and
   ID as they were then (`guardedRequestOf`); the contract's interceptor records a frozen deep copy of the values it
-  validated (`validatedRequestOf`). The boundary takes the route its handler is bound to, refuses (500) a request the
+  validated (`validatedRequestOf`), only for a handler that asks for it (`KeepsValidatedRequest`: the three commands,
+  so that no password, passphrase, secret or token of another route is copied). The boundary checks the route of the
+  guard and the route of the copy separately against its handler's. The boundary takes the route its handler is bound to, refuses (500) a request the
   guard did not authenticate, a copy of one, a request of another route, one it carried out before and one whose
   answer has begun or ended (the context of a request is closed after its one use), derives the operation and the
   subject itself (the key of a request, the run of the path of a decision), parses the frozen copy again (a failure
   there is the server's, 500), makes the three IDs of a new run itself (UUIDv7), seals the authority with the address
-  and the ID the guard saw and hands the command to the port. A change to the request afterwards is not what is
+  and the ID the guard saw and the digest of exactly that command (`m4aCommandDigest`: the operation, the subject, the
+  validated body and, for a rollback, the run of its path), and hands the command to the port. Each write of a command
+  (`requestRun`, `decide`, `requestRevoke`, `resolve`) recomputes the digest from its own input and refuses any other
+  authority (`authority_mismatch`), before the session is read; a cancel, the owner's read of a lost attempt and the
+  gathering of evidence take an authority for no command. Nothing makes an authority single-use: a copy keeps its seal,
+  and bound to one exact command it can only ask for that command again, which is idempotent by its key and checked
+  again under the store's locks, the session, its epoch, the role and the step-up included. Every identifier a command
+  names (the run of its path, the key, the source attempt, the approval, the attempt and the evidence) is a lower-case
+  UUID by the contract (400 `validation_failed` otherwise, never folded); the reads keep their 404. A change to the request afterwards is not what is
   carried out or sealed. The idempotency is the key of the body over the existing tables; `x-request-id` binds nothing, and an
   incoming one with a dot is accepted, as `M4aErrorSchema` now does too.
 - The rollback names the run of its path: `requestRun` takes `sourceRunId` (required for a rollback, refused for a new
@@ -739,9 +749,13 @@ The commands of slice 5 (PR 5b, 2026-12-28):
 - Where a port is composed (the tests), a command calls `requestRun`, `decide`, `requestRevoke` or `resolve` with that
   authority, the store checks the session, the user, its epoch, the owner role and the step-up again under its locks, a
   repeat included, and the answer is the view of the run read afterwards from committed records by the read side (201
-  for a new run, 200 for a repeat or a decision; the view of the rollback run for a rollback). A revocation the store
-  recorded as pending is carried to the receiver at most once by the test composition, and the answer shows what was
-  committed afterwards, never that it took effect on its own; no POST prepares evidence of no effect.
+  for a new run, 200 for a repeat or a decision; the view of the rollback run for a rollback). A new revocation the store
+  recorded as pending is carried to the receiver at most once by the test composition, and never on a replay (even a
+  replay of one still pending); the answer shows what was committed afterwards, never that it took effect on its own; no
+  POST prepares evidence of no effect. An owner's approval of their own request without `confirmSelfApproval: true` is
+  400 `m4a_self_approval_unconfirmed` (a code only a command answers with: it is not in `M4A_KEPT_ERROR_CODES`, the
+  list the database checks for a kept refusal, so no migration changes); a revocation of the run's own approval before it
+  was granted is 409 `conflict`, and of an approval that is not the run's 404.
 - Errors are closed, through an exception filter of the commands' controller: a refusal of the store is its code with
   the text of the catalogue, its details checked against `M4aErrorSchema` and its status (`M4A_ERROR_STATUS`; a refusal
   whose details do not fit is 500); a commit that may or may not have happened (`M4aCommitUnknownError`) is 503
@@ -751,22 +765,30 @@ The commands of slice 5 (PR 5b, 2026-12-28):
   `forbidden`, 403 `step_up_required`); an unknown run is 404 and a run in another state 409 `conflict`, both with fixed
   text; a body or path that does not fit is 400 `validation_failed` whose issues name only paths and kinds. Anything else
   is 500 `internal_error`, logged as `M4aCommandFailure` with the class and the Prisma code only. The global filter is
-  not changed.
+  not changed; an audit note that cannot be recorded (`AuditService.note`) now logs only the action and the class and
+  Prisma code of the failure (`errorKind`), never the driver's message.
 - Tested without a database (`m4a-commands.test.ts`, the product's module with synthetic sessions, audit and reads):
   the disabled answer for every command and that it reads nothing and tells nothing about a run; no session, a pending
   sign-in, a token, another origin, the operator and the observer, the step-up of exactly two decisions after the role
   and before the body, extra fields (target, plan, actor, step-up and others) refused by the contract, the command and
   the authority each request carries (equal to the issuer's seal for that session, operation, subject, request ID and
   address), 201 and 200, two requests of one session with one request ID at the same time, the error answers, and the
-  boundary on request objects (a copy, another route, a second call, a change after validation, an address or ID
-  changed after the guard, an answer that has begun). Over PostgreSQL (`m4a-commands-pg.test.ts`, keys numbered from
+  boundary on request objects (a copy, another route, the route of the guard and the route of the copy each alone, a
+  handler that keeps no copy, a second call, a change after validation, an address or ID changed after the guard, an
+  answer that has begun), upper-case identifiers in the path and the body, and the authority bound to each command. Over PostgreSQL (`m4a-commands-pg.test.ts`, keys numbered from
   `3 * M4A_SHARED_RUNS`; not run on the developer's Windows host): a run approved over HTTP and carried out against
   the emulator, then its rollback through another run and through no run (refused, nothing written), through its own
   run (201) and again (200, nothing written), and that repeat through another run (refused), in an instance of its
   own; a request and its repeat with one record and one audit entry, the key of another owner, two requests of one key
   at once, an approval with a fresh code, a rejection, a revocation, a role change, a moved credential epoch and the end
   of a step-up while a decision waits for the lock of its run (a repeat included), the end of exactly one session while
-  a repeat of a request waits for the lock of its key, and the product's disabled answer with no row written.
+  a repeat of a request waits for the lock of its key, an unconfirmed self-approval and the revocation of an approval not
+  granted yet (nothing written), a pending revocation replayed once the receiver answers again (nobody asked, nothing
+  written), the resolution of a lost held send in an instance of its own (refused before evidence with nothing written,
+  evidence gathered outside the POST, the guard released with the attempt still `lost`, a replay with no audit entry),
+  and the product's disabled answer with no row written. The rollback case moves the one shared clock during the send,
+  as the executor's tests do: a look is taken as the effect only when it is later than the send, so a clock that stands
+  still makes the attempt `lost` (`verification_unavailable`), which fails closed.
 - Not covered: a real disconnect at COMMIT of a command; the uniqueness of the receiver authority across processes; the
   UI (slice 6).
 

@@ -27,6 +27,7 @@ export {
 export {
   m4aAuthorityFor,
   m4aBoundPlan,
+  m4aCommandBound,
   m4aRunIdsOf,
   m4aRunPlanOf,
   M4A_TEST_INSTALLATION,

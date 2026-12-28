@@ -104,6 +104,7 @@ import {
   M4aDecisionRequestSchema,
   M4aEventPageSchema,
   M4aEventsQuerySchema,
+  M4aCommandRunIdParamsSchema,
   M4aRunIdParamsSchema,
   M4aRunViewSchema,
   RequestM4aRollbackRequestSchema,
@@ -2347,7 +2348,7 @@ export const listM4aRunEventsRoute = defineRoute({
 // ---- The runs of M4a, commands (ADR 0057, Delivery PR 5b) ----
 
 const M4A_COMMAND_NOTES =
-  'Only the owner may call it, with a signed-in cookie session (an API token never can), and `runs:execute` alone is not enough. The checks come in this order: the origin, the session, the permission, the owner role, the step-up where one is needed, then the body and the path against the contract; a request that fails one of them reaches no store. **In this build no execution is composed: every request that passes them answers 503 `m4a_disabled` (`details.reason: build_disabled`), writes nothing, reads no run, and says nothing about whether one exists.** What follows is what a command does where an execution is composed (the emulator of the receiver on a test stand; no host is ever contacted). The command is derived on the server from this route, the session and the validated body, never from a field of the client: the server chooses every identifier, plans the run itself and checks the session again under the locks of the run, the key and the slot, a repeat included (a live session of an active owner of the same credential epoch, and a fresh step-up where one is needed). A repeat of the idempotency key with the same content by the same person returns what it recorded and writes nothing; a key used with other content, or by another person, is 409 `m4a_idempotency_mismatch`. Errors: 400 `validation_failed` (`details.issues` names only the paths and the kinds of the problems), 401, 403 `forbidden` or `step_up_required`, 404 for an unknown run, 409 with an M4a code (`M4aError`, its text from the catalogue and its closed details; `m4a_guard_held` names the attempt that holds the slot) or `conflict` when the run is not in a state that allows the command, 503 `m4a_disabled`, and 503 `write_unknown` when the commit is not known to have happened: nothing about a send follows from it; repeat the request with the same key, then read the run. A failure inside the server is 500 `internal_error`, and neither the answer nor the server log carries what the database said.';
+  'Only the owner may call it, with a signed-in cookie session (an API token never can), and `runs:execute` alone is not enough. The checks come in this order: the origin, the session, the permission, the owner role, the step-up where one is needed, then the body and the path against the contract; a request that fails one of them reaches no store. **In this build no execution is composed: every request that passes them answers 503 `m4a_disabled` (`details.reason: build_disabled`), writes nothing, reads no run, and says nothing about whether one exists.** What follows is what a command does where an execution is composed (the emulator of the receiver on a test stand; no host is ever contacted). The command is derived on the server from this route, the session and the validated body, never from a field of the client: the server chooses every identifier, plans the run itself and checks the session again under the locks of the run, the key and the slot, a repeat included (a live session of an active owner of the same credential epoch, and a fresh step-up where one is needed). The authority of the session is sealed for exactly that command (its body, and for a rollback the run of its path): it can stand for nothing else. A repeat of the idempotency key with the same content by the same person returns what it recorded, writes nothing and asks the receiver nothing; a key used with other content, or by another person, is 409 `m4a_idempotency_mismatch`. Every identifier of the path and the body is a UUID in its lower-case form: another spelling is 400 `validation_failed`, never folded. Errors: 400 `validation_failed` (`details.issues` names only the paths and the kinds of the problems), 400 `m4a_self_approval_unconfirmed` for an approval by the owner of their own request without `confirmSelfApproval: true` (nothing is written), 401, 403 `forbidden` or `step_up_required`, 404 for an unknown run, 409 with an M4a code (`M4aError`, its text from the catalogue and its closed details; `m4a_guard_held` names the attempt that holds the slot) or `conflict` when the run is not in a state that allows the command (a revocation of an approval not granted yet among them), 503 `m4a_disabled`, and 503 `write_unknown` when the commit is not known to have happened: nothing about a send follows from it; repeat the request with the same key, then read the run. A failure inside the server is 500 `internal_error`, and neither the answer nor the server log carries what the database said.';
 
 export const createM4aRunRoute = defineRoute({
   operationId: 'createM4aRun',
@@ -2379,7 +2380,7 @@ export const requestM4aRollbackRoute = defineRoute({
   auth: 'session',
   permission: 'runs:execute',
   ownerOnly: true,
-  request: { params: M4aRunIdParamsSchema, body: RequestM4aRollbackRequestSchema },
+  request: { params: M4aCommandRunIdParamsSchema, body: RequestM4aRollbackRequestSchema },
   responses: {
     200: {
       description: 'The rollback run this key asked for before, as it is now.',
@@ -2398,12 +2399,12 @@ export const decideM4aRunRoute = defineRoute({
   path: '/runs/{id}/decisions',
   tags: ['runs'],
   summary: 'Approve, reject or revoke an M4a run, or resolve its lost attempt',
-  description: `\`approve\` names the plan hash and the envelope hash it saw (\`confirmSelfApproval\` when the owner approves their own request) and moves the run on; \`reject\` ends it; \`revoke\` asks to revoke the approval, which stays \`pending\` until the receiver orders it (the answer never says it took effect on its own: the view shows what was recorded); \`resolve_no_effect\` releases the guard of the run's \`lost\` attempt on evidence the server already holds (\`evidenceId\`), and the attempt stays \`lost\`. \`approve\` and \`resolve_no_effect\` need a fresh step-up (\`x-sw-step-up-when\`), \`reject\` and \`revoke\` do not. The answer is the view of the run. ${M4A_COMMAND_NOTES}`,
+  description: `\`approve\` names the plan hash and the envelope hash it saw (\`confirmSelfApproval\` when the owner approves their own request) and moves the run on; \`reject\` ends it; \`revoke\` asks to revoke the granted approval, which stays \`pending\` until the receiver orders it (the answer never says it took effect on its own: the view shows what was recorded; a repeat of the same revocation replays it and is not passed to the receiver again); \`resolve_no_effect\` releases the guard of the run's \`lost\` attempt on evidence the server already holds (\`evidenceId\`), and the attempt stays \`lost\`. \`approve\` and \`resolve_no_effect\` need a fresh step-up (\`x-sw-step-up-when\`), \`reject\` and \`revoke\` do not. The answer is the view of the run. ${M4A_COMMAND_NOTES}`,
   auth: 'session',
   permission: 'runs:execute',
   ownerOnly: true,
   stepUpWhen: { field: 'decision', values: ['approve', 'resolve_no_effect'] },
-  request: { params: M4aRunIdParamsSchema, body: M4aDecisionRequestSchema },
+  request: { params: M4aCommandRunIdParamsSchema, body: M4aDecisionRequestSchema },
   responses: { 200: { description: 'The run after the decision.', schema: M4aRunViewSchema } },
 });
 

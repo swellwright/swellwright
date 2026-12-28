@@ -676,7 +676,8 @@ export async function recordDecision(
     }
     const self = sameActor(run.requestedBy, input.actor);
     if (self && request.confirmSelfApproval !== true) {
-      invalid('Approving one’s own request is a deliberate choice: confirm it.');
+      // A refusal of the contract, not a malformed write: the owner is told to confirm it (400), and nothing is written.
+      throw new M4aRefusedError('m4a_self_approval_unconfirmed');
     }
     if (now >= notAfter) {
       stale.push('window_closed');
@@ -756,8 +757,13 @@ export async function requestRevocation(
     }
     return { record: revocation, replayed: true };
   }
-  await requireRequest(u, input.runId);
+  const asked = await requireRequest(u, input.runId);
   const decision = await u.decision(input.runId);
+  if (decision === null && asked.approvalId === request.approvalId) {
+    // The approval of this run, not granted yet: a run in another state than one that can be revoked (409), not an
+    // unknown approval.
+    throw new StateConflictError(`The approval of the run ${input.runId} is not granted yet.`);
+  }
   if (decision?.approvalId !== request.approvalId) {
     throw new NotFoundError(`The run ${input.runId} has no approval ${request.approvalId}.`);
   }

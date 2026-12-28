@@ -272,6 +272,8 @@ describe('the M4a planner of the server in the request transaction', () => {
         operation: 'request',
         subject: id(0x105),
         context: null,
+        // The exact command, as the API's boundary binds it.
+        command: { request: { idempotencyKey: id(0x105) } },
       }),
     });
 

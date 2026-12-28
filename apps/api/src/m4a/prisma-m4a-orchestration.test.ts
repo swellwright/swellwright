@@ -31,6 +31,7 @@ import {
   m4aTestId,
   m4aTestInstallation,
   m4aTestPlanner,
+  m4aCommandBound,
   runM4aOrchestrationContract,
   type M4aOrchestrationTestOptions,
   type M4aOrchestrationUnderTest,
@@ -81,6 +82,10 @@ const REQUESTER_SESSION = '0193f5a0-7b3c-7000-8000-0000000000d2';
  * The tests' orchestration: the contract's planner instead of the server's (the constructor is protected, only a subclass
  * passes one). PGlite runs with `fsync` off: the stand skips the durability check only when the connection says so.
  */
+/** The product's orchestration, driven as the boundary of the commands drives it (m4aCommandBound). */
+const bound = (input: Parameters<typeof createPrismaM4aOrchestration>[0]) =>
+  m4aCommandBound(createPrismaM4aOrchestration(input));
+
 class StandOrchestration extends PrismaM4aOrchestrationStore {
   constructor(
     database: Database,
@@ -89,6 +94,8 @@ class StandOrchestration extends PrismaM4aOrchestrationStore {
     options: PrismaM4aOrchestrationOptions = {},
   ) {
     super(database, audit, planner, options);
+    // Driven as the boundary of the commands drives it: an authority for no command is bound to the write's own.
+    return m4aCommandBound(this);
   }
 
   /** The transaction this store opened last: a hook that pauses it can see who waits for its locks. */
@@ -1106,7 +1113,7 @@ const FACTS: M4aPlanningFactsSource = {
 describe('the M4a orchestration the product builds (PostgreSQL)', { skip: raceSkip }, () => {
   it('has no record-only writer on a second client built by the factory, and its abandonment closes nothing', async () => {
     await withTwo(async (a, b, clock) => {
-      const product = createPrismaM4aOrchestration({
+      const product = bound({
         database: b.database,
         audit: new AuditService(b.database),
         config: configOf('emulator'),
@@ -1146,7 +1153,7 @@ describe('the M4a orchestration the product builds (PostgreSQL)', { skip: raceSk
   it('plans a request with the registered workflow in the emulator build, and writes nothing in the disabled one', async () => {
     await withTwo(async (a, b, clock) => {
       const audit = new AuditService(b.database);
-      const disabled = createPrismaM4aOrchestration({
+      const disabled = bound({
         database: b.database,
         audit,
         config: configOf('disabled'),
@@ -1167,7 +1174,7 @@ describe('the M4a orchestration the product builds (PostgreSQL)', { skip: raceSk
       assert.equal(await a.store.findRequest(key), null);
       assert.equal((await a.audit()).length, before);
 
-      const emulator = createPrismaM4aOrchestration({
+      const emulator = bound({
         database: b.database,
         audit,
         config: configOf('emulator'),

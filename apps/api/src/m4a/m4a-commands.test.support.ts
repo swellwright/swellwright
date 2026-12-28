@@ -2,9 +2,10 @@
 // carried out by an orchestration store (in these tests over the emulator of the receiver; no host is contacted). The
 // product never builds this: it binds `M4A_COMMANDS_DISABLED`, and the image removes every `*.test.*` file
 // (`deployment.test.ts`). It takes the authority the boundary sealed and passes it on as it is; it prepares no evidence,
-// and after a revocation that the store recorded as pending it carries it to the receiver at most once.
+// and after a new revocation that the store recorded as pending it carries it to the receiver at most once (never on a
+// replay).
 
-import { NotFoundError, type M4aOrchestrationStore } from '@swellwright/engine';
+import type { M4aOrchestrationStore } from '@swellwright/engine';
 
 import type { M4aCommandOutcome, M4aCommandPort, M4aHttpCommand } from './m4a-http-commands.js';
 
@@ -22,16 +23,6 @@ export interface M4aTestCommandsDeps {
   readonly seen?: M4aHttpCommand[];
 }
 
-const CANONICAL = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
-
-/** A run of the path that is not in its lower-case form is no run, as the reads say (404). */
-function canonicalRun(runId: string): string {
-  if (!CANONICAL.test(runId)) {
-    throw new NotFoundError('There is no such run.');
-  }
-  return runId;
-}
-
 export function m4aTestCommands(deps: M4aTestCommandsDeps): M4aCommandPort {
   const execute = async (command: M4aHttpCommand): Promise<M4aCommandOutcome> => {
     deps.seen?.push(command);
@@ -47,7 +38,7 @@ export function m4aTestCommands(deps: M4aTestCommandsDeps): M4aCommandPort {
       case 'rollback': {
         const write = await deps.store.requestRun({
           request: command.request,
-          sourceRunId: canonicalRun(command.sourceRunId),
+          sourceRunId: command.sourceRunId,
           ids: command.ids,
           authority: command.authority,
         });
@@ -55,28 +46,29 @@ export function m4aTestCommands(deps: M4aTestCommandsDeps): M4aCommandPort {
       }
       case 'decide': {
         const write = await deps.store.decide({
-          runId: canonicalRun(command.runId),
+          runId: command.runId,
           request: command.request,
           authority: command.authority,
         });
         return { runId: write.run.id, created: false };
       }
       case 'revoke': {
-        const runId = canonicalRun(command.runId);
+        const runId = command.runId;
         const write = await deps.store.requestRevoke({
           runId,
           request: command.request,
           authority: command.authority,
         });
-        // Only after the store confirmed a pending revocation, and once: the receiver is asked, and the view says what
-        // was committed after it. A failure of that pass leaves the revocation pending, which the view shows.
-        if (write.record.effect === null && deps.advanceRevoke !== undefined) {
+        // Only after the store recorded a new pending revocation, and once: the receiver is asked, and the view says
+        // what was committed after it. A failure of that pass leaves the revocation pending, which the view shows. A
+        // repeat of the request replays what was recorded and asks nobody: it is not a way to drive the receiver.
+        if (!write.replayed && write.record.effect === null && deps.advanceRevoke !== undefined) {
           await deps.advanceRevoke(runId).catch(() => undefined);
         }
         return { runId, created: false };
       }
       case 'resolve': {
-        const runId = canonicalRun(command.runId);
+        const runId = command.runId;
         await deps.store.resolve({
           runId,
           request: command.request,

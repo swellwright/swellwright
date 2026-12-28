@@ -11,6 +11,7 @@ import {
   Injectable,
   Logger,
   type NestInterceptor,
+  SetMetadata,
   StreamableFile,
 } from '@nestjs/common';
 import { ApiErrorSchema, type ErrorCode, type RouteDef } from '@swellwright/contracts';
@@ -272,6 +273,17 @@ export interface ValidatedRequest {
 /** Only the interceptor below adds to it, by the identity of the request object it checked. */
 const VALIDATED = new WeakMap<object, ValidatedRequest>();
 
+/** The mark of a handler that takes the frozen copy (KeepsValidatedRequest). */
+export const KEEPS_VALIDATED_METADATA = Symbol('swellwright:keeps-validated');
+
+/**
+ * Asks the contract's interceptor to keep a frozen copy of what it validated for this handler's requests. Only the three
+ * M4a commands ask (ADR 0057, PR 5b): no other handler is marked, so a password, a secret, a code or a token of another
+ * route is never copied.
+ */
+export const KeepsValidatedRequest = (): MethodDecorator =>
+  SetMetadata(KEEPS_VALIDATED_METADATA, true);
+
 function deepFrozen<T>(value: T): T {
   if (typeof value === 'object' && value !== null && !Object.isFrozen(value)) {
     for (const child of Object.values(value)) {
@@ -282,7 +294,10 @@ function deepFrozen<T>(value: T): T {
   return value;
 }
 
-/** The values the contract gave for this very request object, or null when no contract checked it. */
+/**
+ * The values the contract gave for this very request object, or null when no contract checked it or its route keeps no
+ * handler asks for none (only the M4a commands do, KeepsValidatedRequest).
+ */
 export function validatedRequestOf(req: object): ValidatedRequest | null {
   return VALIDATED.get(req) ?? null;
 }
@@ -307,6 +322,10 @@ export class ContractRequestInterceptor implements NestInterceptor {
       }
       const params: unknown = shape.params?.parse(req.params);
       const query: unknown = shape.query?.parse(req.query);
+      if (Reflect.getMetadata(KEEPS_VALIDATED_METADATA, context.getHandler()) !== true) {
+        // Checked, and nothing of it kept.
+        return next.handle();
+      }
       let copy: ValidatedRequest | null = null;
       try {
         copy = Object.freeze({

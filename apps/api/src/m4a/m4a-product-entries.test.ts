@@ -206,6 +206,7 @@ describe('what the product reaches of M4a', () => {
       // Of the engine only the pure rule of the reservation: no store, no orchestration, no writer, no receiver.
       ['@swellwright/engine', ['m4aApprovalLapsed']],
       ['../auth/context.js', ['requireDatabase']],
+      ['../common/error-kind.js', ['errorKind']],
       ['../contract-route.js', ['ContractRoute']],
       ['./m4a-read-model.js', ['M4aReadModel']],
     ]);
@@ -240,6 +241,7 @@ describe('what the product reaches of M4a', () => {
           'NotFoundError',
           'StateConflictError',
           'M4aAuthority',
+          'M4aAuthorityCommand',
           'M4aAuthorityOperation',
           'M4aRunIds',
         ],
@@ -252,6 +254,7 @@ describe('what the product reaches of M4a', () => {
         '../http.js',
         [
           'validatedRequestOf',
+          'KeepsValidatedRequest',
           'ApiExceptionFilter',
           'CodedHttpException',
           'requestId',
@@ -260,6 +263,7 @@ describe('what the product reaches of M4a', () => {
       ],
       ['../contract-route.js', ['ContractRoute']],
       ['../tokens.js', ['CLOCK', 'M4A_COMMANDS']],
+      ['../common/error-kind.js', ['errorKind']],
       [
         './m4a-command-errors.js',
         ['M4aCommandExceptionFilter', 'M4aCommandFailure', 'm4aErrorKind'],

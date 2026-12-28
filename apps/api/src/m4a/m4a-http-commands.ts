@@ -17,7 +17,7 @@ import {
   requestM4aRollbackRoute,
   CreateM4aRunRequestSchema,
   M4aDecisionRequestSchema,
-  M4aRunIdParamsSchema,
+  M4aCommandRunIdParamsSchema,
   RequestM4aRollbackRequestSchema,
   type CreateM4aRunRequest,
   type M4aDecisionRequest,
@@ -28,6 +28,7 @@ import {
   M4aRefusedError,
   uuidv7,
   type M4aAuthority,
+  type M4aAuthorityCommand,
   type M4aAuthorityOperation,
   type M4aRunIds,
 } from '@swellwright/engine';
@@ -184,7 +185,12 @@ export async function executeCurrentM4aCommand(
   // Where the request came from, as the guard saw it: nothing set on the request afterwards is sealed.
   const { origin } = guarded;
   const sessionEpoch = principal.sessionEpoch.toString();
-  const authorityFor = (operation: M4aAuthorityOperation, subject: string): M4aAuthority =>
+  // Sealed for exactly the command it carries: the store's write of it compares its own input with this.
+  const authorityFor = (
+    operation: M4aAuthorityOperation,
+    subject: string,
+    command: M4aAuthorityCommand,
+  ): M4aAuthority =>
     m4aIssueAuthority({
       sessionId: principal.sessionId,
       userId: principal.userId,
@@ -192,6 +198,7 @@ export async function executeCurrentM4aCommand(
       operation,
       subject,
       context: { ip: origin.ip, requestId: origin.requestId },
+      command,
     });
   // Parsed again from the frozen copy: the types the contract gives, and nothing the copy does not hold.
   if (route === createM4aRunRoute) {
@@ -200,10 +207,10 @@ export async function executeCurrentM4aCommand(
       kind: 'request',
       request,
       ids: newRunIds(now()),
-      authority: authorityFor('request', request.idempotencyKey),
+      authority: authorityFor('request', request.idempotencyKey, { request }),
     });
   }
-  const { id } = reparse(M4aRunIdParamsSchema, validated.params);
+  const { id } = reparse(M4aCommandRunIdParamsSchema, validated.params);
   if (route === requestM4aRollbackRoute) {
     const request = reparse(RequestM4aRollbackRequestSchema, validated.body);
     return port.execute({
@@ -211,11 +218,11 @@ export async function executeCurrentM4aCommand(
       sourceRunId: id,
       request,
       ids: newRunIds(now()),
-      authority: authorityFor('request', request.idempotencyKey),
+      authority: authorityFor('request', request.idempotencyKey, { request, sourceRunId: id }),
     });
   }
   const request = reparse(M4aDecisionRequestSchema, validated.body);
-  const authority = authorityFor(OPERATION_OF_DECISION[request.decision], id);
+  const authority = authorityFor(OPERATION_OF_DECISION[request.decision], id, { request });
   switch (request.decision) {
     case 'approve':
     case 'reject':

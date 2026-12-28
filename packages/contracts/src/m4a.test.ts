@@ -15,6 +15,7 @@ import {
   M4A_ERROR_REASONS,
   M4A_ERROR_STATUS,
   M4A_EVENTS_PAGE_MAX,
+  M4A_KEPT_ERROR_CODES,
   M4A_WRITE_UNKNOWN_MESSAGE,
   M4A_FIXTURES,
   M4A_MODES,
@@ -28,6 +29,7 @@ import {
   M4aEventPageSchema,
   M4aEventSchema,
   M4aEventsQuerySchema,
+  M4aKeptErrorCodeSchema,
   M4aObservationViewSchema,
   M4aPlanSchema,
   M4aReceiverRefusalSchema,
@@ -2031,8 +2033,16 @@ describe('M4a errors', () => {
     );
     assert.deepEqual(
       M4A_ERROR_CODES.filter((code) => M4A_ERROR_STATUS[code] === 400),
-      ['m4a_unsupported_action'],
+      ['m4a_unsupported_action', 'm4a_self_approval_unconfirmed'],
     );
+    // An unconfirmed self-approval names the field the owner must send. It is refused before anything is written, so
+    // it is no code of a kept refusal: those are exactly the list the database checks.
+    assert.match(M4A_ERROR_MESSAGES.m4a_self_approval_unconfirmed, /confirmSelfApproval/u);
+    assert.deepEqual(
+      M4A_ERROR_CODES.filter((code) => !(M4A_KEPT_ERROR_CODES as readonly string[]).includes(code)),
+      ['m4a_self_approval_unconfirmed'],
+    );
+    assert.equal(M4aKeptErrorCodeSchema.safeParse('m4a_self_approval_unconfirmed').success, false);
     // The text of an unknown commit of a command says nothing of a send: that is the reservation's code.
     assert.ok(!/sent/iu.test(M4A_WRITE_UNKNOWN_MESSAGE));
     assert.match(M4A_ERROR_MESSAGES.m4a_commit_unknown, /Nothing was sent/u);

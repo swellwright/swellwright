@@ -28,6 +28,7 @@ import {
 import type { Response } from 'express';
 import { ZodError } from 'zod';
 
+import { errorKind } from '../common/error-kind.js';
 import {
   ApiExceptionFilter,
   CodedHttpException,
@@ -36,7 +37,6 @@ import {
 } from '../http.js';
 
 const NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/u;
-const PRISMA_CODE = /^P\d{4}$/u;
 const PATH_KEY = /^[A-Za-z0-9_]{1,64}$/u;
 
 /**
@@ -53,18 +53,7 @@ export class M4aCommandFailure extends Error {
 }
 
 /** The class of an error and its Prisma code, each only in its own form: what the server log may keep of it. */
-export function m4aErrorKind(error: unknown): string {
-  if (!(error instanceof Error)) {
-    return 'unknown';
-  }
-  const name = error.constructor.name;
-  let kind = NAME.test(name) ? name : 'Error';
-  const code: unknown = (error as { code?: unknown }).code;
-  if (typeof code === 'string' && PRISMA_CODE.test(code)) {
-    kind = `${kind} ${code}`;
-  }
-  return kind;
-}
+export const m4aErrorKind: (error: unknown) => string = errorKind;
 
 /** The issues of a request that does not fit the contract: where, and of what kind; nothing of the value. */
 function issuesOf(

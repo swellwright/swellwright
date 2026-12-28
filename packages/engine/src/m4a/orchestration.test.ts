@@ -9,6 +9,7 @@ import { FakeClock } from '../testing/fixtures.js';
 import {
   m4aAuthorityFor,
   m4aBoundPlan,
+  m4aCommandBound,
   m4aRunIdsOf,
   m4aSessionRow,
   m4aTestPlanner,
@@ -224,7 +225,7 @@ describe('the M4a claim and its locks', () => {
 describe('the M4a orchestration in memory', () => {
   it('keeps the record-only writes of PR 3 away from a store that shares the run store’s database', async () => {
     const database = databaseAt();
-    const store = new MemoryM4aOrchestrationStore(database, m4aTestPlanner());
+    const store = m4aCommandBound(new MemoryM4aOrchestrationStore(database, m4aTestPlanner()));
     const ids = m4aIds(30);
     await assert.rejects(store.registerRun(ids.run, m4aRunBinding(30)), M4aGenericEntryError);
     await assert.rejects(store.setRun(ids.run, { state: 'running' }), M4aGenericEntryError);
@@ -280,8 +281,8 @@ describe('the M4a orchestration in memory', () => {
   it('keeps one set of M4a records per database: a second store sees the first one’s guard and records', async () => {
     const clock = new FakeClock(T0);
     const database = databaseAt(clock);
-    const a = new MemoryM4aOrchestrationStore(database, m4aTestPlanner());
-    const b = new MemoryM4aOrchestrationStore(database, m4aTestPlanner());
+    const a = m4aCommandBound(new MemoryM4aOrchestrationStore(database, m4aTestPlanner()));
+    const b = m4aCommandBound(new MemoryM4aOrchestrationStore(database, m4aTestPlanner()));
     const first = await request(a, 32);
     // The key, the request and its audit are the database's: the other store replays them and writes nothing new.
     const replay = await request(b, 32);
@@ -316,8 +317,8 @@ describe('the M4a orchestration in memory', () => {
     const clock = new FakeClock(T0);
     const database = databaseAt(clock);
     const runs = new MemoryRunStore(database);
-    const a = new MemoryM4aOrchestrationStore(database, m4aTestPlanner());
-    const b = new MemoryM4aOrchestrationStore(database, m4aTestPlanner());
+    const a = m4aCommandBound(new MemoryM4aOrchestrationStore(database, m4aTestPlanner()));
+    const b = m4aCommandBound(new MemoryM4aOrchestrationStore(database, m4aTestPlanner()));
     const approve = async (store: MemoryM4aOrchestrationStore, n: number) => {
       const plan = m4aBoundPlan(n).plan;
       await store.decide({
@@ -394,7 +395,7 @@ describe('the M4a orchestration in memory', () => {
 
   it('names where the request came from on every audit fact of a transaction a person started', async () => {
     const database = databaseAt();
-    const store = new MemoryM4aOrchestrationStore(database, m4aTestPlanner());
+    const store = m4aCommandBound(new MemoryM4aOrchestrationStore(database, m4aTestPlanner()));
     const ids = m4aIds(33);
     await store.requestRun({
       request: { idempotencyKey: ids.key },

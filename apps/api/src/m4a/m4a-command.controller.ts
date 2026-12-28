@@ -16,6 +16,7 @@ import {
 import type { Request, Response } from 'express';
 
 import { ContractRoute } from '../contract-route.js';
+import { KeepsValidatedRequest } from '../http.js';
 import { CLOCK, M4A_COMMANDS } from '../tokens.js';
 import {
   M4aCommandExceptionFilter,
@@ -42,16 +43,19 @@ export class M4aCommandController {
   ) {}
 
   @ContractRoute(createM4aRunRoute)
+  @KeepsValidatedRequest()
   create(@Req() req: Request, @Res({ passthrough: true }) res: Response): Promise<M4aRunView> {
     return this.answer(req, res, createM4aRunRoute);
   }
 
   @ContractRoute(requestM4aRollbackRoute)
+  @KeepsValidatedRequest()
   rollback(@Req() req: Request, @Res({ passthrough: true }) res: Response): Promise<M4aRunView> {
     return this.answer(req, res, requestM4aRollbackRoute);
   }
 
   @ContractRoute(decideM4aRunRoute)
+  @KeepsValidatedRequest()
   decide(@Req() req: Request, @Res({ passthrough: true }) res: Response): Promise<M4aRunView> {
     return this.answer(req, res, decideM4aRunRoute);
   }

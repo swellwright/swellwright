@@ -33,6 +33,7 @@ import {
 import {
   M4A_SHARED_RUNS,
   m4aAuthorityFor,
+  m4aCommandBound,
   m4aIds,
   m4aRunIdsOf,
   m4aSessionRow,
@@ -135,6 +136,8 @@ type Backend = 'memory' | 'PostgreSQL';
 class StandOrchestration extends PrismaM4aOrchestrationStore {
   constructor(database: Database, planner: M4aRunPlanner, options: PrismaM4aOrchestrationOptions) {
     super(database, new AuditService(database), planner, options);
+    // Driven as the boundary of the commands drives it: an authority for no command is bound to the write's own.
+    return m4aCommandBound(this);
   }
 
   protected override async assertDurable(tx: Prisma.TransactionClient): Promise<void> {
@@ -227,7 +230,9 @@ async function stand(backend: Backend) {
     const memory = new MemoryEngineDatabase({ clock });
     memory.sessions.set(OWNER_SESSION, owner);
     memory.sessions.set(REQUESTER_SESSION, requester);
-    store = new MemoryM4aOrchestrationStore(memory, planner, { hooks, installation: hold });
+    store = m4aCommandBound(
+      new MemoryM4aOrchestrationStore(memory, planner, { hooks, installation: hold }),
+    );
     runs = new MemoryRunStore(memory);
     close = () => Promise.resolve();
   } else {
