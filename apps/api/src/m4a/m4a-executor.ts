@@ -203,6 +203,7 @@ export function m4aExecutionPorts(
       getRequest: (runId) => store.getRequest(runId),
       getRevocation: (approvalId) => store.getRevocation(approvalId),
       getEvidence: (evidenceId) => store.getEvidence(evidenceId),
+      getObservation: (observationId) => store.getObservation(observationId),
     } satisfies M4aExecutionPorts['decisions']),
   });
 }

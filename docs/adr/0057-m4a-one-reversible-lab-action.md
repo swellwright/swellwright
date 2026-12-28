@@ -575,12 +575,14 @@ Slice 4c.1 (2026-12-28; emulator only, no route, no UI, no migration, execution 
 
 Slice 4c.2 (2026-12-28; emulator only, no route, no UI, no migration, execution still disabled in every build):
 
-- The receiver's proof: the receiver authority behind the composition's own port gains `inspectRefusal`, a read-only
-  inspection in one turn of the receiver (no dispatch, no ledger write). It answers a proof only for a final refusal it
-  recorded, with its place in the receiver order, of exactly the inspected attempt, envelope, operation, approval and
-  source, at its own installation (epoch and host key), with a consistent ledger and the look made in the same turn. An
-  attempt it never saw, one it admitted (whatever the slot shows), one it refused without a record, a busy or down
-  receiver, and an effective revocation of the approval prove nothing.
+- The receiver's answer: the receiver authority behind the composition's own port gains `inspectRefusal`, a read-only
+  inspection in one turn of the receiver (no dispatch, no ledger write). Whenever it can answer at all it answers the
+  look made in that turn (slot, owner, ledger, late writer) and its installation (epoch and host key), and, separately,
+  its final refusal of exactly the inspected attempt, envelope, operation, approval and source, with its place in the
+  receiver order, only when it recorded one with a consistent ledger and no operation in hand; otherwise that refusal is
+  null. An attempt it never saw, one it admitted (whatever the slot shows), one it refused without a record, a busy
+  receiver, and an effective revocation of the approval have no refusal. A receiver that cannot answer (down, another
+  installation or host key, a helper or access that is not current, an unreadable request) answers nothing.
 - The owner's read: `M4aOrchestrationStore.readLost({ runId, authority })` checks, under the locks of the run and its
   slot, a live owner's authority for the operation `resolve` and that the run's attempt is `lost`, unresolved and the
   holder of its guard. It writes nothing; the composition asks its receiver only after it, so nobody else has the
@@ -591,12 +593,18 @@ Slice 4c.2 (2026-12-28; emulator only, no route, no UI, no migration, execution 
   (`@swellwright/engine/m4a-no-effect-issuer`, outside the engine's index; the decisions are its one product caller)
   with the look's and the evidence's IDs it makes and the trusted clock read before the receiver. The one writer,
   `recordNoEffectEvidence`, checks the seal before any lock and, under the locks of the run and its slot with a live
-  owner's session, that every name is the run's own (attempt still lost and holding its guard, envelope, operation of
-  its direction, approval, source of a remove, host key and epoch), that the look shows the slot as no effect leaves it
-  (a create: empty; a remove: the marker of its source), was made strictly after the claim of the send, no later than
-  now and within the 300-second window, with the access revisions current now, and is the newest look of the slot once
-  written. It writes the look (`purpose: 'reconcile'`) and the evidence together, releases nothing and has no audit
-  of its own. An unknown commit is read back by its own evidence ID; no proof is kept for a later pass.
+  owner's session, that the answer is about the run's attempt (still lost and holding its guard) at the plan's
+  installation (host key, epoch, envelope), made strictly after the claim of the send and no later than now with the
+  access revisions current now; otherwise it writes nothing. It then writes the look (`purpose: 'reconcile'`) whatever
+  it shows, under the slot lock and before deciding on it, so that a later look that no longer supports earlier
+  evidence (a foreign file, a ledger that is restored or inconsistent, the marker of a source gone) makes that evidence
+  stale for every resolution. The evidence is written with it only when the receiver's refusal names the run's own
+  approval, the operation of its direction and the source of a remove, the look shows the slot as no effect leaves it (a
+  create: empty; a remove: the marker of its source) with no late writer and a consistent ledger, is within the
+  300-second window at the clock read after the installation was held, and is the newest look of the slot; otherwise
+  the look commits alone (`evidence` null, `unproven` the reason) and the composition answers `not_proven`. It
+  releases nothing and has no audit of its own. An unknown commit is read back by its own IDs (the evidence, then the
+  look); no proof is kept for a later pass.
 - The resolution: `M4aOrchestrationStore.resolve` is the one release of a lost guard (`proven_no_effect`), on the
   authority of an owner with a fresh step-up, replays included, under the locks of the run, the key and the slot. It
   needs the run's lost attempt, unresolved and the holder of its guard, and evidence the store holds for it on a
@@ -604,11 +612,21 @@ Slice 4c.2 (2026-12-28; emulator only, no route, no UI, no migration, execution 
   after the claim of the send, within the window, no newer look of the slot). It writes the resolution, the release,
   its event, its strict audit and the key in one transaction; the attempt keeps its `lost` outcome and the run stays
   at `awaiting_input`. A repeat of the key is only the same person's.
+- The order of both writers: the run, the key (the resolution only), the slot, the installation hold, then the session
+  (and its step-up) and the store's one clock reading, for a replay too. Nothing is judged by a time read before a wait
+  for the installation: a step-up that runs out, or evidence that passes its 300-second window, while the hold is
+  awaited is refused.
 - The installation through the commit: the evidence and the resolution decide on the installation as a source holds it
-  through their commit (`M4aInstallationHold`), released only after the transaction ended. The product has no such
-  source (`createPrismaM4aOrchestration` gives none), so both write nothing in the product: a durable installation state
-  the transaction can lock is still the prerequisite named above. Only test stands pass a controlled source.
-- Not covered: a real disconnect at COMMIT, the uniqueness of the receiver authority across processes, and the HTTP
+  through their commit (`M4aInstallationHold`). The hold is released only when the store knows how the transaction
+  ended: committed, or failed before the COMMIT was asked for. When the client fails after asking for the COMMIT, the
+  COMMIT may have been applied or may still be, so the hold is kept for good (fail closed): a change of the installation
+  then waits until the process is restarted. A process-local hold cannot do better. The product has no such source
+  (`createPrismaM4aOrchestration` gives none), so both write nothing in the product: the prerequisite named above is a
+  durable installation state that the database transaction itself locks (a row the evidence and the resolution lock,
+  which every change of the installation must lock too), so that its lock ends exactly with the transaction, whatever
+  the client learns. Only test stands pass a controlled source.
+- Not covered: a real disconnect at COMMIT (the PostgreSQL test simulates a client error between the request for the
+  COMMIT and the end of the transaction), the uniqueness of the receiver authority across processes, and the HTTP
   binding of the authority (PR 5).
 
 Reused rather than rebuilt: `planRun` (creation and `queue` are separate steps there), the PostgreSQL run store with

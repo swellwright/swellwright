@@ -21,6 +21,7 @@ import {
   m4aRevokerOf,
   type M4aEmulatorOptions,
   type M4aReceiverEmulator,
+  type M4aRefusalProof,
 } from './receiver.js';
 
 // The receiver contract of ADR 0057 and its negative cases, against the emulator. Every answer of every test is collected
@@ -443,6 +444,20 @@ describe('the M4a receiver emulator', () => {
       assert.ok(found !== null);
       return found;
     };
+    /** An answer with the finding of the look and no refusal (the receiver could answer, and holds none). */
+    const answeredWithout = (
+      proof: M4aRefusalProof | null,
+      label = 'an answer with no refusal',
+    ): M4aRefusalProof => {
+      assert.ok(proof !== null, label);
+      assert.equal(proof.refused, null, label);
+      assert.deepEqual(
+        proof.receiver,
+        { targetEpoch: M4A_EMULATOR_DEFAULTS.targetEpoch, hostPin: M4A_EMULATOR_DEFAULTS.hostPin },
+        label,
+      );
+      return proof;
+    };
     /** The ledger's writes and the slot's mutations: an inspection changes neither. */
     const untouched = (emulator: M4aReceiverEmulator) => ({
       writes: emulator.snapshotLedger().writes,
@@ -479,6 +494,10 @@ describe('the M4a receiver emulator', () => {
         ledger: 'consistent',
       });
       assert.ok(Object.isFrozen(proof) && Object.isFrozen(proof.refused));
+      assert.deepEqual(proof.receiver, {
+        targetEpoch: emulator.epoch,
+        hostPin: made.binding.hostPin,
+      });
       assert.deepEqual(untouched(emulator), before);
       // A delivery of the same attempt that was still queued meets the burned record: refused again, no effect.
       emulator.planDeliveries({ delivery: 'held' });
@@ -500,7 +519,7 @@ describe('the M4a receiver emulator', () => {
       emulator.revoke(undo.claim.id);
       refusal(await remove(emulator, undo));
       const proof = inspector(emulator).inspectRefusal(inspectionOf(emulator, undo));
-      assert.ok(proof !== null);
+      assert.ok(proof?.refused != null);
       assert.equal(proof.refused.operation, 'remove');
       assert.equal(proof.refused.sourceAttemptId, made.binding.attemptId);
       assert.equal(proof.finding.slot, 'present_owned');
@@ -511,13 +530,18 @@ describe('the M4a receiver emulator', () => {
     it('proves nothing for an attempt it never saw, even after a revocation of its approval took effect', async () => {
       const emulator = make();
       const made = envelope(emulator, 'apply', 0x10);
-      assert.equal(inspector(emulator).inspectRefusal(inspectionOf(emulator, made)), null);
+      // It answers what it finds (an empty slot, no late writer proven), and has no refusal.
+      const first = answeredWithout(
+        inspector(emulator).inspectRefusal(inspectionOf(emulator, made)),
+      );
+      assert.equal(first.finding.slot, 'absent');
+      assert.equal(first.finding.noLateWriter, 'not_proven');
       assert.equal(emulator.revoke(made.claim.id).state, 'effective');
-      assert.equal(inspector(emulator).inspectRefusal(inspectionOf(emulator, made)), null);
+      answeredWithout(inspector(emulator).inspectRefusal(inspectionOf(emulator, made)));
       // A delivery held in the transport is not seen either: still nothing.
       emulator.planDeliveries({ delivery: 'held' });
       await create(emulator, made);
-      assert.equal(inspector(emulator).inspectRefusal(inspectionOf(emulator, made)), null);
+      answeredWithout(inspector(emulator).inspectRefusal(inspectionOf(emulator, made)));
       assert.equal(emulator.mutations().total, 0);
     });
 
@@ -527,7 +551,12 @@ describe('the M4a receiver emulator', () => {
       emulator.clock.advance(minutes(1));
       terminal(await create(emulator, made));
       emulator.clearSlotExternally();
-      assert.equal(inspector(emulator).inspectRefusal(inspectionOf(emulator, made)), null);
+      // Its ledger names the effect the slot no longer shows: the look is answered, it proves nothing of the slot.
+      const seen = answeredWithout(
+        inspector(emulator).inspectRefusal(inspectionOf(emulator, made)),
+      );
+      assert.notEqual(seen.finding.ledger, 'consistent');
+      assert.equal(seen.finding.slot, 'unknown');
       assert.equal(emulator.mutations().creates, 1);
     });
 
@@ -537,7 +566,7 @@ describe('the M4a receiver emulator', () => {
       unrecorded.failLedgerWrites();
       const answer = await create(unrecorded, made);
       assert.ok(answer.kind === 'refused' && answer.receiverSeq === null);
-      assert.equal(inspector(unrecorded).inspectRefusal(inspectionOf(unrecorded, made)), null);
+      answeredWithout(inspector(unrecorded).inspectRefusal(inspectionOf(unrecorded, made)));
       for (const fault of ['remove', 'corrupt', 'restore'] as const) {
         const emulator = make();
         const sealed = envelope(emulator, 'apply', 0x10);
@@ -547,11 +576,13 @@ describe('the M4a receiver emulator', () => {
         if (fault === 'remove') emulator.removeLedger();
         if (fault === 'corrupt') emulator.corruptLedger();
         if (fault === 'restore') emulator.restoreLedger(snapshot);
-        assert.equal(
+        // The finding is answered (a later look that no longer supports earlier evidence is recorded), no refusal.
+        const seen = answeredWithout(
           inspector(emulator).inspectRefusal(inspectionOf(emulator, sealed)),
-          null,
           fault,
         );
+        assert.notEqual(seen.finding.ledger, 'consistent', fault);
+        assert.equal(seen.finding.slot, 'unknown', fault);
       }
     });
 
@@ -563,10 +594,11 @@ describe('the M4a receiver emulator', () => {
       refusal(await create(emulator, made));
       const asked = inspector(emulator);
       const other = envelope(emulator, 'apply', 0x10, { notAfter: '2026-12-26T10:50:00Z' });
+      // Not answered at all: another envelope of a known attempt, the wrong operation, another installation, helper or
+      // access.
       for (const extra of [
         { binding: other.binding },
         { operation: 'remove' as const },
-        { approvalId: otherApproval.claim.id },
         { targetEpoch: emulator.epoch + 1 },
         { helperDigest: 'f'.repeat(64) },
         { accessRevision: 5 },
@@ -577,6 +609,10 @@ describe('the M4a receiver emulator', () => {
           JSON.stringify(extra),
         );
       }
+      // Answered, with no refusal: another approval.
+      answeredWithout(
+        asked.inspectRefusal(inspectionOf(emulator, made, { approvalId: otherApproval.claim.id })),
+      );
       // What is not a request at all is no proof either.
       for (const value of [
         null,
@@ -587,7 +623,7 @@ describe('the M4a receiver emulator', () => {
         assert.equal(asked.inspectRefusal(value as never), null);
       }
       // The installation of another receiver does not hold its record.
-      assert.equal(inspector(make()).inspectRefusal(inspectionOf(emulator, made)), null);
+      answeredWithout(inspector(make()).inspectRefusal(inspectionOf(emulator, made)));
       // Busy with an operation in hand: the slot may change in this turn.
       let during: ReturnType<typeof asked.inspectRefusal> | undefined;
       const next = envelope(emulator, 'apply', 0x30);
@@ -597,11 +633,11 @@ describe('the M4a receiver emulator', () => {
         },
       });
       await create(emulator, next);
-      assert.equal(during, null);
+      answeredWithout(during ?? null);
       emulator.crash();
       assert.equal(asked.inspectRefusal(inspectionOf(emulator, made)), null);
       emulator.restart();
-      assert.notEqual(asked.inspectRefusal(inspectionOf(emulator, made)), null);
+      assert.notEqual(asked.inspectRefusal(inspectionOf(emulator, made))?.refused ?? null, null);
     });
   });
 

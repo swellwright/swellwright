@@ -3,9 +3,10 @@
 // A lost attempt is released only on a final refusal of exactly that attempt that the receiver recorded in its order, and
 // only the receiver says it did: the composition of the executor asks the receiver authority behind its own port
 // (`apps/api/src/m4a/m4a-decisions.ts`, `inspectRefusal`), and puts this seal on what that one answer showed: the look at
-// the slot made in the same turn of the receiver (the observation, `purpose: 'reconcile'`) and what the receiver's record
-// of the refusal names (its installation, the attempt, the envelope, the operation, the approval, the source and the
-// place of the refusal in its order). The orchestration's one writer of that evidence
+// the slot made in the same turn of the receiver (the observation, `purpose: 'reconcile'`, sealed whatever it shows, so a
+// look that no longer supports earlier evidence is recorded too), the receiver's installation and the envelope the look
+// was made for, and, when it holds one, what the receiver's record of the refusal names (the operation, the approval, the
+// source and the place of the refusal in its order; all null when it holds none). The orchestration's one writer of that evidence
 // (`M4aOrchestrationStore.recordNoEffectEvidence`) takes nothing else, and compares every name with the run's own records
 // under its locks. The seal attests that this process read the answer; it is no proof of anything the store does not
 // check again.
@@ -24,9 +25,6 @@ import type { NewM4aObservation } from './records.js';
 
 /** What the receiver's record of a refusal names, as its answer gave it. */
 export interface M4aNoEffectRefusal {
-  /** The installation of the receiver that holds the record. */
-  readonly hostPin: string;
-  readonly envelopeHash: string;
   readonly operation: 'create' | 'remove';
   readonly approvalId: string;
   /** For a remove, the create it was to undo; null for a create. */
@@ -36,8 +34,17 @@ export interface M4aNoEffectRefusal {
 }
 
 /** The evidence as the composition read it from one answer of its receiver, with the IDs it made for it. */
-export interface M4aNoEffectToSeal extends NewM4aObservation, M4aNoEffectRefusal {
+export interface M4aNoEffectToSeal extends NewM4aObservation {
   readonly evidenceId: string;
+  /** The host key of the receiver that answered. */
+  readonly hostPin: string;
+  /** The envelope of the binding the look was made for. */
+  readonly envelopeHash: string;
+  /** The receiver's record of a refusal of the attempt; every one of these null when it holds none. */
+  readonly operation: M4aNoEffectRefusal['operation'] | null;
+  readonly approvalId: string | null;
+  readonly sourceAttemptId: string | null;
+  readonly refusalSeq: number | null;
 }
 
 /** The evidence with the seal of this process over every field. */
@@ -49,7 +56,10 @@ export interface M4aSealedNoEffect extends M4aNoEffectToSeal {
 export interface M4aUnsealedNoEffect {
   readonly evidenceId: string;
   readonly observation: NewM4aObservation;
-  readonly refusal: M4aNoEffectRefusal;
+  readonly hostPin: string;
+  readonly envelopeHash: string;
+  /** Null when the receiver holds no refusal (no place in its order was given). */
+  readonly refusal: M4aNoEffectRefusal | null;
 }
 
 const OBSERVATION_FIELDS = [
@@ -70,8 +80,6 @@ const OBSERVATION_FIELDS = [
 ] as const satisfies readonly (keyof NewM4aObservation)[];
 
 const REFUSAL_FIELDS = [
-  'hostPin',
-  'envelopeHash',
   'operation',
   'approvalId',
   'sourceAttemptId',
@@ -82,6 +90,8 @@ const REFUSAL_FIELDS = [
 const FIELDS = [
   'evidenceId',
   ...OBSERVATION_FIELDS,
+  'hostPin',
+  'envelopeHash',
   ...REFUSAL_FIELDS,
 ] as const satisfies readonly (keyof M4aNoEffectToSeal)[];
 
@@ -159,6 +169,12 @@ export function m4aUnsealNoEffect(value: unknown): M4aUnsealedNoEffect {
   return {
     evidenceId: record['evidenceId'] as string,
     observation: pick(record, OBSERVATION_FIELDS) as unknown as NewM4aObservation,
-    refusal: pick(record, REFUSAL_FIELDS) as unknown as M4aNoEffectRefusal,
+    hostPin: record['hostPin'] as string,
+    envelopeHash: record['envelopeHash'] as string,
+    // A refusal is one with a place in the order; what else it names the store compares with the run's records.
+    refusal:
+      record['refusalSeq'] === null
+        ? null
+        : (pick(record, REFUSAL_FIELDS) as unknown as M4aNoEffectRefusal),
   };
 }

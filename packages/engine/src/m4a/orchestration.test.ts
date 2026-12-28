@@ -621,7 +621,24 @@ describe('the seal of the evidence of no effect of a lost attempt', () => {
     assert.deepEqual(m4aUnsealNoEffect(structuredClone(sealed)), {
       evidenceId,
       observation: look,
-      refusal: { hostPin, envelopeHash, operation, approvalId, sourceAttemptId, refusalSeq },
+      hostPin,
+      envelopeHash,
+      refusal: { operation, approvalId, sourceAttemptId, refusalSeq },
+    });
+    // A look with no refusal of the attempt is sealed too: every name of a refusal null, and no refusal unsealed.
+    const without = m4aIssueNoEffect({
+      ...evidence(),
+      operation: null,
+      approvalId: null,
+      sourceAttemptId: null,
+      refusalSeq: null,
+    });
+    assert.deepEqual(m4aUnsealNoEffect(structuredClone(without)), {
+      evidenceId,
+      observation: look,
+      hostPin,
+      envelopeHash,
+      refusal: null,
     });
     for (const key of Object.keys(evidence()) as (keyof M4aNoEffectToSeal)[]) {
       const value = sealed[key];

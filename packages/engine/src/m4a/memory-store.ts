@@ -871,7 +871,7 @@ export class MemoryM4aOrchestrationStore extends MemoryM4aStore implements M4aOr
         }
         let hold: Awaited<ReturnType<M4aInstallationHold['hold']>>;
         try {
-          // Held until the write has ended (`orchestrate`), whether it committed or not.
+          // Held until the write has ended (`orchestrate`), whether it committed or not: this store always knows which.
           hold = await source.hold();
         } catch {
           // A source that cannot hold it now holds nothing: the transaction writes nothing on evidence.
@@ -955,7 +955,8 @@ export class MemoryM4aOrchestrationStore extends MemoryM4aStore implements M4aOr
     body: (u: M4aRunUnit) => Promise<T>,
   ): Promise<T> {
     // What the unit held of the installation is let go only once the write has ended: after its commit (and the hook
-    // after it), or after it failed.
+    // after it), or after it failed. This store always knows which: the staged copy replaces the state, or it does not
+    // (a store that can lose the answer of its COMMIT keeps the hold then, see `M4aInstallationHold`).
     const held: (() => void)[] = [];
     const letGo = (): void => {
       for (const release of held.splice(0)) {

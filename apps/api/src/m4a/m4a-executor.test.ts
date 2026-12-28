@@ -2153,7 +2153,12 @@ function suite(backend: Backend, skip: string | false): void {
             reason: 'not_refused',
           });
           assert.equal(t.emulator.inspectionsAsked(), 1);
-          assert.deepEqual(await t.store.listObservations(ids.run), []);
+          // What the receiver found is recorded all the same, with no evidence on it.
+          const [unseen, ...none] = await t.store.listObservations(ids.run);
+          assert.deepEqual(none, []);
+          assert.equal(unseen?.purpose, 'reconcile');
+          assert.equal(unseen.slot, 'absent');
+          assert.equal(unseen.noLateWriter, 'not_proven');
           // The held send arrives after the revocation: the receiver refuses it for good and records that.
           assert.equal(t.emulator.deliver(queued)?.kind, 'refused');
           assert.equal(t.emulator.mutations().total, 0);
@@ -2164,8 +2169,11 @@ function suite(backend: Backend, skip: string | false): void {
           assert.equal(t.emulator.inspectionsAsked(), 2);
           const evidence = await t.store.getEvidence(prepared.evidenceId);
           assert.equal(evidence?.attemptId, ids.attempt);
-          const [look] = await t.store.listObservations(ids.run);
-          assert.equal(look?.purpose, 'reconcile');
+          const looks = await t.store.listObservations(ids.run);
+          assert.equal(looks.length, 2);
+          const look = looks.at(-1);
+          assert.equal(look?.observationId, evidence.observationId);
+          assert.equal(look.purpose, 'reconcile');
           assert.equal(look.slot, 'absent');
           assert.equal(look.observedAt, t.clock());
           // The evidence released nothing.
@@ -2239,8 +2247,9 @@ function suite(backend: Backend, skip: string | false): void {
             kind: 'not_proven',
             reason: 'not_refused',
           });
-          // Whatever the slot shows, the receiver's record is its admission: no proof.
+          // Whatever the slot shows, the receiver's record is its admission: no proof; its look is recorded alone.
           assert.equal(t.emulator.inspectionsAsked(), 1);
+          assert.equal((await t.store.listObservations(ids.run)).length, 1);
           await assertHeld(t, ids);
           assert.equal(t.emulator.mutations().total, 1);
         },

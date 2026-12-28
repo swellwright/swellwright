@@ -231,7 +231,7 @@ function prismaM4aRunUnit(
       }
       let hold: Awaited<ReturnType<M4aInstallationHold['hold']>>;
       try {
-        // Held until the transaction has ended (`orchestrate`): after its COMMIT, or after it rolled back.
+        // Held until it is known how the transaction ended (`orchestrate`); for good when that is not known.
         hold = await installation.hold();
       } catch {
         // A source that cannot hold it now holds nothing: the transaction writes nothing on evidence.
@@ -378,11 +378,15 @@ export class PrismaM4aOrchestrationStore extends PrismaM4aRecords implements M4a
     context: M4aRequestContext | null,
     body: (u: M4aRunUnit) => Promise<T>,
   ): Promise<T> {
-    // What the unit held of the installation is let go only once the transaction has ended: `$transaction` settles
-    // after its COMMIT (or its rollback), and the hook after the commit has run by then.
+    // What the unit held of the installation is let go only once it is known how the transaction ended: after its
+    // COMMIT, or after it failed before the COMMIT was asked for. When the client failed after asking for it, the COMMIT
+    // may have been applied or may still be: the hold is kept for good (fail closed; a durable installation that the
+    // transaction itself locks is a prerequisite of ADR 0057, Delivery).
     const held: (() => void)[] = [];
-    try {
-      return await this.transact(operation, ids, (tx) =>
+    return this.transact(
+      operation,
+      ids,
+      (tx) =>
         body(
           m4aOneTime(
             prismaM4aRunUnit(
@@ -396,12 +400,15 @@ export class PrismaM4aOrchestrationStore extends PrismaM4aRecords implements M4a
             context,
           ),
         ),
-      );
-    } finally {
-      for (const release of held.splice(0)) {
-        release();
-      }
-    }
+      (end) => {
+        if (end === 'unknown') {
+          return;
+        }
+        for (const release of held.splice(0)) {
+          release();
+        }
+      },
+    );
   }
 
   /** The attempt ID planned for a run, for the lookup after an unknown outcome (read before the transaction). */

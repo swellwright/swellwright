@@ -30,18 +30,21 @@
 //     owner's and that the run's attempt is `lost`, unresolved and the holder of its guard (the evidence's transaction
 //     checks it all again), so nobody else has the receiver asked; the receiver is asked only through the authority
 //     behind the composition's own port, and only to inspect:
-//     `inspectRefusal` writes nothing and sends nothing, and answers a proof only for a final refusal it recorded of
-//     exactly this attempt, envelope, operation, approval and source, at its installation (epoch and host key), which
-//     its answer names. An attempt it never saw, one it admitted (whatever the slot shows), one it refused without a
-//     record, or a revocation of the approval prove nothing: `not_proven`, and the guard stays held;
+//     `inspectRefusal` writes nothing and sends nothing; whenever it can answer at all it answers what its look finds of
+//     the slot, at its installation (epoch and host key), which its answer names, and its final refusal of exactly this
+//     attempt, envelope, operation, approval and source only when it recorded one. An attempt it never saw, one it
+//     admitted (whatever the slot shows), one it refused without a record, or a revocation of the approval have no
+//     refusal: the look is recorded all the same (so it makes earlier evidence stale), `not_proven`, and the guard
+//     stays held. A receiver that cannot answer records nothing;
 //   - the installation is read last before the receiver is asked and again after it answered; the time of the look is
 //     the composition's clock read before the receiver was asked; the look's and the evidence's IDs are made here;
 //   - the look and the receiver's names are sealed from the answer of THIS call (`m4aIssueNoEffect`), and only the
 //     store's one writer of the evidence (`recordNoEffectEvidence`) takes them, under the locks of the run and its slot,
-//     with the installation held through its commit. It releases nothing: the resolution is the person's own
+//     with the installation held through its commit: it records the look whatever it shows, and evidence on it only
+//     when it shows no effect of exactly that refusal. It releases nothing: the resolution is the person's own
 //     transaction (`M4aOrchestrationStore.resolve`), which checks the evidence again when it uses it;
-//   - evidence whose commit is unknown is read back by its own ID before anything else, and never written again in
-//     that pass; no proof is kept for a later pass.
+//   - a write whose commit is unknown is read back by its own IDs (the evidence, then the look) before anything else, and
+//     never written again in that pass; no proof is kept for a later pass.
 //
 // Every call of the store and of the installation source is made only while the composition is not stopped (closed), and
 // the receiver is asked only then: after a stop nothing more is asked or written, a late answer included. The calls
@@ -86,7 +89,7 @@ export type M4aDecisionsStore = Pick<
   M4aOrchestrationStore,
   'recordRevocationAck' | 'readLost' | 'recordNoEffectEvidence'
 > &
-  Pick<M4aRecordReads, 'getRequest' | 'getRevocation' | 'getEvidence'>;
+  Pick<M4aRecordReads, 'getRequest' | 'getRevocation' | 'getEvidence' | 'getObservation'>;
 
 /** Why a pass left a revocation pending: the next pass asks again. */
 export const M4A_REVOKE_PENDING = [
@@ -123,7 +126,10 @@ export type M4aRevokeAdvance =
   /** The composition was stopped during the pass: nothing more was asked or written. */
   | { readonly kind: 'stopped' };
 
-/** Why a pass gathered no evidence of no effect: the guard stays held, and nothing was written. */
+/**
+ * Why a pass gathered no evidence of no effect: the guard stays held. Nothing was written, but for `not_refused` and
+ * `evidence_refused`, whose look of the slot the store recorded (without evidence).
+ */
 export const M4A_NO_EFFECT_UNPROVEN = [
   /** The store holds no lost, unresolved attempt for the run: nobody is asked. */
   'attempt_not_lost',
@@ -133,8 +139,10 @@ export const M4A_NO_EFFECT_UNPROVEN = [
   'installation_changed',
   /** The installation could not be read: nobody is asked, nothing is recorded. */
   'installation_unavailable',
-  /** The receiver holds no final, recorded refusal of exactly this attempt (or is down, busy, or cannot tell). */
+  /** The receiver cannot answer (down, the look not answered), or answered with no final, recorded refusal of exactly this attempt. */
   'not_refused',
+  /** The receiver named a refusal, but its look does not show no effect of it now (the store recorded the look alone). */
+  'evidence_refused',
   /** The receiver failed, or answered for something else than this attempt at this installation. */
   'receiver_failed',
   /** The record of the evidence may have committed and was not found on the read back. */
@@ -382,19 +390,25 @@ export function createM4aDecisions(deps: M4aDecisionsDeps): M4aDecisions {
       return notProven('receiver_failed');
     }
     if (proof === null) {
+      // The receiver could not answer at all: nothing is recorded.
       return notProven('not_refused');
     }
     if (stopped()) {
       // A late answer of a stopped composition is never recorded.
       throw new Stopped();
     }
-    const { finding, refused } = proof;
-    // The answer names the receiver's own record: it must be of this attempt, at the installation the plan was bound to.
+    const { finding, receiver, refused } = proof;
+    // The answer names the receiver's installation, and its own record when it holds one: of this attempt, at the
+    // installation the plan was bound to.
     if (
-      refused.attemptId !== request.attemptId ||
-      refused.targetEpoch !== binding.targetEpoch ||
-      refused.hostPin !== binding.hostPin ||
-      finding.targetEpoch !== refused.targetEpoch
+      receiver.targetEpoch !== binding.targetEpoch ||
+      receiver.hostPin !== binding.hostPin ||
+      finding.targetEpoch !== receiver.targetEpoch ||
+      (refused !== null &&
+        (refused.attemptId !== request.attemptId ||
+          refused.targetEpoch !== receiver.targetEpoch ||
+          refused.hostPin !== receiver.hostPin ||
+          refused.envelopeHash !== binding.envelopeHash))
     ) {
       return notProven('receiver_failed');
     }
@@ -418,7 +432,7 @@ export function createM4aDecisions(deps: M4aDecisionsDeps): M4aDecisions {
         purpose: 'reconcile',
         observedAt: askedAt,
         targetAlias: request.plan.targetAlias,
-        targetEpoch: refused.targetEpoch,
+        targetEpoch: receiver.targetEpoch,
         accessRevision: before.accessRevision,
         destinationRevision: before.destinationRevision,
         slot: finding.slot,
@@ -427,18 +441,25 @@ export function createM4aDecisions(deps: M4aDecisionsDeps): M4aDecisions {
         // From the live answer of the receiver to this call, and from nowhere else.
         noLateWriter: finding.noLateWriter,
         ledger: finding.ledger,
-        hostPin: refused.hostPin,
-        envelopeHash: refused.envelopeHash,
-        operation: refused.operation,
-        approvalId: refused.approvalId,
-        sourceAttemptId: refused.sourceAttemptId,
-        refusalSeq: refused.refusalSeq,
+        hostPin: receiver.hostPin,
+        // The envelope the look was made for; the receiver's record of a refusal named the same one (checked above).
+        envelopeHash: binding.envelopeHash,
+        operation: refused?.operation ?? null,
+        approvalId: refused?.approvalId ?? null,
+        sourceAttemptId: refused?.sourceAttemptId ?? null,
+        refusalSeq: refused?.refusalSeq ?? null,
       });
     } catch {
       return notProven('receiver_failed');
     }
+    /** The look alone: what the receiver answered shows no effect of no refusal of it. */
+    const lookOnly = (): M4aNoEffectPrepare =>
+      notProven(refused === null ? 'not_refused' : 'evidence_refused');
     try {
       const write = await call(() => store.recordNoEffectEvidence({ evidence: sealed, authority }));
+      if (write.evidence === null) {
+        return lookOnly();
+      }
       return {
         kind: 'prepared',
         evidenceId: write.evidence.evidenceId,
@@ -450,11 +471,18 @@ export function createM4aDecisions(deps: M4aDecisionsDeps): M4aDecisions {
         throw error;
       }
     }
-    // An unknown commit: read back by this pass's own evidence ID before anything else, and never written again in it.
+    // An unknown commit: read back by this pass's own IDs before anything else, and never written again in it. The look
+    // and its evidence commit together: evidence found is the outcome; a look found without it was recorded alone.
     try {
       const back = await call(() => store.getEvidence(evidenceId));
-      return back?.attemptId === request.attemptId && back.observationId === observationId
-        ? { kind: 'prepared', evidenceId, attemptId: back.attemptId, recorded: false }
+      if (back !== null) {
+        return back.attemptId === request.attemptId && back.observationId === observationId
+          ? { kind: 'prepared', evidenceId, attemptId: back.attemptId, recorded: false }
+          : notProven('evidence_unknown');
+      }
+      const seen = await call(() => store.getObservation(observationId));
+      return seen?.attemptId === request.attemptId && seen.runId === runId
+        ? lookOnly()
         : notProven('evidence_unknown');
     } catch (error) {
       if (error instanceof Stopped) {

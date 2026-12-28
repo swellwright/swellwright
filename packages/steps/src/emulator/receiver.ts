@@ -378,13 +378,16 @@ export interface M4aRefusalInspection {
 }
 
 /**
- * The receiver's final refusal of exactly the inspected attempt, from ONE turn of the receiver: what its look found of the
- * slot then, and what its own record of the refusal names. The names are the receiver's (its installation, its ledger
- * record), never copied from the request: the caller compares them with what it holds.
+ * The receiver's answer to an inspection of a lost attempt, from ONE turn of the receiver: what its look found of the slot
+ * then (always, whatever it shows: a later look that no longer supports earlier evidence must be recorded too), and its
+ * final refusal of exactly the inspected attempt when it holds one, or null. The names are the receiver's (its
+ * installation, its ledger record), never copied from the request: the caller compares them with what it holds.
  */
 export interface M4aRefusalProof {
   /** The finding of the look made in the same turn, as `observe` would have answered it. */
   readonly finding: M4aObservationFinding;
+  /** The installation of the receiver that answered: its epoch and its host key. */
+  readonly receiver: { readonly targetEpoch: number; readonly hostPin: string };
   readonly refused: {
     /** The installation of the receiver that holds the record: its epoch and its host key. */
     readonly targetEpoch: number;
@@ -398,7 +401,7 @@ export interface M4aRefusalProof {
     readonly sourceAttemptId: string | null;
     /** The place of the refusal in the receiver order: a refusal without one is not final. */
     readonly refusalSeq: number;
-  };
+  } | null;
 }
 
 /**
@@ -413,14 +416,15 @@ export interface M4aEmulatorRevoker {
    */
   revoke(request: M4aRevocationRequest): M4aRevocationAck;
   /**
-   * Whether the receiver durably refused exactly this attempt (slice 4c.2), read in one turn and writing nothing (no
-   * dispatch, no ledger write): the proof, or null when it is not one. Null when the receiver is down or busy with an
-   * operation, the look would not be answered (another installation, another host key, a helper it cannot identify or
-   * that is not the trusted one, access that is not current, a binding that does not hash to itself), its ledger is not
-   * consistent, or its record of the attempt is anything but a recorded refusal (`state` `refused`, a refusal with its
-   * place in the order, no admission, no effect) of this envelope, this operation, this approval and this source. An
-   * attempt the receiver never saw, one it refused without recording, one it admitted (whatever the slot shows now), and
-   * a revocation of its approval are not proofs.
+   * What the receiver finds of the slot for this attempt and whether it durably refused exactly this attempt (slice
+   * 4c.2), read in one turn and writing nothing (no dispatch, no ledger write). Null only when the receiver cannot answer
+   * at all: it is down, the request is not readable or names the wrong operation, or the look would not be answered
+   * (another installation, another host key, a helper it cannot identify or that is not the trusted one, access that is
+   * not current, a binding that does not hash to itself). Otherwise the finding, with `refused` null unless its ledger is
+   * consistent, no operation is in hand, and its record of the attempt is a recorded refusal (`state` `refused`, a
+   * refusal with its place in the order, no admission, no effect) of this envelope, this operation, this approval and this
+   * source. An attempt the receiver never saw, one it refused without recording, one it admitted (whatever the slot shows
+   * now), and a revocation of its approval have no refusal.
    */
   inspectRefusal(request: M4aRefusalInspection): M4aRefusalProof | null;
 }
@@ -776,20 +780,28 @@ export class M4aReceiverEmulator {
       return null;
     }
     const binding = request.data.attempt.binding;
-    // An operation in hand may change the slot within this turn: nothing it shows now is a proof.
-    if (this.busy || (operation === 'create') !== (binding.direction === 'apply')) {
+    if ((operation === 'create') !== (binding.direction === 'apply')) {
       return null;
     }
     const seen = this.look(request.data);
+    if (seen.kind !== 'terminal' || binding.hostPin !== this.hostPin) {
+      return null;
+    }
+    const answer = (refused: NonNullable<M4aRefusalProof['refused']> | null): M4aRefusalProof =>
+      Object.freeze({
+        finding: Object.freeze({ ...seen.finding }),
+        receiver: Object.freeze({ targetEpoch: this.targetEpoch, hostPin: this.hostPin }),
+        refused,
+      });
+    // An operation in hand may change the slot within this turn: what the look shows is answered, and no refusal.
     if (
-      seen.kind !== 'terminal' ||
+      this.busy ||
       seen.finding.ledger !== 'consistent' ||
       seen.finding.noLateWriter !== 'proven' ||
       seen.finding.envelopeHash !== binding.envelopeHash ||
-      seen.finding.targetEpoch !== this.targetEpoch ||
-      binding.hostPin !== this.hostPin
+      seen.finding.targetEpoch !== this.targetEpoch
     ) {
-      return null;
+      return answer(null);
     }
     const known = this.ledger.records.get(binding.attemptId);
     if (
@@ -807,11 +819,10 @@ export class M4aReceiverEmulator {
       known.approvalId !== approval.data ||
       known.sourceAttemptId !== binding.rollbackOfAttemptId
     ) {
-      return null;
+      return answer(null);
     }
-    return Object.freeze({
-      finding: Object.freeze({ ...seen.finding }),
-      refused: Object.freeze({
+    return answer(
+      Object.freeze({
         targetEpoch: this.targetEpoch,
         hostPin: this.hostPin,
         attemptId: known.attemptId,
@@ -821,7 +832,7 @@ export class M4aReceiverEmulator {
         sourceAttemptId: known.sourceAttemptId,
         refusalSeq: known.refusalSeq,
       }),
-    });
+    );
   }
 
   /**
