@@ -825,7 +825,7 @@ Slice 6 (2026-12-28; read only, no API, database or executor change; execution s
 - A look at the screen with made-up runs is `apps/web/dev/m4a-preview.html`, served only by the development server
   (the product build starts from `index.html`); it answers every `/api/` call itself and has no fall-back to a real
   server. See `apps/web/README.md`.
-- Not covered: the screen in a browser against a real API with a real session; the confirmations of slice 7.
+- Not covered: the screen in a browser against a real API with a real session; the console's confirmations, which come with the slice that connects execution.
 
 Slice 7 (2026-12-28; tests and documentation only, emulator only; no product code, route, migration or screen
 changes, and execution stays disabled in every build):
