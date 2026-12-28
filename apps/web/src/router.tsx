@@ -45,6 +45,7 @@ const RunsPage = lazy(() =>
 const ScriptsPage = lazy(() =>
   import('./commands/scripts-page.js').then((m) => ({ default: m.ScriptsPage })),
 );
+const M4aPage = lazy(() => import('./m4a/m4a-page.js').then((m) => ({ default: m.M4aPage })));
 const ArtifactsPage = lazy(() =>
   import('./operations/artifacts-page.js').then((m) => ({ default: m.ArtifactsPage })),
 );
@@ -243,6 +244,16 @@ function ArtifactsRoute() {
   );
 }
 
+/** The lab marker of M4a (ADR 0057): a saved run is read with `runs:read`; the screen sends no write. Exported for tests. */
+export function M4aRoute() {
+  const { t } = useTranslation('nav');
+  return (
+    <Guarded permission="runs:read" title={t('m4a')}>
+      <M4aPage />
+    </Guarded>
+  );
+}
+
 /** A page of the connected panel: it reads it, so `panel:read` opens it; what changes the connection asks for more. */
 function PanelRoute({ title, page }: { title: string; page: ReactNode }) {
   return (
@@ -364,6 +375,7 @@ export const routes: RouteObject[] = [
           { path: relative(D.OPERATIONS.RUNS), element: <RunsRoute /> },
           { path: relative(D.OPERATIONS.SCRIPTS), element: <ScriptsRoute /> },
           { path: relative(D.OPERATIONS.ARTIFACTS), element: <ArtifactsRoute /> },
+          { path: relative(D.OPERATIONS.M4A), element: <M4aRoute /> },
           { path: relative(D.PANEL.ROOT), element: <AreaIndex area="panel" /> },
           { path: relative(D.PANEL.CONNECTION), element: <ConnectionRoute /> },
           { path: relative(D.PANEL.PROFILES), element: <ProfilesRoute /> },

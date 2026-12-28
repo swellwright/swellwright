@@ -790,8 +790,40 @@ The commands of slice 5 (PR 5b, 2026-12-28):
   and the product's disabled answer with no row written. The rollback case moves the one shared clock during the send,
   as the executor's tests do: a look is taken as the effect only when it is later than the send, so a clock that stands
   still makes the attempt `lost` (`verification_unavailable`), which fails closed.
-- Not covered: a real disconnect at COMMIT of a command; the uniqueness of the receiver authority across processes; the
-  UI (slice 6).
+- Not covered: a real disconnect at COMMIT of a command; the uniqueness of the receiver authority across processes.
+
+Slice 6 (2026-12-28; read only, no API, database or executor change; execution still disabled in every build):
+
+- The console has a screen "Operations, M4a lab marker" (`/dashboard/operations/m4a?run=<run ID>`, behind `runs:read`) that
+  opens one saved run by its ID and shows what the server recorded: the plan, the approval with its revocation, the
+  attempt, its guard, the observations, the resolution, the link to a rollback and the events. There is no list of
+  runs, so "no runs" is never said. It makes exactly two kinds of request, `GET /runs/{id}` and
+  `GET /runs/{id}/events?after=`; the client has no function that sends anything else, and the source is held by a test
+  to contain none (no verb other than GET, no switch, no environment variable, no stored flag, no import of a fixture).
+- The controls the design needs (request a run, approve, reject, revoke, request a rollback, resolve a lost attempt)
+  are drawn off, each with the reason, and have no handler. The working confirmations (the step-up with its code, the
+  evidence reference, the fresh read before a decision) are slice 7, together with the proof against the emulator: this
+  slice neither builds nor probes them.
+- Wording follows the rules of this ADR and is held by tests on the contract's own fixtures: a claimed send is not an
+  admission (only the receiver's record is); an unknown outcome is never drawn as success; staleness is the server's
+  `stale` state, never a deadline compared with the browser's clock; a revocation that is pending is only "asked for, not confirmed as in effect" (never that the approval stays in force: it may be out of date at once), and one in effect neither undoes an admission nor releases the slot; a `rollback_partial` is "only partly confirmed" with what is still open and no claim about the marker, and a linked run is not said to undo the other; a `lost` attempt stays `lost` after its guard is
+  released, and the release is not a success; an emulator run says that no host was contacted, and every run says that
+  this build does not execute.
+- The poll is serial: one request at a time, the snapshot and then the events after the last number seen, page by
+  page, and the snapshot again even when there is no new event (an approval goes stale without one). A change of run
+  starts from nothing: the request under way is stopped (both reads take an abort signal), a late answer for the run
+  before is ignored. The watch has no notion of a session: the API gives the client no session identity, and the console
+  keeps one cache per account, so a new sign-in of the same account does not restart it (an end of the session shows as
+  a 401, which takes the data away). Every request is bounded (10 seconds); one that hangs
+  blocks neither the next poll nor a change of run. A failed poll keeps what was read and marks it out of date; 401, 403
+  and 404 take the data away by their status, read from the headers without waiting for the body (an envelope, a page,
+  nothing, or a body that never ends; the two reads ask for that, the shared client is unchanged for every other call); an answer for another run than the one asked for, events that do
+  not continue the ones read, and an empty page whose `nextAfter` is not the `after` asked for are refused as invalid
+  and never move the cursor.
+- A look at the screen with made-up runs is `apps/web/dev/m4a-preview.html`, served only by the development server
+  (the product build starts from `index.html`); it answers every `/api/` call itself and has no fall-back to a real
+  server. See `apps/web/README.md`.
+- Not covered: the screen in a browser against a real API with a real session; the confirmations of slice 7.
 
 Reused rather than rebuilt: `planRun` (creation and `queue` are separate steps there), the PostgreSQL run store with
 its lock, fence and events, and strict audit inside a caller's transaction. No new scheduler, queue or general policy

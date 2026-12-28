@@ -36,7 +36,7 @@ export default defineConfig(
   {
     // node:test registers suites and tests as top-level calls; their returned promises are not awaited. The same holds
     // for a suite that a package exports for its stores to run (`src/testing`).
-    files: ['**/*.test.ts', '**/src/testing/**/*.ts'],
+    files: ['**/*.test.ts', '**/*.test.tsx', '**/src/testing/**/*.ts'],
     rules: {
       '@typescript-eslint/no-floating-promises': 'off',
       '@typescript-eslint/no-extraneous-class': 'off',

@@ -16,6 +16,7 @@ export const nav = {
   scripts: 'Scripts',
   scenarios: 'Scenarios',
   schedules: 'Schedules',
+  m4a: 'M4a lab marker',
 
   monitoring: 'Monitoring',
   probes: 'Probes',
