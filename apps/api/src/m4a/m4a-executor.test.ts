@@ -2335,11 +2335,12 @@ function suite(backend: Backend, skip: string | false): void {
           reads.failAt = reads.count + 1;
           assert.equal(await pass(), 'installation_unavailable');
           assert.equal(t.emulator.inspectionsAsked(), asked);
-          // Its revisions moved after the receiver answered: the look was not made with the access of now.
+          // Its revisions moved after the receiver answered: the answer is recorded, with no evidence on it.
           reads.changeAt = reads.count + 2;
           assert.equal(await pass(), 'installation_changed');
           assert.equal(t.emulator.inspectionsAsked(), asked + 1);
-          assert.deepEqual(await t.store.listObservations(ids.run), []);
+          assert.equal((await t.store.listObservations(ids.run)).length, 1);
+          t.emulator.clock.advance(SEC);
           // The store's own hold of the installation is another host key: nothing is written either.
           t.installed.value = {
             ...installationOf(),
@@ -2349,10 +2350,95 @@ function suite(backend: Backend, skip: string | false): void {
             port.prepareNoEffect(ids.run, resolver(ids.run)),
             resolutionRefused('evidence_insufficient'),
           );
-          assert.deepEqual(await t.store.listObservations(ids.run), []);
+          assert.equal((await t.store.listObservations(ids.run)).length, 1);
           t.installed.value = installationOf();
           preparedOf(await port.prepareNoEffect(ids.run, resolver(ids.run)));
           assert.equal(t.emulator.mutations().total, 0);
+        },
+      );
+
+      its(
+        'records the answer of the receiver when the installation cannot be read after it, so older evidence is stale',
+        async (t) => {
+          const n = 0x20e;
+          const reads = { count: 0, failAt: -1 };
+          const installation = {
+            current: () => {
+              reads.count += 1;
+              return reads.count === reads.failAt
+                ? Promise.reject(new Error('the installation could not be read'))
+                : Promise.resolve(installationOf());
+            },
+          };
+          const port = executionOf(t, t.emulator.port, { installation });
+          assert.ok(port !== null);
+          const { ids } = await refusedLost(t, port, n);
+          const first = preparedOf(await port.prepareNoEffect(ids.run, resolver(ids.run)));
+          // A foreign file appears; the next pass reads the installation, asks, and its read after the answer fails.
+          t.emulator.placeForeignEntry('file');
+          t.emulator.clock.advance(SEC);
+          reads.failAt = reads.count + 2;
+          assert.deepEqual(await port.prepareNoEffect(ids.run, resolver(ids.run)), {
+            kind: 'not_proven',
+            reason: 'installation_unavailable',
+          });
+          assert.equal(reads.count, reads.failAt);
+          const looks = await t.store.listObservations(ids.run);
+          assert.equal(looks.length, 2);
+          assert.equal(looks.at(-1)?.slot, 'present_foreign');
+          await assert.rejects(
+            t.store.resolve(resolutionOf(n, first.evidenceId)),
+            resolutionRefused('evidence_stale'),
+          );
+          await assertHeld(t, ids);
+        },
+      );
+
+      its(
+        'reads the look back before its evidence after an unknown commit: a commit between the reads is no look alone',
+        async (t) => {
+          const n = 0x20f;
+          const late: { input: Parameters<M4aExecutionStore['recordNoEffectEvidence']>[0] | null } =
+            {
+              input: null,
+            };
+          const written = { evidenceId: '' };
+          // The write's answer is lost before it committed; it commits right after the first read back.
+          const commitLate = async (): Promise<void> => {
+            const input = late.input;
+            if (input !== null) {
+              late.input = null;
+              await t.store.recordNoEffectEvidence(input);
+            }
+          };
+          const store = storeOf(t, {
+            recordNoEffectEvidence: (input) => {
+              late.input = input;
+              written.evidenceId = input.evidence.evidenceId;
+              return Promise.reject(new Error('the answer of the commit was lost'));
+            },
+            getObservation: async (observationId) => {
+              const seen = await t.store.getObservation(observationId);
+              await commitLate();
+              return seen;
+            },
+            getEvidence: async (evidenceId) => {
+              const back = await t.store.getEvidence(evidenceId);
+              await commitLate();
+              return back;
+            },
+          });
+          const port = executionOf(t, t.emulator.port, { store });
+          assert.ok(port !== null);
+          const { ids } = await refusedLost(t, port, n);
+          // Both committed together; what the pass read first saw neither: unknown, never a look recorded alone.
+          assert.deepEqual(await port.prepareNoEffect(ids.run, resolver(ids.run)), {
+            kind: 'not_proven',
+            reason: 'evidence_unknown',
+          });
+          assert.equal((await t.store.getEvidence(written.evidenceId))?.attemptId, ids.attempt);
+          assert.equal((await t.store.listObservations(ids.run)).length, 1);
+          await assertHeld(t, ids);
         },
       );
 

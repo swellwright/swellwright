@@ -36,8 +36,10 @@
 //     admitted (whatever the slot shows), one it refused without a record, or a revocation of the approval have no
 //     refusal: the look is recorded all the same (so it makes earlier evidence stale), `not_proven`, and the guard
 //     stays held. A receiver that cannot answer records nothing;
-//   - the installation is read last before the receiver is asked and again after it answered; the time of the look is
-//     the composition's clock read before the receiver was asked; the look's and the evidence's IDs are made here;
+//   - the installation is read last before the receiver is asked and again after it answered; a change or a failed
+//     read after the answer withholds the evidence but not the look, which is recorded whenever the receiver answered and
+//     the composition is not stopped; the time of the look is the composition's clock read before the receiver was asked;
+//     the look's and the evidence's IDs are made here;
 //   - the look and the receiver's names are sealed from the answer of THIS call (`m4aIssueNoEffect`), and only the
 //     store's one writer of the evidence (`recordNoEffectEvidence`) takes them, under the locks of the run and its slot,
 //     with the installation held through its commit: it records the look whatever it shows, and evidence on it only
@@ -135,9 +137,12 @@ export const M4A_NO_EFFECT_UNPROVEN = [
   'attempt_not_lost',
   /** The composition's receiver has no authority beside its port: nobody is asked. */
   'receiver_unavailable',
-  /** The installation is not the one the run's plan was bound to, or it changed while the receiver was asked. */
+  /**
+   * The installation is not the one the run's plan was bound to (nobody is asked), or it changed while the receiver was
+   * asked (its answer is recorded, with no evidence).
+   */
   'installation_changed',
-  /** The installation could not be read: nobody is asked, nothing is recorded. */
+  /** The installation could not be read: before the receiver, nobody is asked; after its answer, as for a change. */
   'installation_unavailable',
   /** The receiver cannot answer (down, the look not answered), or answered with no final, recorded refusal of exactly this attempt. */
   'not_refused',
@@ -412,13 +417,17 @@ export function createM4aDecisions(deps: M4aDecisionsDeps): M4aDecisions {
     ) {
       return notProven('receiver_failed');
     }
-    // Again after the answer: an installation that changed meanwhile, its revisions included, records nothing.
+    // Again after the answer: an installation that changed meanwhile, its revisions included, or that cannot be read,
+    // withholds the evidence. The answer itself is recorded all the same (only a stop records nothing): a look that no
+    // longer supports earlier evidence must not be lost.
     const after = await installed(request.plan);
-    if (typeof after === 'string' || !m4aSameLookInstallation(before, after)) {
-      return notProven(
-        after === 'unavailable' ? 'installation_unavailable' : 'installation_changed',
-      );
-    }
+    const withheld: M4aNoEffectUnproven | null =
+      after === 'unavailable'
+        ? 'installation_unavailable'
+        : after === 'changed' || !m4aSameLookInstallation(before, after)
+          ? 'installation_changed'
+          : null;
+    const kept = withheld === null ? refused : null;
     // Made here, for this pass: no caller names them, and no two looks or pieces of evidence share one.
     const observationId = uuidv7(askedAt);
     const evidenceId = uuidv7(askedAt);
@@ -444,17 +453,18 @@ export function createM4aDecisions(deps: M4aDecisionsDeps): M4aDecisions {
         hostPin: receiver.hostPin,
         // The envelope the look was made for; the receiver's record of a refusal named the same one (checked above).
         envelopeHash: binding.envelopeHash,
-        operation: refused?.operation ?? null,
-        approvalId: refused?.approvalId ?? null,
-        sourceAttemptId: refused?.sourceAttemptId ?? null,
-        refusalSeq: refused?.refusalSeq ?? null,
+        // A withheld refusal is sealed as none: the store records the look alone.
+        operation: kept?.operation ?? null,
+        approvalId: kept?.approvalId ?? null,
+        sourceAttemptId: kept?.sourceAttemptId ?? null,
+        refusalSeq: kept?.refusalSeq ?? null,
       });
     } catch {
       return notProven('receiver_failed');
     }
-    /** The look alone: what the receiver answered shows no effect of no refusal of it. */
+    /** The look alone: the evidence was withheld, or what the receiver answered shows no effect of no refusal of it. */
     const lookOnly = (): M4aNoEffectPrepare =>
-      notProven(refused === null ? 'not_refused' : 'evidence_refused');
+      notProven(withheld ?? (refused === null ? 'not_refused' : 'evidence_refused'));
     try {
       const write = await call(() => store.recordNoEffectEvidence({ evidence: sealed, authority }));
       if (write.evidence === null) {
@@ -472,17 +482,19 @@ export function createM4aDecisions(deps: M4aDecisionsDeps): M4aDecisions {
       }
     }
     // An unknown commit: read back by this pass's own IDs before anything else, and never written again in it. The look
-    // and its evidence commit together: evidence found is the outcome; a look found without it was recorded alone.
+    // and its evidence commit together, so the look is read first: once it is there, the evidence is too if it was
+    // written (a commit between two reads cannot make a look look alone); no look yet is unknown.
     try {
-      const back = await call(() => store.getEvidence(evidenceId));
-      if (back !== null) {
-        return back.attemptId === request.attemptId && back.observationId === observationId
-          ? { kind: 'prepared', evidenceId, attemptId: back.attemptId, recorded: false }
-          : notProven('evidence_unknown');
-      }
       const seen = await call(() => store.getObservation(observationId));
-      return seen?.attemptId === request.attemptId && seen.runId === runId
-        ? lookOnly()
+      if (seen?.attemptId !== request.attemptId || seen.runId !== runId) {
+        return notProven('evidence_unknown');
+      }
+      const back = await call(() => store.getEvidence(evidenceId));
+      if (back === null) {
+        return lookOnly();
+      }
+      return back.attemptId === request.attemptId && back.observationId === observationId
+        ? { kind: 'prepared', evidenceId, attemptId: back.attemptId, recorded: false }
         : notProven('evidence_unknown');
     } catch (error) {
       if (error instanceof Stopped) {

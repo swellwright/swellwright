@@ -603,8 +603,12 @@ Slice 4c.2 (2026-12-28; emulator only, no route, no UI, no migration, execution 
   create: empty; a remove: the marker of its source) with no late writer and a consistent ledger, is within the
   300-second window at the clock read after the installation was held, and is the newest look of the slot; otherwise
   the look commits alone (`evidence` null, `unproven` the reason) and the composition answers `not_proven`. It
-  releases nothing and has no audit of its own. An unknown commit is read back by its own IDs (the evidence, then the
-  look); no proof is kept for a later pass.
+  releases nothing and has no audit of its own. Once the receiver has answered, the look is always recorded: an
+  installation that changed or could not be read after the answer withholds only the evidence (its refusal is sealed
+  as none). Only a stop of the composition records nothing; an answer not yet recorded is not yet a fact, so there is
+  no marker of an inspection in progress, and a resolution that commits before the look is recorded is simply ordered
+  before it. An unknown commit is read back by its own IDs, the look first and then the evidence (both commit
+  together, so a commit between the two reads cannot show a look alone); no proof is kept for a later pass.
 - The resolution: `M4aOrchestrationStore.resolve` is the one release of a lost guard (`proven_no_effect`), on the
   authority of an owner with a fresh step-up, replays included, under the locks of the run, the key and the slot. It
   needs the run's lost attempt, unresolved and the holder of its guard, and evidence the store holds for it on a
