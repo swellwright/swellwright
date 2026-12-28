@@ -543,11 +543,11 @@ export class PrismaM4aOrchestrationStore extends PrismaM4aRecords implements M4a
 
   async readLost(given: M4aLostReadInput): Promise<M4aLostRead> {
     const input = m4aSnapshot(given);
-    // Checked as a value: a caller outside the type system may pass anything; the transaction refuses it then.
-    const attemptId = m4aIdOrNull(input.runId) === null ? null : await this.attemptOf(input.runId);
+    // Nothing is looked up before the transaction: it writes nothing, so no outcome of it needs an attempt ID, and the
+    // purpose of the authority is judged before the database is read.
     return this.orchestrate(
       'readLost',
-      { runId: input.runId, attemptId },
+      { runId: input.runId, attemptId: null },
       m4aAuthorityContext(input.authority),
       (u) => m4aReadLost(u, input),
     );
