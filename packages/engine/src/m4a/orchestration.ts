@@ -59,11 +59,11 @@ import {
   M4A_ERROR_MESSAGES,
   M4A_EVIDENCE_MAX_AGE_SECONDS,
   M4A_OUTCOMES_FOR_DIRECTION,
-  M4aErrorCodeSchema,
+  M4aKeptErrorCodeSchema,
   type CreateM4aRunRequest,
   type M4aDecisionRequest,
   type M4aDirection,
-  type M4aErrorCode,
+  type M4aKeptErrorCode,
   type M4aOutcome,
   type M4aPlan,
   type M4aStaleReason,
@@ -594,7 +594,7 @@ export interface M4aSettleInput {
    */
   readonly failedStep?: {
     readonly index: number;
-    readonly code: M4aErrorCode;
+    readonly code: M4aKeptErrorCode;
   };
   /**
    * The send token the winning claim of the send was given (`claimDispatch`). On the fence of that claim every outcome,
@@ -934,6 +934,11 @@ async function authorize(
     if (digest === null || authority.commandDigest !== digest) {
       throw new M4aAuthorityError('authority_mismatch');
     }
+  } else if (authority.commandDigest !== null) {
+    // What is not a person's command (a cancel, the owner's read of a lost attempt, the gathering of evidence of no
+    // effect) takes only an authority for no command (ADR 0057): the authority a POST sealed for its command, a
+    // resolution's included, stands for that command alone and never asks a receiver or records a look.
+    throw new M4aAuthorityError('authority_mismatch');
   }
   const row = await u.session(authority.sessionId);
   const now = clock(u);
@@ -1732,9 +1737,10 @@ export async function m4aSettle(u: M4aRunUnit, given: M4aSettleInput): Promise<M
   if (input.sendToken !== undefined && input.sendToken !== null) {
     m4aAssertId(input.sendToken, 'The send token');
   }
-  let failedCode: M4aErrorCode | null = null;
+  let failedCode: M4aKeptErrorCode | null = null;
   if (input.failedStep !== undefined) {
-    const parsed = M4aErrorCodeSchema.safeParse(input.failedStep.code);
+    // Only a code a refusal is kept with, as the step of the run store takes (`m4aStepFailure`).
+    const parsed = M4aKeptErrorCodeSchema.safeParse(input.failedStep.code);
     if (!parsed.success || !Number.isSafeInteger(input.failedStep.index)) {
       return invalid('A failed step is named by its index and a code of the contract.');
     }

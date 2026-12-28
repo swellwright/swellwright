@@ -344,6 +344,9 @@ const COMMAND_WRITES: ReadonlySet<PropertyKey> = new Set([
  * a value that is no authority) is passed on as it is, so every refusal of the authority is still the store's own. The
  * store itself (`raw`) takes only an authority bound to its input.
  */
+/** The stores `m4aCommandBound` made: the shared contract refuses to be given one (it binds the store itself). */
+const COMMAND_BOUND = new WeakSet<object>();
+
 export function m4aCommandBound<S extends object>(store: S): S {
   const bind = (given: unknown): unknown => {
     if (typeof given !== 'object' || given === null) {
@@ -374,7 +377,7 @@ export function m4aCommandBound<S extends object>(store: S): S {
       }),
     };
   };
-  return new Proxy(store, {
+  const bound = new Proxy(store, {
     get(target, property) {
       const value: unknown = Reflect.get(target, property, target);
       if (typeof value !== 'function') {
@@ -386,6 +389,8 @@ export function m4aCommandBound<S extends object>(store: S): S {
         : (...args: unknown[]) => method.apply(target, args);
     },
   });
+  COMMAND_BOUND.add(bound);
+  return bound;
 }
 
 interface Suite extends M4aOrchestrationUnderTest {
@@ -416,6 +421,11 @@ async function withSuite(
     ...(given === 'none' ? {} : { installation }),
   });
   try {
+    // The store itself: one bound already would bind the authorities of the tests of the binding (`raw`) as well.
+    assert.ok(
+      !COMMAND_BOUND.has(t.store),
+      'the contract is given the store itself, not one bound by m4aCommandBound',
+    );
     await t.sessions.put(m4aSessionRow(OWNER_SESSION, OWNER));
     await t.sessions.put(m4aSessionRow(REQUESTER_SESSION, REQUESTER));
     await body({
@@ -829,6 +839,21 @@ export function runM4aOrchestrationContract(
             ids.run,
           );
         }
+        // What is no person's command takes no authority of a command: a cancel, and the owner's read of a lost attempt
+        // (the first step of gathering evidence), each refused before anything is read or written.
+        const cancelling = boundTo('cancel', ids.run, { request: 'cancel' });
+        await nothingWritten(
+          () => t.raw.cancel({ runId: ids.run, authority: cancelling }),
+          ids.run,
+        );
+        await nothingWritten(
+          () =>
+            t.raw.readLost({
+              runId: ids.run,
+              authority: boundTo('resolve', ids.run, resolve),
+            }),
+          ids.run,
+        );
         // The authority of exactly this revocation is taken.
         const revoked = await t.raw.requestRevoke({
           runId: ids.run,
@@ -1283,7 +1308,13 @@ export function runM4aOrchestrationContract(
         });
         assert.equal(deferred.state, 'pending');
         await t.runs.beginStep(claim, 0, { now: T0 + 9 * HOUR });
-        for (const code of ['test_failure', 'M4A_DISABLED', 'receiver printed: /etc/secret']) {
+        // A code only a command answers with (before anything is written) is no failure of a step either.
+        for (const code of [
+          'test_failure',
+          'M4A_DISABLED',
+          'receiver printed: /etc/secret',
+          'm4a_self_approval_unconfirmed',
+        ]) {
           await assert.rejects(
             t.runs.failStep(claim, 0, { now: T0, code, message: 'a test failure' }),
             InvalidDataError,
@@ -1540,6 +1571,20 @@ export function runM4aOrchestrationContract(
           }),
           InvalidDataError,
         );
+        // A code of the contract that only a command answers with, before anything is written, fails no step.
+        const events = await eventTypes(t, ids.run);
+        await assert.rejects(
+          t.store.settle({
+            claim,
+            outcome: lostOutcome(26),
+            failedStep: { index: 0, code: 'm4a_self_approval_unconfirmed' as never },
+            sendToken,
+          }),
+          InvalidDataError,
+        );
+        assert.deepEqual(await eventTypes(t, ids.run), events);
+        assert.equal((await t.runs.getSteps(ids.run))[0]?.state, 'running');
+        assert.equal((await t.store.getAttempt(ids.attempt))?.outcome?.outcome ?? null, null);
         const lost = await t.store.settle({
           claim,
           outcome: lostOutcome(26),

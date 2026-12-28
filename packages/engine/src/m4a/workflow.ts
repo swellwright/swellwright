@@ -9,10 +9,10 @@
 import {
   M4A_ERROR_MESSAGES,
   M4A_WORKFLOW_KEYS,
-  M4aErrorCodeSchema,
+  M4aKeptErrorCodeSchema,
   M4aErrorReasonSchema,
   type M4aDirection,
-  type M4aErrorCode,
+  type M4aKeptErrorCode,
   type M4aErrorReason,
 } from '@swellwright/contracts';
 
@@ -113,10 +113,12 @@ export function m4aHoldLost(runId: string): FenceLostError {
  * codes and cleaned messages.
  */
 export function m4aStepFailure(code: string): {
-  readonly code: M4aErrorCode;
+  readonly code: M4aKeptErrorCode;
   readonly message: string;
 } {
-  const parsed = M4aErrorCodeSchema.safeParse(code);
+  // Only a code a refusal is kept with: one that only a command answers with (`m4a_self_approval_unconfirmed`) is no
+  // failure of a step.
+  const parsed = M4aKeptErrorCodeSchema.safeParse(code);
   if (!parsed.success) {
     throw new InvalidDataError('A step of an M4a run fails only with a code of the contract.');
   }

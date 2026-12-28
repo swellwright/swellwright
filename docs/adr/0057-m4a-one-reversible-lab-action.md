@@ -734,7 +734,8 @@ The commands of slice 5 (PR 5b, 2026-12-28):
   validated body and, for a rollback, the run of its path), and hands the command to the port. Each write of a command
   (`requestRun`, `decide`, `requestRevoke`, `resolve`) recomputes the digest from its own input and refuses any other
   authority (`authority_mismatch`), before the session is read; a cancel, the owner's read of a lost attempt and the
-  gathering of evidence take an authority for no command. Nothing makes an authority single-use: a copy keeps its seal,
+  gathering of evidence take only an authority for no command, and refuse one sealed for a command (`authority_mismatch`,
+  before a receiver is asked or anything is read or written). Nothing makes an authority single-use: a copy keeps its seal,
   and bound to one exact command it can only ask for that command again, which is idempotent by its key and checked
   again under the store's locks, the session, its epoch, the role and the step-up included. Every identifier a command
   names (the run of its path, the key, the source attempt, the approval, the attempt and the evidence) is a lower-case

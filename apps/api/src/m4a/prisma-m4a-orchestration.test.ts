@@ -94,8 +94,6 @@ class StandOrchestration extends PrismaM4aOrchestrationStore {
     options: PrismaM4aOrchestrationOptions = {},
   ) {
     super(database, audit, planner, options);
-    // Driven as the boundary of the commands drives it: an authority for no command is bound to the write's own.
-    return m4aCommandBound(this);
   }
 
   /** The transaction this store opened last: a hook that pauses it can see who waits for its locks. */
@@ -242,7 +240,11 @@ function sessionsOf(database: Database): M4aTestSessions {
   };
 }
 
-async function make(options: M4aOrchestrationTestOptions): Promise<
+/**
+ * The store itself, for the shared contract: it binds an authority for no command itself (`m4aCommandBound`) and keeps
+ * the store as it is for its tests of the binding (`raw`), so nothing here may bind it first.
+ */
+async function makeRaw(options: M4aOrchestrationTestOptions): Promise<
   M4aOrchestrationUnderTest & {
     readonly database: Database;
     readonly open: (hooks?: M4aStoreHooks) => Promise<{
@@ -295,7 +297,20 @@ async function make(options: M4aOrchestrationTestOptions): Promise<
   };
 }
 
-runM4aOrchestrationContract('PostgreSQL', make, { skip });
+runM4aOrchestrationContract('PostgreSQL', makeRaw, { skip });
+
+/** The same, for the tests of this file: driven as the boundary of the commands drives it, each store bound. */
+async function make(options: M4aOrchestrationTestOptions) {
+  const made = await makeRaw(options);
+  return {
+    ...made,
+    store: m4aCommandBound(made.store),
+    open: async (hooks?: M4aStoreHooks) => {
+      const other = await made.open(hooks);
+      return { ...other, store: m4aCommandBound(other.store) };
+    },
+  };
+}
 
 type Made = Awaited<ReturnType<typeof make>>;
 type Other = Awaited<ReturnType<Made['open']>>;
