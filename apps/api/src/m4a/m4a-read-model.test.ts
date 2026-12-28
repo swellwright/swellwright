@@ -49,6 +49,8 @@ import {
 const runs = M4A_FIXTURES.runs;
 /** Before the examples' approvals run out (10:17), after every reservation of them. */
 const NOW = Date.parse('2026-12-26T10:05:00Z');
+/** A stored value that no field of the contract accepts, and that must not show up in an answer. */
+const BROKEN_VALUE = 'SW_BROKEN_VALUE 7f3a';
 const at = (iso: string): number => Date.parse(iso);
 
 const refusedAsBroken = (error: unknown): boolean => {
@@ -409,11 +411,11 @@ describe('the view of a stored M4a run', () => {
       const rows = rowsOf(runs.succeeded);
       rows.request = {
         ...rows.request,
-        plan: { ...runs.succeeded.plan, targetAlias: 'node.example.org' },
+        plan: { ...runs.succeeded.plan, targetAlias: BROKEN_VALUE },
       };
       assert.throws(
         () => project(rows),
-        (error: unknown) => refusedAsBroken(error) && !String(error).includes('example.org'),
+        (error: unknown) => refusedAsBroken(error) && !String(error).includes(BROKEN_VALUE),
       );
       const seen = rowsOf(runs.succeeded);
       seen.newest = seen.newest.map((row) => ({ ...row, purpose: 'cat /etc/shadow' }));
@@ -865,13 +867,13 @@ describe('the reads of an M4a run over HTTP', () => {
     const db = new FakeDatabase();
     seed(db, runs.succeeded);
     const request = db.tables.m4aRequest[0] ?? {};
-    request['plan'] = { ...runs.succeeded.plan, targetAlias: 'node.example.org' };
+    request['plan'] = { ...runs.succeeded.plan, targetAlias: BROKEN_VALUE };
     db.tables.runEvent.push({
       runId: runs.succeeded.id,
       seq: 9999,
       at: new Date('2026-12-26T11:00:00Z'),
       type: 'run.approve',
-      data: { step_up: 'node.example.org' },
+      data: { step_up: BROKEN_VALUE },
     });
     const app = await readsApp(db);
     try {
@@ -887,7 +889,7 @@ describe('the reads of an M4a run over HTTP', () => {
         assert.equal(body.error.code, 'internal_error');
         assert.equal(body.error.message, 'Internal error.');
         assert.equal(body.error.details, undefined);
-        assert.ok(!text.includes('example.org'), path);
+        assert.ok(!text.includes(BROKEN_VALUE), path);
       }
     } finally {
       await app.close();
@@ -895,7 +897,7 @@ describe('the reads of an M4a run over HTTP', () => {
   });
 
   it('answers 500 with the fixed text, and logs nothing of the driver but its class and code, when the database fails', async () => {
-    const MARK = 'sw-marker-7f3a node.example.org';
+    const MARK = 'sw-marker-7f3a';
     const view = `/runs/${runs.succeeded.id}`;
     const page = `/runs/${runs.succeeded.id}/events`;
     const known = (): Error => {
@@ -937,7 +939,7 @@ describe('the reads of an M4a run over HTTP', () => {
           assert.ok(!text.includes('sw-marker') && !text.includes('driver'), `${call} ${path}`);
           const log = lines.join('\n');
           assert.ok(log.length > 0, 'the failure is logged');
-          assert.ok(!log.includes('sw-marker') && !log.includes('example.org'), log);
+          assert.ok(!log.includes('sw-marker'), log);
           assert.ok(
             log.includes(`The database failed during a read of an M4a run (${kept}).`),
             log,
