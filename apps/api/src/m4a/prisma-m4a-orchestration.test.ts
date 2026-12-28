@@ -10,9 +10,12 @@ import {
   M4aRefusedError,
   StoreError,
   type Claim,
+  type JsonValue,
   type M4aActorRef,
   type M4aRunPlanner,
   type M4aSessionRow,
+  type M4aStoreHooks,
+  type NewM4aOutcome,
 } from '@swellwright/engine';
 import {
   FakeClock,
@@ -21,6 +24,7 @@ import {
   m4aIds,
   m4aRunIdsOf,
   m4aSessionRow,
+  m4aTerminalOf,
   m4aTestPlanner,
   runM4aOrchestrationContract,
   type M4aOrchestrationTestOptions,
@@ -74,7 +78,11 @@ class StandOrchestration extends PrismaM4aOrchestrationStore {
     super(database, audit, planner, options);
   }
 
+  /** The transaction this store opened last: a hook that pauses it can see who waits for its locks. */
+  latest: Prisma.TransactionClient | null = null;
+
   protected override async assertDurable(tx: Prisma.TransactionClient): Promise<void> {
+    this.latest = tx;
     const [setting] = await tx.$queryRaw<{ v: string }[]>`SELECT current_setting('fsync') AS v`;
     if (setting?.v === 'on') {
       await super.assertDurable(tx);
@@ -176,7 +184,7 @@ function sessionsOf(database: Database): M4aTestSessions {
 async function make(options: M4aOrchestrationTestOptions): Promise<
   M4aOrchestrationUnderTest & {
     readonly database: Database;
-    readonly open: () => Promise<{
+    readonly open: (hooks?: M4aStoreHooks) => Promise<{
       store: StandOrchestration;
       runs: PrismaRunStore;
       database: Database;
@@ -203,11 +211,14 @@ async function make(options: M4aOrchestrationTestOptions): Promise<
         })
       ).map((row) => ({ seq: Number(row.seq), action: row.action })),
     sessions: sessionsOf(database),
-    open: async () => {
+    open: async (hooks: M4aStoreHooks = {}) => {
       const actor = await isolated.openActor();
       opened.push(actor);
       return {
-        store: new StandOrchestration(actor, audit, options.planner, { clock: options.clock }),
+        store: new StandOrchestration(actor, audit, options.planner, {
+          hooks,
+          clock: options.clock,
+        }),
         runs: new PrismaRunStore(actor.client, { clock: options.clock }),
         database: actor,
       };
@@ -507,6 +518,219 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
         assert.deepEqual(await a.store.listObservations(ids.run), [], operation);
       });
     }
+  });
+
+  /** The n-th apply, claimed by worker a, reserved and its send claimed on a's fence: a's claim and token. */
+  async function claimedSend(a: Made, clock: FakeClock, n: number) {
+    const { ids, plan } = await request(a.store, n);
+    clock.time = T0 + MIN;
+    await a.store.decide(approve(n, plan.binding.envelopeHash, plan.planHash));
+    clock.time = T0 + 2 * MIN;
+    const claim = await claimed(a.store, a.runs, T0 + 2 * MIN);
+    assert.equal((await a.store.reserveForExecution({ claim, actor: OWNER })).kind, 'reserved');
+    clock.time = T0 + 2 * MIN + 1;
+    const send = m4aClaimOf(n, T0 + 2 * MIN + 1, {
+      fence: claim.fence,
+      envelopeHash: plan.binding.envelopeHash,
+    });
+    return { ids, plan, claim, send, until: T0 + 2 * MIN + LEASE };
+  }
+
+  /**
+   * Hooks of a store on its own connection: its first `operation` pauses before its commit, holding its locks, until
+   * another connection waits for one of them (`blockedBy`). `entered` resolves when it pauses.
+   */
+  function pauseBeforeCommit(operation: string) {
+    const at: { store: StandOrchestration | null } = { store: null };
+    let entered = (): void => undefined;
+    const paused = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let used = false;
+    const hooks: M4aStoreHooks = {
+      beforeCommit: async (name) => {
+        if (name !== operation || used) {
+          return;
+        }
+        used = true;
+        const tx = at.store?.latest;
+        assert.ok(tx !== null && tx !== undefined);
+        entered();
+        await blockedBy(tx);
+      },
+    };
+    return { at, hooks, paused };
+  }
+
+  /** The takeover of worker b once a's lease ran out: its claim and locks, on its own connection. */
+  async function takeover(store: Orchestration, runs: Made['runs'], at: number): Promise<Claim> {
+    const got = await store.claimNextM4a({ workerId: 'm4a-worker-b', leaseMs: LEASE });
+    assert.equal(got?.kind, 'claimed');
+    const claim = got.claimed.claim;
+    assert.equal((await runs.acquireLocks(claim, { now: at, ttlMs: LEASE })).ok, true);
+    return claim;
+  }
+
+  const lostOf = (n: number): NewM4aOutcome => ({
+    attemptId: m4aIds(n).attempt,
+    outcome: 'lost',
+    failure: null,
+    uncertainty: 'admission',
+    unverified: [],
+    verifiedByObservationId: null,
+    terminal: null,
+    confirmation: null,
+  });
+
+  it('records no send result for a winner whose run was taken over while its record waited for the run', async () => {
+    await withTwo(async (a, _b, clock) => {
+      const n = 52;
+      const { ids, plan, claim, send, until } = await claimedSend(a, clock, n);
+      const won = await a.store.claimDispatch(send);
+      assert.equal(won.kind, 'claimed');
+      const pause = pauseBeforeCommit('claimNextM4a');
+      const b = await a.open(pause.hooks);
+      pause.at.store = b.store;
+      // The lease ran out; the takeover holds the run while the winner's record of its answer waits for it.
+      clock.time = until + 1;
+      const taken = b.store.claimNextM4a({ workerId: 'm4a-worker-b', leaseMs: LEASE });
+      await pause.paused;
+      const terminal = m4aTerminalOf(n, 'created', T0 + 2 * MIN + 2, 70, {
+        envelopeHash: plan.binding.envelopeHash,
+      });
+      const write = await a.store
+        .recordSendResult({
+          runId: ids.run,
+          attemptId: ids.attempt,
+          fence: claim.fence,
+          sendToken: won.sendToken,
+          answer: terminal as unknown as JsonValue,
+        })
+        .then(
+          (value) => value,
+          (error: unknown) => error,
+        );
+      const got = await taken;
+      assert.equal(got?.kind, 'claimed');
+      assert.ok(
+        (typeof write === 'object' &&
+          write !== null &&
+          'kind' in write &&
+          write.kind === 'not_owner') ||
+          write instanceof FenceLostError,
+        String(write),
+      );
+      const attempt = await a.store.getAttempt(ids.attempt);
+      assert.equal(attempt?.sendResult, null);
+      // The takeover sends nothing again and records nothing; it settles lost, with the guard held.
+      const theirs = got.claimed.claim;
+      assert.equal((await b.runs.acquireLocks(theirs, { now: until + 1, ttlMs: LEASE })).ok, true);
+      const again = await b.store.claimDispatch({ ...send, fence: theirs.fence });
+      assert.notEqual(again.kind, 'claimed');
+      const settled = await b.store.settle({ claim: theirs, outcome: lostOf(n), sendToken: null });
+      assert.equal(settled.attempt.outcome?.outcome, 'lost');
+      assert.equal(settled.attempt.outcome.guard, 'retained');
+      assert.equal((await a.store.getAttempt(ids.attempt))?.sendResult, null);
+    });
+  });
+
+  it('settles nothing for a winner whose run was taken over while its settlement waited for the run', async () => {
+    await withTwo(async (a, _b, clock) => {
+      const n = 53;
+      const { ids, claim, send, until } = await claimedSend(a, clock, n);
+      const won = await a.store.claimDispatch(send);
+      assert.equal(won.kind, 'claimed');
+      // Nothing readable came back: the winner may settle lost on that record, under its live fence only.
+      assert.deepEqual(
+        await a.store.recordSendResult({
+          runId: ids.run,
+          attemptId: ids.attempt,
+          fence: claim.fence,
+          sendToken: won.sendToken,
+          answer: null,
+        }),
+        { kind: 'recorded', replayed: false },
+      );
+      const pause = pauseBeforeCommit('claimNextM4a');
+      const b = await a.open(pause.hooks);
+      pause.at.store = b.store;
+      clock.time = until + 1;
+      const taken = b.store.claimNextM4a({ workerId: 'm4a-worker-b', leaseMs: LEASE });
+      await pause.paused;
+      const settling = await a.store
+        .settle({ claim, outcome: lostOf(n), sendToken: won.sendToken })
+        .then(
+          () => 'settled',
+          (error: unknown) => error,
+        );
+      const got = await taken;
+      assert.equal(got?.kind, 'claimed');
+      assert.ok(settling instanceof FenceLostError, String(settling));
+      assert.equal((await a.store.getAttempt(ids.attempt))?.outcome, null);
+      // The takeover settles, once, with the guard held.
+      const theirs = got.claimed.claim;
+      assert.equal((await b.runs.acquireLocks(theirs, { now: until + 1, ttlMs: LEASE })).ok, true);
+      const settled = await b.store.settle({ claim: theirs, outcome: lostOf(n), sendToken: null });
+      assert.equal(settled.replayed, false);
+      assert.equal(settled.attempt.outcome?.outcome, 'lost');
+      assert.equal(settled.attempt.outcome.guard, 'retained');
+    });
+  });
+
+  it('gives a claim whose acknowledgement came after a takeover no hold: no record, no resend, and lost', async () => {
+    await withTwo(async (a, b, clock) => {
+      const n = 54;
+      const { ids, plan, claim, send, until } = await claimedSend(a, clock, n);
+      // The claim commits on its own connection, and its answer is held back until the run was taken over.
+      let committed = (): void => undefined;
+      const landed = new Promise<void>((resolve) => {
+        committed = resolve;
+      });
+      let release = (): void => undefined;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const p = await a.open({
+        afterCommit: async (name) => {
+          if (name === 'claimDispatch') {
+            committed();
+            await held;
+          }
+        },
+      });
+      const late = p.store.claimDispatch(send);
+      await landed;
+      clock.time = until + 1;
+      const theirs = await takeover(b.store, b.runs, until + 1);
+      assert.notEqual(theirs.fence, claim.fence);
+      release();
+      const won = await late;
+      assert.equal(won.kind, 'claimed');
+      // The executor's last check before the receiver: a fresh read under the old claim is refused.
+      await assert.rejects(a.store.readExecution({ claim }), FenceLostError);
+      // Its record of an answer is refused, and the takeover cannot claim the send again.
+      const terminal = m4aTerminalOf(n, 'created', until + 2, 71, {
+        envelopeHash: plan.binding.envelopeHash,
+      });
+      assert.deepEqual(
+        await a.store.recordSendResult({
+          runId: ids.run,
+          attemptId: ids.attempt,
+          fence: claim.fence,
+          sendToken: won.sendToken,
+          answer: terminal as unknown as JsonValue,
+        }),
+        { kind: 'not_owner' },
+      );
+      assert.notEqual(
+        (await b.store.claimDispatch({ ...send, fence: theirs.fence })).kind,
+        'claimed',
+      );
+      const settled = await b.store.settle({ claim: theirs, outcome: lostOf(n), sendToken: null });
+      assert.equal(settled.attempt.outcome?.outcome, 'lost');
+      assert.equal(settled.attempt.outcome.guard, 'retained');
+      assert.equal(settled.attempt.sendResult, null);
+    });
   });
 });
 

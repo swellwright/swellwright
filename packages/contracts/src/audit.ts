@@ -98,6 +98,16 @@ export const AUDIT_ACTIONS = [
   'baseline.assigned',
   'baseline.deleted',
   'panel.console.request',
+  // M4a (ADR 0057): one action per kind of record, written with the record in its transaction (strict audit).
+  'm4a.run.requested',
+  'm4a.approval.granted',
+  'm4a.approval.rejected',
+  'm4a.revocation.requested',
+  'm4a.revocation.effective',
+  'm4a.attempt.reserved',
+  'm4a.attempt.resolved',
+  'm4a.resolution.recorded',
+  'm4a.run.cancel_requested',
 ] as const;
 export const AuditActionSchema = z.enum(AUDIT_ACTIONS).meta({ id: 'AuditAction' });
 export type AuditAction = z.infer<typeof AuditActionSchema>;

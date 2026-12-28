@@ -21,6 +21,7 @@
 
 import {
   M4A_SENDER_REFUSAL_CAUSES,
+  type AuditAction,
   type CreateM4aRunRequest,
   type M4A_POLICY_CHECKS,
   type M4A_RECEIVER_REFUSAL_CAUSES,
@@ -592,10 +593,9 @@ export interface M4aRequestContext {
 
 /**
  * The audit action of each kind of fact (ADR 0057, Delivery slice 4): one action per record, so a rejection is never a
- * failed approval and an outcome is never a reservation. An auditor writes exactly this action for the fact. These
- * names are not in the public catalogue (`AuditActionSchema`) yet: the contract keeps the API document free of M4a until
- * its routes exist, so they are added there, with the OpenAPI document, by the slice that first writes them in the
- * product (4b/4c). Until then only tests write them.
+ * failed approval and an outcome is never a reservation. An auditor writes exactly this action for the fact. Each is an
+ * action of the public catalogue (`AuditActionSchema`, slice 4b.2, with the first product write: the executor's
+ * reservation and outcome); the API document names them there and nowhere else until the routes of M4a exist.
  */
 export const M4A_AUDIT_ACTIONS = {
   request: 'm4a.run.requested',
@@ -607,7 +607,7 @@ export const M4A_AUDIT_ACTIONS = {
   outcome: 'm4a.attempt.resolved',
   resolve: 'm4a.resolution.recorded',
   cancel: 'm4a.run.cancel_requested',
-} as const satisfies Record<M4aAuditKind, `m4a.${string}`>;
+} as const satisfies Record<M4aAuditKind, AuditAction & `m4a.${string}`>;
 export type M4aAuditAction = (typeof M4A_AUDIT_ACTIONS)[M4aAuditKind];
 
 /** The types of the run events the store writes; `run.approve` and `run.reject` are those of the contract. */

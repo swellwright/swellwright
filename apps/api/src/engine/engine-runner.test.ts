@@ -13,12 +13,13 @@ import {
   UnknownWorkflowError,
   WorkflowRegistry,
   type EnginePorts,
+  type M4aExecutionPort,
 } from '@swellwright/engine';
 
 import { createApp } from '../bootstrap.js';
 import { loadConfig } from '../config.js';
 import { databaseUrl, type Instance, joinFixture, restart, start, stop } from '../test-support.js';
-import { ENGINE_CATALOGUE, RUN_STORE } from '../tokens.js';
+import { ENGINE_CATALOGUE, M4A_EXECUTION, RUN_STORE } from '../tokens.js';
 import { VaultService } from '../vault/vault.service.js';
 import { type EngineCatalogue, EngineRunner } from './engine-runner.js';
 import { EngineRunsService } from './engine-runs.service.js';
@@ -280,6 +281,45 @@ describe('the run engine without a database', () => {
   });
 });
 
+describe('the M4a executor of the loops (ADR 0057)', () => {
+  const runnerWith = (m4a: M4aExecutionPort | undefined): EngineRunner =>
+    new EngineRunner(
+      loadConfig({ SW_LOG_LEVEL: 'silent' }, 'v'),
+      new MemoryRunStore(),
+      () => 1_000_000,
+      { steps: new StepRegistry<EnginePorts>(), workflows: new WorkflowRegistry<EnginePorts>() },
+      { vault: { requireOpen: () => undefined, isOpen: () => true } },
+      { incarnation: 'm4a', autostart: false },
+      m4a,
+    );
+
+  it('is asked by a loop for M4a work only when one is given, with the name of the loop', async () => {
+    const asked: string[] = [];
+    const port: M4aExecutionPort = {
+      tryRunM4a: (worker) => {
+        asked.push(worker.workerId);
+        return Promise.resolve(null);
+      },
+    };
+    assert.equal(await runnerWith(port).runOnce('m4a-loop-1'), null);
+    assert.deepEqual(asked, ['m4a-loop-1']);
+    assert.equal(await runnerWith(undefined).runOnce('m4a-loop-2'), null);
+    assert.deepEqual(asked, ['m4a-loop-1']);
+  });
+
+  it('is not composed by the application: the default build gives the loops none', async () => {
+    const app = await createApp(loadConfig({ SW_LOG_LEVEL: 'silent', NODE_ENV: 'test' }, 'v'), {
+      readinessChecks: [],
+    });
+    try {
+      await app.init();
+      assert.equal(app.get(M4A_EXECUTION), undefined);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 describe('the errors of the loop in the log', () => {
   it('says the same trouble once a minute, short and without a stack, and says a new one at once', async () => {
     const errors: string[] = [];
@@ -304,6 +344,7 @@ describe('the errors of the loop in the log', () => {
       { steps: new StepRegistry<EnginePorts>(), workflows: new WorkflowRegistry<EnginePorts>() },
       { vault: { requireOpen: () => undefined, isOpen: () => true } },
       { incarnation: 'log' },
+      undefined,
     );
     try {
       runner.start();

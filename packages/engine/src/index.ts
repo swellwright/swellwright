@@ -225,6 +225,7 @@ export {
   m4aClientRequest,
   m4aDispatchDigest,
   m4aEvidenceProblem,
+  m4aPartialUnverified,
   m4aInstantMs,
   m4aRequestDigest,
   m4aSnapshot,
@@ -345,6 +346,9 @@ export {
   Worker,
   WorkerCrash,
   type CrashPoint,
+  type M4aExecutionPort,
+  type M4aWorkerClaim,
   type RunOutcome,
+  type WorkerExecutionScope,
   type WorkerOptions,
 } from './worker.js';

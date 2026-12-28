@@ -3,6 +3,7 @@ export { FakeClock, node, plan, runId, server, type PlanStep } from './fixtures.
 export { runStoreContract, type StoreUnderTest } from './store-contract.js';
 export { runWorkerScenarios } from './worker-scenarios.js';
 export {
+  M4A_SHARED_RUNS,
   M4A_TEST_LEASE_UNTIL,
   m4aClaimOf,
   m4aHeld,

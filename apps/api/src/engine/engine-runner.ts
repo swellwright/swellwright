@@ -9,6 +9,7 @@ import {
 } from '@nestjs/common';
 import {
   type EnginePorts,
+  type M4aExecutionPort,
   type RunOutcome,
   type RunStore,
   type StepRegistry,
@@ -24,6 +25,7 @@ import {
   ENGINE_CATALOGUE,
   ENGINE_PORTS,
   ENGINE_TUNING,
+  M4A_EXECUTION,
   RUN_STORE,
 } from '../tokens.js';
 
@@ -70,6 +72,11 @@ export class EngineRunner implements OnApplicationBootstrap, BeforeApplicationSh
     @Inject(ENGINE_CATALOGUE) private readonly catalogue: EngineCatalogue,
     @Inject(ENGINE_PORTS) private readonly ports: EnginePorts,
     @Inject(ENGINE_TUNING) private readonly tuning: EngineTuning,
+    /**
+     * The M4a executor (ADR 0057), shared by every loop: one slot of concurrency serves both queues, and the executor keeps
+     * nothing between calls. `undefined` in every build until a configuration composes one: no loop asks for M4a work.
+     */
+    @Inject(M4A_EXECUTION) private readonly m4a: M4aExecutionPort | undefined,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -126,6 +133,7 @@ export class EngineRunner implements OnApplicationBootstrap, BeforeApplicationSh
       waitBackoffMs: engine.waitBackoffMs,
       pollMs: engine.pollMs,
       heartbeat: this.tuning.heartbeat ?? true,
+      ...(this.m4a === undefined ? {} : { m4a: this.m4a }),
       // The key of the vault lives in this process only: while it is sealed here, a run that waits for the vault is left to a
       // process whose vault is open, instead of being taken just to be put back with a later time.
       skipWaiting: () => (this.ports.vault.isOpen() ? [] : [VAULT_SEALED]),

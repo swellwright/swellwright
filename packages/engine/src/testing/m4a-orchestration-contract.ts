@@ -54,7 +54,14 @@ import {
   type RunStore,
 } from '../store.js';
 import { FakeClock } from './fixtures.js';
-import { m4aClaimOf, m4aIds, m4aPlan, m4aTerminalOf, m4aTestId } from './m4a-store-contract.js';
+import {
+  M4A_SHARED_RUNS,
+  m4aClaimOf,
+  m4aIds,
+  m4aPlan,
+  m4aTerminalOf,
+  m4aTestId,
+} from './m4a-store-contract.js';
 
 export interface M4aOrchestrationTestOptions {
   /** Asked before every strict audit entry: true makes the auditor fail. */
@@ -96,6 +103,7 @@ export type MakeM4aOrchestration = (
 ) => Promise<M4aOrchestrationUnderTest>;
 
 const T0 = Date.parse('2026-12-26T10:00:00.000Z');
+const SEC = 1000;
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 const LEASE = 10 * MIN;
@@ -222,7 +230,8 @@ export function m4aTestPlanner(): M4aTestPlanner {
         return Promise.reject(new M4aRefusedError('m4a_disabled', { reason: 'build_disabled' }));
       }
       const n = runNumberOf(ids);
-      if (n === null) {
+      // Only the shared contracts' numbers: those above belong to other PostgreSQL files (`M4A_SHARED_RUNS`).
+      if (n === null || n >= M4A_SHARED_RUNS) {
         return Promise.reject(
           new InvalidDataError('The test planner plans only the synthetic runs.'),
         );
@@ -1590,6 +1599,152 @@ export function runM4aOrchestrationContract(
           assert.equal(theirs.attempt, null);
           // The holder of the create has let go: it reads nothing any more.
           await assert.rejects(t.store.readExecution({ claim }), FenceLostError);
+        });
+      });
+
+      it('settles a partial rollback only on the newest current look it names, with exactly what that look leaves open', async () => {
+        await withSuite(make, {}, async (t) => {
+          // The source: a verified apply of the marker.
+          const { ids: source, claim, sendToken } = await sent(t, 47);
+          const { terminal, succeeded } = await checkpointed(t, 47, claim);
+          await recorded(t, 47, claim, sendToken, terminal as unknown as JsonValue);
+          t.clock.time = T0 + 5 * MIN;
+          await t.store.settle({ claim, outcome: succeeded, sendToken });
+          // Its rollback, reserved, sent and answered terminal, both steps checkpointed.
+          const r = await requested(t, 48, 'rollback', source.attempt, T0 + 5 * MIN + 1);
+          t.clock.time = T0 + 6 * MIN;
+          await t.store.decide({
+            runId: r.ids.run,
+            request: approval(48, r.plan.planHash, r.plan.binding.envelopeHash),
+            authority: m4aAuthorityFor('approve', r.ids.run),
+          });
+          const held = await claimed(t, T0 + 7 * MIN);
+          assert.equal(
+            (await t.store.reserveForExecution({ claim: held, actor: OWNER })).kind,
+            'reserved',
+          );
+          t.clock.time = T0 + 7 * MIN + 1;
+          const won = await t.store.claimDispatch(
+            m4aClaimOf(48, T0 + 7 * MIN + 1, {
+              fence: held.fence,
+              envelopeHash: r.plan.binding.envelopeHash,
+            }),
+          );
+          assert.equal(won.kind, 'claimed');
+          const removed = m4aTerminalOf(48, 'removed', T0 + 7 * MIN + 2, 60, {
+            envelopeHash: r.plan.binding.envelopeHash,
+          });
+          await recorded(t, 48, held, won.sendToken, removed as unknown as JsonValue);
+          const at = T0 + 8 * MIN;
+          t.clock.time = at;
+          for (const index of [0, 1]) {
+            await t.runs.beginStep(held, index, { now: at });
+            await t.runs.checkpointStep(held, index, { now: at, output: { index }, undo: [] });
+          }
+          // Look A: the marker is still there. Look B, a second later: the slot is empty, an unrelated entry changed.
+          const lookOf = (id: number, when: number, extra: Partial<NewM4aObservation>) =>
+            issued(
+              48,
+              verifiedLook(48, when, {
+                observationId: m4aTestId(48 * 0x100 + id),
+                purpose: 'verify_rollback',
+                ...extra,
+              }),
+              r.plan.binding.envelopeHash,
+            );
+          const a = await t.store.recordHeldObservation({
+            claim: held,
+            observation: lookOf(0x51, at, {
+              slot: 'present_owned',
+              ownerAttemptId: source.attempt,
+            }),
+          });
+          t.clock.time = at + SEC;
+          const b = await t.store.recordHeldObservation({
+            claim: held,
+            observation: lookOf(0x52, at + SEC, {
+              slot: 'absent',
+              ownerAttemptId: null,
+              unrelatedEntries: 'changed',
+            }),
+          });
+          t.clock.time = at + 2 * SEC;
+          const partial = (unverified: NewM4aOutcome['unverified']): NewM4aOutcome => ({
+            attemptId: r.ids.attempt,
+            outcome: 'rollback_partial',
+            failure: null,
+            uncertainty: null,
+            unverified,
+            verifiedByObservationId: null,
+            confirmation: null,
+            terminal: removed,
+          });
+          const fromA = partial(['slot_absent', 'guard_retained']);
+          const fromB = partial(['unrelated_entries_unchanged']);
+          const before = { events: await eventTypes(t, r.ids.run), audit: await actions(t) };
+          const refusals: [
+            string,
+            Parameters<typeof t.store.settle>[0],
+            (error: unknown) => boolean,
+          ][] = [
+            // The list of A, on A: an older look the newer B refutes.
+            [
+              'a stale basis',
+              {
+                claim: held,
+                sendToken: won.sendToken,
+                outcome: fromA,
+                basisObservationId: a.record.observationId,
+              },
+              (error) => error instanceof StateConflictError,
+            ],
+            // The list of A, naming B: not what B leaves open.
+            [
+              'a list of another look',
+              {
+                claim: held,
+                sendToken: won.sendToken,
+                outcome: fromA,
+                basisObservationId: b.record.observationId,
+              },
+              (error) => error instanceof StateConflictError,
+            ],
+            // No basis at all.
+            [
+              'no basis',
+              { claim: held, sendToken: won.sendToken, outcome: fromB },
+              (error) => error instanceof InvalidDataError,
+            ],
+          ];
+          for (const [label, input, refused] of refusals) {
+            await assert.rejects(t.store.settle(input), refused, label);
+            assert.equal((await t.store.getAttempt(r.ids.attempt))?.outcome, null, label);
+            assert.deepEqual(
+              { events: await eventTypes(t, r.ids.run), audit: await actions(t) },
+              before,
+              label,
+            );
+          }
+          // A basis on another outcome is refused too.
+          await assert.rejects(
+            t.store.settle({
+              claim: held,
+              sendToken: won.sendToken,
+              outcome: { ...lostOutcome(48), uncertainty: 'effect' },
+              basisObservationId: b.record.observationId,
+            }),
+            InvalidDataError,
+          );
+          // The list of B, on B: settled, and the guard released (the slot is shown empty).
+          const settled = await t.store.settle({
+            claim: held,
+            sendToken: won.sendToken,
+            outcome: fromB,
+            basisObservationId: b.record.observationId,
+          });
+          assert.equal(settled.run.state, 'rollback_partial');
+          assert.deepEqual(settled.attempt.outcome?.unverified, ['unrelated_entries_unchanged']);
+          assert.equal(settled.attempt.outcome.guard, 'released');
         });
       });
 

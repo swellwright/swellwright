@@ -82,13 +82,33 @@ export type M4aVerification =
   /** The receiver gave no finding this call (refused, unknown, or about something else): nothing was written. */
   | { readonly kind: 'not_observed'; readonly result: M4aObserveResult }
   /**
-   * The installation or the envelope is not the binding's (another alias, epoch, host pin, helper, or a binding that
-   * changed), or the installation changed while the receiver was asked: nothing was written.
+   * Nothing was written. `identity`: the installation or the envelope is not the binding's (another alias, epoch, host
+   * pin, helper, or a binding that changed), before the receiver was asked or after it answered: no look can verify the
+   * attempt any more. `moved`: the identity is the binding's, but the access or destination revision changed while the
+   * receiver was asked; a later look may verify it.
    */
-  | { readonly kind: 'not_current' };
+  | { readonly kind: 'not_current'; readonly cause: 'identity' | 'moved' };
+
+/** What the caller of a look gives besides its request: only its stop (slice 4b.2). */
+export interface M4aLookRun {
+  /**
+   * Stops the look: once aborted, the receiver is not asked and nothing is written (`not_observed`, unknown). A look
+   * whose write is already under way is not undone; the write stays under the hold it was made under.
+   */
+  readonly signal?: AbortSignal;
+  /**
+   * The worker's tracked way of making a store call (`WorkerExecutionScope.call`): every read and write of the look goes
+   * through it, so none starts once the worker is halted. Without it the calls are made as they come.
+   */
+  readonly call?: <T>(work: () => Promise<T>) => Promise<T>;
+}
 
 export interface M4aEmulatorAdapter {
-  verifyAndRecord(claim: Claim, request: M4aVerifyRequest): Promise<M4aVerification>;
+  verifyAndRecord(
+    claim: Claim,
+    request: M4aVerifyRequest,
+    run?: M4aLookRun,
+  ): Promise<M4aVerification>;
 }
 
 const DIRECTION_OF: Readonly<Record<M4aVerifyPurpose, 'apply' | 'rollback'>> = {
@@ -97,6 +117,9 @@ const DIRECTION_OF: Readonly<Record<M4aVerifyPurpose, 'apply' | 'rollback'>> = {
 };
 
 const iso = (ms: number): string => new Date(ms).toISOString();
+
+/** The worker's tracked way of making a store call, or the call as it comes. */
+type Track = <T>(work: () => Promise<T>) => Promise<T>;
 
 const notObserved = (result: M4aObserveResult): M4aVerification => ({
   kind: 'not_observed',
@@ -133,15 +156,25 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
     claim: Claim,
     observation: NewM4aObservation,
     envelopeHash: string,
+    track: Track,
+    signal: AbortSignal,
   ): Promise<M4aVerification> => {
     try {
-      const written = await store.recordHeldObservation({
-        claim,
-        observation: m4aIssueObservation({ ...observation, envelopeHash }),
-      });
+      const written = await track(() =>
+        store.recordHeldObservation({
+          claim,
+          observation: m4aIssueObservation({ ...observation, envelopeHash }),
+        }),
+      );
       return { kind: 'recorded', observation: written.record };
     } catch (error) {
-      const found = await store.getObservation(observation.observationId).catch(() => null);
+      if (signal.aborted) {
+        // Stopped while the write was on its way: nothing is read back after a stop.
+        throw error;
+      }
+      const found = await track(() => store.getObservation(observation.observationId)).catch(
+        () => null,
+      );
       if (found === null || !isThisLook(observation, found)) {
         throw error;
       }
@@ -149,8 +182,28 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
     }
   };
 
-  const verify = async (claim: Claim, request: M4aVerifyRequest): Promise<M4aVerification> => {
-    const installed = await source.readInstalled(claim, claim.runId);
+  const verify = async (
+    claim: Claim,
+    request: M4aVerifyRequest,
+    signal: AbortSignal,
+    track: Track,
+  ): Promise<M4aVerification> => {
+    // Read through a function: the signal may be aborted at any await below.
+    const stopped = (): boolean => signal.aborted;
+    if (stopped()) {
+      return notObserved({ kind: 'unknown' });
+    }
+    // The receiver behind the stop of the call, at the very boundary: a stopped look asks it nothing.
+    const guarded: M4aReceiverPort = Object.freeze({
+      mode: receiver.mode,
+      dispatchCreate: () => Promise.reject(new Error('A look at the slot sends nothing.')),
+      dispatchRemove: () => Promise.reject(new Error('A look at the slot sends nothing.')),
+      observe: (asked: Parameters<M4aReceiverPort['observe']>[0]) =>
+        signal.aborted
+          ? Promise.reject(new Error('The look was stopped before the receiver was asked.'))
+          : receiver.observe(asked),
+    });
+    const installed = await track(() => source.readInstalled(claim, claim.runId, signal));
     const facts = installed?.facts ?? null;
     if (installed === null || facts === null) {
       return notObserved({ kind: 'unknown' });
@@ -166,15 +219,15 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
     }
     if (!m4aLookIsCurrent(facts, installation)) {
       // The identity of the installation or the envelope is not the binding's now: nothing is asked.
-      return { kind: 'not_current' };
+      return { kind: 'not_current', cause: 'identity' };
     }
     // Dated when it was asked for, before the receiver is: the receiver read the slot at some time after it.
     const askedAt = clock();
     // The look's own ID, fresh and random for this call: no caller names it, so no two looks share one.
     const observationId = uuidv7(askedAt);
     const ctx: StepContext<M4aStepPorts> = {
-      ports: { m4a: { receiver, sender: factsOnly(facts) } },
-      signal: new AbortController().signal,
+      ports: { m4a: { receiver: guarded, sender: factsOnly(facts) } },
+      signal,
       now: () => askedAt,
       runId: claim.runId,
       stepIndex: 1,
@@ -197,8 +250,17 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
       return notObserved({ kind: 'unknown' });
     }
     // Read again after the answer: an installation that changed meanwhile is not the one the look was made with.
-    if (!m4aSameLookInstallation(installation, await source.installation())) {
-      return { kind: 'not_current' };
+    if (stopped()) {
+      return notObserved({ kind: 'unknown' });
+    }
+    const after = await track(() => source.installation(signal));
+    if (!m4aSameLookInstallation(installation, after)) {
+      // Its identity left the binding's (no later look can verify the attempt), or only its revisions moved.
+      return { kind: 'not_current', cause: m4aLookIsCurrent(facts, after) ? 'moved' : 'identity' };
+    }
+    if (stopped()) {
+      // Stopped after the answer: nothing is written, and the look is no evidence of anything.
+      return notObserved({ kind: 'unknown' });
     }
     return record(
       claim,
@@ -222,15 +284,25 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
       },
       // The envelope the look was made for, computed again and equal to the binding's: checked under the writer's lock.
       current.envelopeHash,
+      track,
+      signal,
     );
   };
 
   return Object.freeze({
-    verifyAndRecord(given: Claim, asked: M4aVerifyRequest): Promise<M4aVerification> {
+    verifyAndRecord(
+      given: Claim,
+      asked: M4aVerifyRequest,
+      run: M4aLookRun = {},
+    ): Promise<M4aVerification> {
       // Copied before anything is awaited: what the caller does to its objects meanwhile is not this call.
       let claim: Claim;
       let request: M4aVerifyRequest;
+      let signal: AbortSignal;
+      let track: Track;
       try {
+        signal = run.signal ?? new AbortController().signal;
+        track = run.call ?? ((work) => work());
         claim = Object.freeze({ runId: given.runId, workerId: given.workerId, fence: given.fence });
         // Only the attempt and the purpose: whatever else the caller's object carries is not read.
         request = structuredClone({ attemptId: asked.attemptId, purpose: asked.purpose });
@@ -245,7 +317,7 @@ export function createM4aEmulatorAdapter(deps: M4aEmulatorAdapterDeps): M4aEmula
           new InvalidDataError('A verification names its attempt and its purpose.'),
         );
       }
-      return verify(claim, request);
+      return verify(claim, request, signal, track);
     },
   });
 }

@@ -450,7 +450,7 @@ Slice 4b.1 (2026-12-27; the executor is not connected, slice 4b.2 connects it):
   call (the scope closed or the signal aborted) claims nothing, and the scope checks again at the receiver boundary:
   a stop after a committed claim asks the receiver nothing, and that attempt stays claimed with an unknown answer
   (later `lost`), never abandoned for the stop. The scope exposes only `dispatch`, `retryRecord`, `settle` and
-  `close`. The scope captures a copy
+  `close`, and since slice 4b.2 `abandon` (no argument, see below). The scope captures a copy
   of the answer when the step records it; `retryRecord` takes no argument and writes that same copy again, at most
   `M4A_RECORD_RETRIES` times, so a caller can neither invent an answer nor see the token or the handle. The scope keeps
   the token of its won claim in its closure and gives the step a handle of its own. The token never appears in a step
@@ -461,6 +461,82 @@ Slice 4b.1 (2026-12-27; the executor is not connected, slice 4b.2 connects it):
   The same applies to audit actions in the public catalogue.
 - Limit of the emulator: the seal separates the callers in one process. Like the send token, it does not stand against
   code that holds the runtime credentials of the database. The emulator stands in for the receiver and contacts no host.
+
+Slice 4b.2 (2026-12-28; execution stays disabled in every build, no route, no host):
+
+- The worker: an optional port `M4aExecutionPort.tryRunM4a(worker, scope)` (`packages/engine/src/worker.ts`). A worker
+  without it never asks for M4a work, which is how a disabled build runs. With it, one slot of concurrency serves both
+  queues and the queue asked first alternates. The worker gives the executor only its name, the length of a lease, a
+  stop signal (aborted on `stop`) and its way of making a call (refused once it gave up waiting, waited for by `stop`).
+  `RunOutcome` gains `rolled_back` and `rollback_partial`.
+- The executor: `createM4aExecution` (`apps/api/src/m4a/m4a-executor.ts`) is the one composition over the adapters. It
+  splits the store into narrow ports: the executor itself holds only `claimNextM4a`, `reserveForExecution`,
+  `readExecution` and the holder writes of the run store; the send commits and `settle` reach only the send scope, and
+  the observation writer only the look. A turn claims one run, takes its resource locks (busy resources: no reservation,
+  the lease runs out, no hand-back), reserves the approval, and goes on from what the store holds: a fresh attempt is
+  sent once; a send step an earlier holder began without a claim is never begun again, only closed by
+  `M4aSendScope.abandon` (one transition, before any claim, refused after the step ran); an attempt an earlier holder
+  claimed is settled from the result that holder recorded, and this call sends nothing and records nothing. The engine
+  runner takes the port through an injection token (`M4A_EXECUTION`); no configuration composes one, so the product
+  builds none.
+- Only the stored send result counts: `dispatch: 'sent'`, a step output or a checkpoint is never evidence of what the
+  receiver did. A claimed attempt without a stored result (or with an answer that is not exact) is settled `lost` by a
+  takeover, guard held; on the winning fence the executor only retries the record of its captured answer, and when that
+  is not confirmed it lets the lease run out without a settlement. A terminal answer gets the checkpoint of its begun
+  step from the stored result, then a new look.
+- The receiver boundary: immediately before the receiver is asked to act, after the claim of the send, the scope
+  checks that the call is not stopped, proves its hold live by a fresh read under its claim (refused once the lease ran
+  out or another holder took the run, so a claim whose acknowledgement came late is no hold), and checks the stop
+  again. That read answers the lease time left as it read it (the end of the lease less the store's clock); the scope
+  measures, on a local monotonic clock from before it asked, how long the answer took, and asks the receiver nothing
+  when that reached the time left (a proof that came back late proves nothing), or when the control plane's clock has
+  reached the end of the lease that read returned. Otherwise the receiver is not asked; the attempt stays claimed without a result and the next holder settles it
+  `lost`, guard held. A scope whose receiver was never asked records nothing, not even "no answer". This check narrows
+  the window between the check and the send; the receiver's own admission checks remain the last line.
+- The look: every positive settlement stands on a look this call made, asked strictly after the claim of the send on
+  the control plane's clock (the executor waits a few milliseconds at most for the clock to pass it). Create:
+  `present_owned` by the attempt with the writer proven ended is `succeeded`; remove: `absent` with unrelated entries
+  unchanged is `rolled_back`; writer ended with a postcondition open is `rollback_partial` with exactly what that look
+  leaves open (`m4aPartialUnverified`, one rule for the executor and the store); anything else is `lost`. A partial
+  rollback names its basis look to the settlement (`basisObservationId`, internal, not in the API): under the locks of
+  the run and the slot both stores refuse, writing nothing, a basis that is not the newest current look of the attempt
+  or a list that is not exactly what that look leaves open.
+- No look, no proof: after a stored terminal answer the executor always tries a new look first. An installation whose
+  identity (alias, epoch, host pin, helper or the envelope) left the binding's, before the receiver was asked or while
+  it looked, can never verify the attempt: `lost`, guard held. Any other failure (no answer, only a revision moved, a
+  look not written, a positive settlement the store refused) leaves the run for a new look while the send is younger
+  than the window of evidence (`M4A_EVIDENCE_MAX_AGE_SECONDS`, 300 s) on the store's clock, and is `lost`, guard held,
+  once it is older and this call still got no proof. Immediately before every write of a positive or `rollback_partial`
+  settlement, retries included, the executor reads the installation once more. An identity that left the binding's
+  since the look is `lost`, guard held; after a write whose commit is unknown the attempt is first read back by its ID,
+  and only one with no recorded outcome is settled `lost`. A failed read of the installation is no proof, handled like
+  a failed look. This is a check before the transaction, not inside it: there is no durable installation state yet.
+- Stop, fence and halt: the worker's stop and the loss of the call's fence (a refused renewal) abort one signal. Once it
+  is aborted the call makes no new store call and asks the receiver nothing (the look takes the signal too: a stopped
+  look asks nothing, and an answer that arrives after the stop is not written); there is no hand-back, requeue or
+  clean-up, and a lost fence is never a reason to write `lost`. Every store call of the call, the send scope's and the
+  look's included, goes through the worker's tracked call, so none starts once the worker gave up waiting (hard halt)
+  and `stop` waits for the ones on their way. After a normal stop no new call to a store or a source starts either:
+  each call inside one read of the facts (the store's read, the planning evidence, the installation), the send step's
+  second read, the look's read of the installation and its read-back are each checked against the stop. The one write
+  that may follow a stop is the scope's first record of an answer of a receiver that was asked (no retry), and only
+  before the hard halt and under the live fence (the store refuses it otherwise): it is the only evidence of that send.
+- Unknown acknowledgements: a reservation, a claim or an abandonment whose outcome is unknown sends nothing; the next
+  holder reads back by the IDs of the plan. A checkpoint is read back. A record of the send or of a look is written or
+  read back by its ID. A settlement is written again identically (the store replays it), at most
+  `M4A_SETTLE_RETRIES` times; a refusal is definite. Tests cover each of these before and after the commit, over memory
+  and PostgreSQL, with what the receiver was asked and the stored outcome and guard.
+- One live composition per process: a second `createM4aExecution` is disabled (`null`) whatever it is given, until the
+  first is closed (`close`) and none of its calls is still on its way. The process keeps its receiver authority after
+  `close`: only the same receiver object may be composed again, so a delivery queued in it never misses a revocation
+  made at another one. Tests start a fresh process with `m4aResetExecutionForTests`, which the source guard refuses in
+  any source that is not a test.
+- Preconditions of ever composing an execution in the product (none is met; no configuration enables execution):
+  singleness of the execution and its receiver authority across processes and restarts; and a durable installation
+  state (alias, epoch, host pin, helper) that the settlement verifies INSIDE its transaction, not only immediately
+  before it.
+- Audit: the nine `m4a.*` actions of `M4A_AUDIT_ACTIONS` are in the public catalogue (`AuditActionSchema`) and so in
+  the API document; the document names M4a nowhere else, and no route or error code of M4a is registered.
 
 Reused rather than rebuilt: `planRun` (creation and `queue` are separate steps there), the PostgreSQL run store with
 its lock, fence and events, and strict audit inside a caller's transaction. No new scheduler, queue or general policy

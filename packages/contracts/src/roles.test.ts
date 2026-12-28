@@ -250,7 +250,8 @@ describe('step-up authentication on routes', () => {
 describe('audit schemas', () => {
   it('names actions as area.subject.what', () => {
     for (const action of AUDIT_ACTIONS) {
-      assert.match(action, /^[a-z]+(\.[a-z_]+){1,2}$/u, action);
+      // An area may carry a digit after its first letter (`m4a`, ADR 0057); the subject and the verb may not.
+      assert.match(action, /^[a-z][a-z0-9]*(\.[a-z_]+){1,2}$/u, action);
     }
     assert.equal(new Set(AUDIT_ACTIONS).size, AUDIT_ACTIONS.length);
   });

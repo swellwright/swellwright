@@ -29,6 +29,7 @@ import { randomUUID } from 'node:crypto';
 
 import type { M4aPlan } from '@swellwright/contracts';
 import {
+  FenceLostError,
   InvalidDataError,
   StateConflictError,
   remoteId,
@@ -79,6 +80,11 @@ export interface M4aSendScopeDeps {
   readonly facts: M4aExecutionFacts;
   /** The control plane's trusted clock. */
   readonly clock: () => number;
+  /**
+   * A local monotonic clock in milliseconds (default `performance.now`): measures how long the last proof of the hold
+   * took to come back, from before it was asked, against the lease time it read.
+   */
+  readonly monotonic?: () => number;
 }
 
 /**
@@ -88,6 +94,12 @@ export interface M4aSendScopeDeps {
 export interface M4aDispatchRun {
   /** Stops the call: once aborted, the scope claims nothing and asks the receiver nothing. */
   readonly signal?: AbortSignal;
+  /**
+   * The worker's tracked way of making a store call (`WorkerExecutionScope.call`): every store call of the step goes
+   * through it, so none starts once the worker is halted, and `stop` waits for the ones on their way. Without it the calls
+   * are made as they come (tests of the scope alone).
+   */
+  readonly call?: <T>(work: () => Promise<T>) => Promise<T>;
 }
 
 /** What a scope settles: the outcome and the failed step, never a claim or a send token. */
@@ -118,6 +130,13 @@ export interface M4aSendScope {
    * caller's to keep. A call stopped before it began throws, and nothing is read, claimed or asked.
    */
   dispatch(run?: M4aDispatchRun): Promise<M4aDispatchStepOutput>;
+  /**
+   * Closes the attempt without a send, instead of running the step (slice 4b.2): the one transition of this scope, for a
+   * send step that an earlier holder began and never claimed, which is never begun again. Only `abandoned` proves that
+   * nothing was or will be sent; a call that throws has an unknown outcome. Refused (`not_owner`, nothing asked) once the
+   * scope ran its step or made its transition.
+   */
+  abandon(): Promise<M4aDispatchAbandon>;
   /** Writes the answer the step captured once more, when its record was not confirmed. Takes nothing from the caller. */
   retryRecord(): Promise<M4aRecordRetry>;
   /** Settles the attempt on the claim of the scope, with the token of its won claim when it has one. */
@@ -208,6 +227,7 @@ export function openM4aSendScope(
     envelopeHash: attempt.envelopeHash,
   });
   const { receiver, records, orchestration, facts, clock } = deps;
+  const monotonic = deps.monotonic ?? (() => performance.now());
   const held: Claim = { runId: bound.runId, workerId: bound.workerId, fence: bound.fence };
   let phase: Phase = 'fresh';
   let ran = false;
@@ -218,14 +238,46 @@ export function openM4aSendScope(
   // receiver nothing.
   let signal: AbortSignal | null = null;
   const stopped = (): boolean => !open || signal?.aborted === true;
-  // The receiver of the composition, behind the scope's own check at the very boundary: a stop that came after the
-  // claim committed makes zero receiver calls. The attempt it claimed stays claimed (unknown, then lost), never abandoned.
+  // The worker's tracked call, once the step runs: every store call of the scope goes through it.
+  let track: <T>(work: () => Promise<T>) => Promise<T> = (work) => work();
+  // Whether this scope asked the receiver to act: only then is there an answer to record.
+  let asked = false;
+  /**
+   * The scope's own check at the very boundary, immediately before the receiver: the call is not stopped, its hold is
+   * proved live by a fresh read under it (which throws `FenceLostError` once the lease ran out or another holder took the
+   * run: a claim whose acknowledgement came late is no hold), the answer of that read came back, on the local monotonic
+   * clock measured from before it was asked, before the lease time it read ran out (a proof that came back late proves
+   * nothing), the control plane's clock is still before the end of the lease it read, and the call is still not
+   * stopped. Otherwise the receiver is not asked. The attempt it claimed stays
+   * claimed (unknown, then lost), never abandoned for the stop. This check narrows the window; the receiver's own
+   * admission checks remain the last line.
+   */
+  const boundary = async <T>(send: () => Promise<T>): Promise<T> => {
+    if (stopped()) {
+      throw new StoppedError();
+    }
+    const started = monotonic();
+    const hold = await track(() => facts.holds(held, signal ?? undefined));
+    if (stopped()) {
+      throw new StoppedError();
+    }
+    // Both: the time the answer took on the local monotonic clock, and the control plane's clock against the end of
+    // the lease it read (the store's clock can pass that end while the answer is still on its way).
+    if (monotonic() - started >= hold.leftMs || clock() >= hold.until) {
+      throw new FenceLostError(
+        bound.runId,
+        'The proof of the hold came back after its lease ran out.',
+      );
+    }
+    asked = true;
+    return send();
+  };
   const guarded: M4aReceiverPort = Object.freeze({
     mode: receiver.mode,
     dispatchCreate: (request: Parameters<M4aReceiverPort['dispatchCreate']>[0]) =>
-      stopped() ? Promise.reject(new StoppedError()) : receiver.dispatchCreate(request),
+      boundary(() => receiver.dispatchCreate(request)),
     dispatchRemove: (request: Parameters<M4aReceiverPort['dispatchRemove']>[0]) =>
-      stopped() ? Promise.reject(new StoppedError()) : receiver.dispatchRemove(request),
+      boundary(() => receiver.dispatchRemove(request)),
     observe: () => Promise.reject(new Error('A send scope does not look at the slot.')),
   });
   // The store's token of the won claim, and the handle the step is given for it: both only here.
@@ -255,13 +307,17 @@ export function openM4aSendScope(
     if (token === null) {
       return { kind: 'not_owner' };
     }
-    const written = await records.recordSendResult({
-      runId: bound.runId,
-      attemptId: bound.attemptId,
-      fence: bound.fence,
-      sendToken: token,
-      answer: structuredClone(answer),
-    });
+    const sendToken = token;
+    // Through the worker's barrier: refused once it is halted. The store refuses it without the live fence.
+    const written = await track(() =>
+      records.recordSendResult({
+        runId: bound.runId,
+        attemptId: bound.attemptId,
+        fence: bound.fence,
+        sendToken,
+        answer: structuredClone(answer),
+      }),
+    );
     if (written.kind === 'recorded') {
       confirmed = written;
     }
@@ -274,7 +330,10 @@ export function openM4aSendScope(
       if (!open) {
         throw new ScopeClosedError();
       }
-      const read = await facts.readReserved(held, runId);
+      if (stopped()) {
+        throw new StoppedError();
+      }
+      const read = await track(() => facts.readReserved(held, runId, signal ?? undefined));
       reservedPlan = read === null ? null : structuredClone(read.plan);
       return read;
     },
@@ -286,7 +345,7 @@ export function openM4aSendScope(
       }
       phase = 'done';
       // Passed on as it came: a claim that throws may have committed, and nothing here makes it a refusal.
-      const answer = await records.claimDispatch(own(request));
+      const answer = await track(() => records.claimDispatch(own(request)));
       if (answer.kind === 'claimed') {
         if (!isOpen()) {
           // Closed while the claim was under way: the token is not kept and no send follows. The claim committed, so
@@ -309,12 +368,15 @@ export function openM4aSendScope(
         return { kind: 'not_owner' };
       }
       phase = 'done';
-      return records.abandonDispatch(own(request));
+      return track(() => records.abandonDispatch(own(request)));
     },
 
     async recordSendResult(request: M4aSendResultRequest): Promise<M4aSendResultWrite> {
+      // A receiver this scope never asked gave no answer: nothing is recorded, not even "no answer" (a stop or a hold
+      // that could not be proved refused the send, and the attempt stays claimed without a result).
       if (
         !open ||
+        !asked ||
         phase !== 'claimed' ||
         captured !== null ||
         reservedPlan === null ||
@@ -345,14 +407,19 @@ export function openM4aSendScope(
         throw new StateConflictError('A send scope runs its step once.');
       }
       ran = true;
-      // Taken once, at the call: only the signal comes from the caller.
+      // Taken once, at the call: only the signal and the worker's tracked call come from the caller.
       signal = run.signal ?? new AbortController().signal;
+      if (run.call !== undefined) {
+        track = run.call;
+      }
       if (stopped()) {
         // Stopped before it began: nothing is read, claimed or asked.
         throw new StoppedError();
       }
       // Which step, where and on what input: the stored plan of the run, in the direction of its request.
-      const installed = await facts.readInstalled(held, bound.runId);
+      const installed = await track(() =>
+        facts.readInstalled(held, bound.runId, signal ?? undefined),
+      );
       if (installed === null) {
         throw notOurStep();
       }
@@ -371,6 +438,25 @@ export function openM4aSendScope(
       );
     },
 
+    async abandon(): Promise<M4aDispatchAbandon> {
+      if (!open) {
+        throw new ScopeClosedError();
+      }
+      if (ran || phase !== 'fresh') {
+        return { kind: 'not_owner' };
+      }
+      // The scope's one transition: its step can no longer run, and nothing else may be claimed or abandoned.
+      ran = true;
+      phase = 'done';
+      return records.abandonDispatch({
+        runId: bound.runId,
+        attemptId: bound.attemptId,
+        envelopeHash: bound.envelopeHash,
+        fence: bound.fence,
+        at: new Date(clock()).toISOString(),
+      });
+    },
+
     async retryRecord(): Promise<M4aRecordRetry> {
       if (!open) {
         throw new ScopeClosedError();
@@ -387,6 +473,10 @@ export function openM4aSendScope(
       if (retries >= M4A_RECORD_RETRIES) {
         return { kind: 'exhausted' };
       }
+      if (stopped()) {
+        // After a stop only the step's one first record of the answer may be written: no retry starts.
+        throw new StoppedError();
+      }
       retries += 1;
       const written = await write(answer.answer);
       return written.kind === 'recorded'
@@ -401,6 +491,9 @@ export function openM4aSendScope(
       const settled: M4aSettleInput = {
         outcome: input.outcome,
         ...(input.failedStep === undefined ? {} : { failedStep: input.failedStep }),
+        ...(input.basisObservationId === undefined
+          ? {}
+          : { basisObservationId: input.basisObservationId }),
         claim: held,
         sendToken: token,
       };

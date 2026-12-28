@@ -23,10 +23,14 @@ const MODULES = new Set([
   'm4a-adapters',
   'm4a-sender-adapter',
   'm4a-emulator-adapter',
+  'm4a-executor',
 ]);
 
 /** The names of the factories and of the seal. */
 const NAMES = new Set([
+  'createM4aExecution',
+  // The tests' reset of the process's one composition and its receiver authority: never in a product source.
+  'm4aResetExecutionForTests',
   'createM4aAdapters',
   'openM4aSendScope',
   'createM4aEmulatorAdapter',
@@ -70,6 +74,15 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
     'name:createM4aEmulatorAdapter',
     'name:openM4aSendScope',
     'name:createM4aAdapters',
+  ],
+  // The executor (slice 4b.2) is the one composition over the adapters; no product source composes it yet (the
+  // engine runner takes the port it builds, and no configuration builds one).
+  'apps/api/src/m4a/m4a-executor.ts': [
+    'module:m4a-adapters',
+    'module:m4a-sender-adapter',
+    'name:createM4aAdapters',
+    'name:createM4aExecution',
+    'name:m4aResetExecutionForTests',
   ],
 };
 
@@ -216,7 +229,22 @@ describe('who may name the trusted M4a sources', () => {
         'apps/web/src/x.tsx',
         'export const S = () => <div>{String(createM4aEmulatorAdapter)}</div>;',
       ],
+      // The composition of the executor, from anywhere but its own module.
+      [
+        'apps/api/src/engine/engine-runner.ts',
+        "import { createM4aExecution } from '../m4a/m4a-executor.js';",
+      ],
+      [
+        'apps/api/src/app.module.ts',
+        "import type { M4aExecutionDeps } from './m4a/m4a-executor.js';",
+      ],
+      // The tests' reset, from a product source.
+      ['apps/api/src/engine/engine-runner.ts', 'executor.m4aResetExecutionForTests();'],
       // An allowed file, beyond what it is allowed.
+      [
+        'apps/api/src/m4a/m4a-executor.ts',
+        "import { m4aIssueObservation } from '@swellwright/engine/m4a-observation-issuer';",
+      ],
       [
         'apps/api/src/m4a/m4a-sender-adapter.ts',
         "import { m4aIssueObservation } from '@swellwright/engine/m4a-observation-issuer';",

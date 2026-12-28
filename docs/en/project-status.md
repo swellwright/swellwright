@@ -88,8 +88,10 @@ and an internal store (in memory and over PostgreSQL) that the steps do not use 
 orchestration transactions (delivery slice 4a) move an M4a run together with its records and
 their audit, plan a request on the server from its intent alone, check the person's session
 again inside each transaction, and settle after a send only on the result its winner recorded
-(a second migration); every generic entry point of the run stores refuses an M4a run. Nothing
-calls them yet, because there is no M4a executor (slice 4b). There is no route, screen or real
+(a second migration); every generic entry point of the run stores refuses an M4a run. The
+executor inside the worker loop (slices 4b.1 and 4b.2) exists and is tested against the emulator,
+but no configuration composes it, so every build stays disabled and no worker asks for M4a work.
+There is no route, screen or real
 receiver, no action has been run and no host was contacted: the emulator proves nothing about
 a server, its clock or a restore.
 

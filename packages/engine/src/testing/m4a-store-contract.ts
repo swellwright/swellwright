@@ -263,6 +263,13 @@ export const m4aTestId = (n: number): string =>
   `0193f5a0-7b3c-7000-8000-${n.toString(16).padStart(12, '0')}`;
 const hash = (n: number): string => (n % 16).toString(16).repeat(64);
 
+/**
+ * The run numbers the shared contracts (and the tests of the files that register them) take: those below this. Their
+ * PostgreSQL files run at the same time as other files on one database, and a claim tries the advisory lock of
+ * `hashtext(runId)`, which no schema separates: another PostgreSQL file numbers its runs from here up.
+ */
+export const M4A_SHARED_RUNS = 0x1000;
+
 /** The identities of the n-th synthetic run. */
 export function m4aIds(n: number) {
   const base = n * 0x100;
