@@ -396,19 +396,80 @@ function storeOn(t: Stand, side: 0 | 1, patch: Partial<M4aExecutionStore>): M4aE
 
 /**
  * Pauses the next write of `operation` on a side before its commit, with everything it took still held. `entered`
- * resolves once it waits, with its transaction over PostgreSQL (null in memory); `release` lets it commit.
+ * resolves once it waits, with its transaction over PostgreSQL (null in memory); `release` lets it commit, and takes
+ * back a gate no write reached, so it pauses nothing later. Wait for `entered` with `reachedBefore`.
  */
 function gateOn(t: Stand, side: 0 | 1, operation: string) {
-  let release = (): void => undefined;
+  let open = (): void => undefined;
   const wait = new Promise<void>((resolve) => {
-    release = resolve;
+    open = resolve;
   });
   let entered: (tx: Prisma.TransactionClient | null) => void = () => undefined;
   const reached = new Promise<Prisma.TransactionClient | null>((resolve) => {
     entered = resolve;
   });
-  t.sides[side].gate.current = { operation, entered, wait };
+  const slot = t.sides[side].gate;
+  const gate: Gate = { operation, entered, wait };
+  slot.current = gate;
+  const release = (): void => {
+    if (slot.current === gate) {
+      slot.current = null;
+    }
+    open();
+  };
   return { entered: reached, release };
+}
+
+/** How long a test waits for a gate, or for a write a gate holds, before it fails instead of hanging the file. */
+const BARRIER_MS = 10_000;
+
+/**
+ * Waits until `work` reaches its gate (`entered`), bounded by `BARRIER_MS`. A write that ends, or fails, before it
+ * reaches the gate fails the test at once, with that end as the cause: it would never reach the gate.
+ */
+async function reachedBefore<T>(
+  entered: Promise<T>,
+  work: Promise<unknown>,
+  label: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      entered,
+      work.then(
+        (value: unknown) => {
+          throw new Error(`${label}: ended before its gate`, { cause: value });
+        },
+        (error: unknown) => {
+          throw new Error(`${label}: failed before its gate`, { cause: error });
+        },
+      ),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`${label}: never reached its gate within ${String(BARRIER_MS)} ms`));
+        }, BARRIER_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** `promise`, failing the test when it has not settled within `BARRIER_MS` (instead of hanging the file). */
+async function within<T>(promise: Promise<T>, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`${label}: not settled within ${String(BARRIER_MS)} ms`));
+        }, BARRIER_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -758,9 +819,10 @@ function suite(backend: Backend, skip: string | false): void {
             workerId: 'acceptance-race-0',
             leaseMs: LEASE,
           });
-          const tx = await gate.entered;
-          const b: { claim?: ReturnType<M4aOrchestrationStore['claimNextM4a']> } = {};
+          const claimsOfB: ReturnType<M4aOrchestrationStore['claimNextM4a']>[] = [];
           try {
+            // Bounded, and a claim that fails before its commit (a transaction timeout) fails the test here.
+            const tx = await reachedBefore(gate.entered, first, "worker A's claim");
             if (backend === 'PostgreSQL') {
               // A's own backend holds the lock of this very run, granted, and has not committed.
               assert.ok(tx !== null);
@@ -771,11 +833,11 @@ function suite(backend: Backend, skip: string | false): void {
               workerId: 'acceptance-race-1',
               leaseMs: LEASE,
             });
-            b.claim = asking;
+            claimsOfB.push(asking);
             if (backend === 'PostgreSQL') {
               // B does not wait for A: a run it cannot lock is not its work. It answers nothing while A still holds the
               // lock (read again after B's answer, on A's backend).
-              assert.equal(await asking, null);
+              assert.equal(await within(asking, "worker B's claim"), null);
               assert.ok(tx !== null);
               assert.equal(await holdsRunLock(tx, ids.run), true);
             } else {
@@ -785,11 +847,12 @@ function suite(backend: Backend, skip: string | false): void {
           } finally {
             gate.release();
           }
-          const won = await first;
+          const won = await within(first, "worker A's claim");
           assert.equal(won?.kind, 'claimed');
           // B asked during A's write; once A committed the run is A's, under a live lease: nothing for B.
-          // (An unset claim would read `undefined` here, not `null`.)
-          assert.equal(await b.claim, null);
+          const [claimOfB] = claimsOfB;
+          assert.ok(claimOfB !== undefined);
+          assert.equal(await within(claimOfB, "worker B's claim"), null);
           assert.equal((await t.sides[1].runs.getRun(ids.run))?.fence, 1);
           // The winner is gone before it reserved anything: nothing was sent, and nothing releases its lease early.
           assert.equal(await t.sides[0].store.getAttempt(ids.attempt), null);
@@ -1003,22 +1066,32 @@ function suite(backend: Backend, skip: string | false): void {
       );
 
       its(
-        'keeps lost with the guard held after the slot changed, its owner died before recording, a cancel came and the receiver went down: never sent again, never cancelled',
+        'keeps lost with the guard held when the receiver died between the change of the slot and its terminal record, its owner died before recording, and a cancel came: never sent again, never cancelled',
         async (t) => {
           const asked = { creates: 0, removes: 0, observes: 0 };
-          // Process 1: the receiver creates the marker, and the record of its answer never lands (the connection to the
-          // database is gone).
+          // Process 1: the receiver admits the create and changes the slot, then dies before its terminal record
+          // (`after_effect`); the sender hears nothing, and its record of that never lands (the database went away).
           const one = processOn(t, 0, counted(t.emulator.port, asked).receiver, {
             recordSendResult: () =>
               Promise.reject(new Error('the connection to the database was lost')),
           });
           const { ids } = await approvedRun(t, 11, { request: 0, decide: 1 });
+          t.emulator.planDeliveries({ receiverCrash: 'after_effect' });
           assert.deepEqual(await one.tryRunM4a(worker('acceptance-a'), lifeOf()), {
             kind: 'lost',
             runId: ids.run,
             reason: 'send_result_unknown',
           });
           assert.equal(asked.creates, 1);
+          // The receiver's own state: admitted, the effect made, no terminal record and no reply; then it died.
+          assert.deepEqual(
+            t.emulator
+              .journal()
+              .filter((entry) => entry.attemptId === ids.attempt || entry.event === 'crashed')
+              .map((entry) => entry.event),
+            ['delivered', 'admission_recorded', 'effect_applied', 'crashed'],
+          );
+          assert.equal(t.emulator.ledgerRecord(ids.attempt)?.state, 'admitted');
           assert.deepEqual(t.emulator.slotView(), { kind: 'marker', claimsAttemptId: ids.attempt });
           assert.equal(t.emulator.mutations().total, 1);
           const unrecorded = await heldBy(t, 1, ids.attempt);
@@ -1035,41 +1108,37 @@ function suite(backend: Backend, skip: string | false): void {
           });
           assert.equal(cancelled.kind, 'requested');
 
-          // The receiver goes down: anything asked of it fails.
-          const down = { creates: 0, removes: 0, observes: 0 };
-          const gone = (kind: keyof typeof down) => () => {
-            down[kind] += 1;
-            return Promise.reject(new Error('the receiver is down'));
-          };
-          const two = processOn(t, 1, {
-            ...t.emulator.port,
-            dispatchCreate: gone('creates'),
-            dispatchRemove: gone('removes'),
-            observe: gone('observes'),
-          });
+          // Process 2 on connection B takes over after the lease, the receiver still dead.
+          const two = processOn(t, 1, counted(t.emulator.port, asked).receiver);
           t.emulator.clock.advance(LEASE + SEC);
           assert.deepEqual(await two.tryRunM4a(worker('acceptance-b'), lifeOf()), {
             kind: 'awaiting_input',
             runId: ids.run,
             reason: 'm4a_attempt_lost',
           });
-          // Nothing was sent again; the receiver was not even asked to create or remove.
-          assert.equal(down.creates, 0);
-          assert.equal(down.removes, 0);
-          assert.equal(asked.creates, 1);
           // Lost, never cancelled; the guard stays held, read on either connection; the cancel stays visible.
-          for (const side of [0, 1] as const) {
-            const kept = await heldBy(t, side, ids.attempt);
-            assert.equal(kept.attempt.outcome?.outcome, 'lost');
-            assert.equal(kept.attempt.release, null);
-            assert.equal(kept.head?.released, false);
-            const run = await t.sides[side].runs.getRun(ids.run);
-            assert.equal(run?.state, 'awaiting_input');
-            assert.notEqual(run.cancelRequestedAt, null);
-          }
-          // And no later turn takes it.
+          const settled = async () => {
+            for (const side of [0, 1] as const) {
+              const kept = await heldBy(t, side, ids.attempt);
+              assert.equal(kept.attempt.outcome?.outcome, 'lost');
+              assert.notEqual(kept.attempt.outcome.uncertainty, null);
+              assert.equal(kept.attempt.release, null);
+              assert.equal(kept.head?.released, false);
+              const run = await t.sides[side].runs.getRun(ids.run);
+              assert.equal(run?.state, 'awaiting_input');
+              assert.notEqual(run.cancelRequestedAt, null);
+            }
+          };
+          await settled();
+
+          // The receiver starts again: it quarantines the unfinished admission and resumes nothing. No turn sends again.
+          t.emulator.restart();
+          assert.equal(t.emulator.ledgerRecord(ids.attempt)?.state, 'quarantined');
           assert.equal(await two.tryRunM4a(worker('acceptance-b'), lifeOf()), null);
-          assert.equal(down.creates + down.removes, 0);
+          await settled();
+          assert.equal(asked.creates, 1);
+          assert.equal(asked.removes, 0);
+          assert.deepEqual(sendsOf(t, ids.attempt), { delivered: 1, waiting: 0 });
           assert.equal(t.emulator.mutations().total, 1);
           assert.deepEqual(t.emulator.slotView(), { kind: 'marker', claimsAttemptId: ids.attempt });
         },

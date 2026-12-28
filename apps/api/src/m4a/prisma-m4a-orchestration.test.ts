@@ -244,6 +244,38 @@ async function blockedOnRun(
   }
 }
 
+/**
+ * Waits until `work` reaches its pause (`paused`), bounded to 10 s. An operation that ends, or fails, before its pause
+ * (a transaction timeout, a refusal) fails the test at once, with that end as the cause, instead of hanging the file.
+ */
+async function reachedBefore(
+  paused: Promise<void>,
+  work: Promise<unknown>,
+  label: string,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      paused,
+      work.then(
+        (value: unknown) => {
+          throw new Error(`${label}: ended before its pause`, { cause: value });
+        },
+        (error: unknown) => {
+          throw new Error(`${label}: failed before its pause`, { cause: error });
+        },
+      ),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`${label}: never reached its pause within 10 s`));
+        }, 10_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** A transaction that holds its locks while a test waits for a waiter: longer than the client's default of 5 s. */
 const HOLDING = { maxWait: 10_000, timeout: 20_000 } as const;
 
@@ -688,8 +720,8 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
   /**
    * Hooks of a store on its own connection: its first `operation` pauses before its commit, holding its locks, until
    * the connection `waiter` (a pool of one, `waiter()`) waits for the lock of the run `runId` (`blockedOnRun`): a waiter
-   * for another of its locks (the slot, a resource, a session row), or another connection, does not let it go.
-   * `entered` resolves when it pauses.
+   * for another of its locks (the slot, a resource, a session row), or another connection, does not let it go; a
+   * waiter that never comes fails it after 10 s. `paused` resolves when it pauses: wait for it with `reachedBefore`.
    */
   function pauseBeforeCommit(operation: string, runId: string, waiter: { readonly pid: number }) {
     const at: { store: StandOrchestration | null } = { store: null };
@@ -747,7 +779,7 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
       // The lease ran out; the takeover holds the run while the winner's record of its answer waits for it.
       clock.time = until + 1;
       const taken = b.store.claimNextM4a({ workerId: 'm4a-worker-b', leaseMs: LEASE });
-      await pause.paused;
+      await reachedBefore(pause.paused, taken, 'the takeover');
       const terminal = m4aTerminalOf(n, 'created', T0 + 2 * MIN + 2, 70, {
         envelopeHash: plan.binding.envelopeHash,
       });
@@ -810,7 +842,7 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
       pause.at.store = b.store;
       clock.time = until + 1;
       const taken = b.store.claimNextM4a({ workerId: 'm4a-worker-b', leaseMs: LEASE });
-      await pause.paused;
+      await reachedBefore(pause.paused, taken, 'the takeover');
       const settling = await w.store
         .settle({ claim, outcome: lostOf(n), sendToken: won.sendToken })
         .then(
@@ -1051,7 +1083,7 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
           const p = await a.open(pause.hooks);
           pause.at.store = p.store;
           const recording = p.store.recordSendResult(result);
-          await pause.paused;
+          await reachedBefore(pause.paused, recording, 'the record of the admission');
           const refused = await w.store
             .recordRevocationAck({ ack: ackAt(place) })
             .then(outcome, outcome);
@@ -1072,7 +1104,7 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
         const p = await a.open(pause.hooks);
         pause.at.store = p.store;
         const acking = p.store.recordRevocationAck({ ack: ackAt(place) });
-        await pause.paused;
+        await reachedBefore(pause.paused, acking, 'the acknowledgement');
         assert.deepEqual(await w.store.recordSendResult(result), {
           kind: 'recorded',
           replayed: false,

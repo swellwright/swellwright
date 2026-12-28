@@ -842,7 +842,7 @@ changes, and execution stays disabled in every build):
   only; the commands are carried out by the test composition, as in `m4a-commands-pg.test.ts`).
 - After the first review: the two-worker race pauses the first claim before its commit with the run's lock held and
   asks the second meanwhile; a strict audit that is down (approval; settlement after the effect), and an owner that
-  died after the effect with a cancel pending and the receiver down, run on both backends with two connections; every
+  died before recording while the receiver died between the effect and its terminal record (the emulator's `after_effect` crash), with a cancel pending, run on both backends with two connections; every
   boundary of the receiver's clock is taken at the millisecond for a create and a remove, and the physical slot is
   checked; sends are counted apart from changes; the acceptance files have target epochs of their own (71, 72), and
   the barriers of `prisma-m4a-orchestration.test.ts` wait for one connection's PID on the named lock.
