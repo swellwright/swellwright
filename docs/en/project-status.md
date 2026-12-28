@@ -92,8 +92,11 @@ again inside each transaction, and settle after a send only on the result its wi
 executor inside the worker loop (slices 4b.1 and 4b.2) exists and is tested against the emulator,
 but no configuration composes it, so every build stays disabled and no worker asks for M4a work.
 The revocation of an approval (slice 4c.1) is a transaction of the orchestration and a pass of
-that composition which asks the emulator behind its own port; it ends future admission only, and
-the resolution of a lost attempt (slice 4c.2) is not built.
+that composition which asks the emulator behind its own port; it ends future admission only. The
+resolution of a lost attempt (slice 4c.2) releases a lost guard only on the emulator's recorded
+refusal of exactly that attempt and an owner's fresh step-up; it needs a source that holds the
+installation through the commit, which the product does not have, so there it writes no evidence
+and resolves nothing (a look of the slot can still be recorded, which only refutes).
 There is no route, screen or real
 receiver, no action has been run and no host was contacted: the emulator proves nothing about
 a server, its clock or a restore.

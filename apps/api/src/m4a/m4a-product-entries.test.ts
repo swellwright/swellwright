@@ -84,6 +84,8 @@ const RECEIVER_ADAPTER = 'm4a/m4a-emulator-adapter.js';
 /** The seal of a receiver's acknowledgement of a revocation: only the decisions of the executor's composition make one. */
 const REVOCATION_ISSUER = '@swellwright/engine/m4a-revocation-issuer';
 const DECISIONS = 'm4a/m4a-decisions.js';
+/** The seal of the evidence of no effect of a lost attempt (slice 4c.2): only those decisions make one too. */
+const NO_EFFECT_ISSUER = '@swellwright/engine/m4a-no-effect-issuer';
 const RECORDS_UNIT = /(?:^|\/)prisma-m4a-store(?:\.js)?$/u;
 /** The engine's operations that write one M4a record apart from the run it belongs to. */
 const RECORD_WRITERS = new Set([
@@ -131,6 +133,12 @@ function violations(imports: readonly Import[]): string[] {
     ) {
       found.push(`${file} imports the issuer of an acknowledgement of a revocation`);
     }
+    if (
+      (specifier === NO_EFFECT_ISSUER || specifier.startsWith(`${NO_EFFECT_ISSUER}/`)) &&
+      file !== DECISIONS
+    ) {
+      found.push(`${file} imports the issuer of evidence of no effect`);
+    }
     if (ORCHESTRATION.test(specifier)) {
       if (names?.some((name) => name !== 'createPrismaM4aOrchestration') ?? true) {
         found.push(`${file} reaches the orchestration past its factory`);
@@ -172,6 +180,10 @@ describe('what the product reaches of M4a', () => {
     // And the one issuer of an acknowledgement of a revocation.
     assert.ok(
       imports.some((entry) => entry.file === DECISIONS && entry.specifier === REVOCATION_ISSUER),
+    );
+    // And the one issuer of evidence of no effect (slice 4c.2).
+    assert.ok(
+      imports.some((entry) => entry.file === DECISIONS && entry.specifier === NO_EFFECT_ISSUER),
     );
   });
 
@@ -228,6 +240,12 @@ describe('what the product reaches of M4a', () => {
         "import { m4aIssueRevocationAck } from '@swellwright/engine/m4a-revocation-issuer';",
       ],
       ['runs/x.js', "const i = await import('@swellwright/engine/m4a-revocation-issuer');"],
+      // The seal of evidence of no effect, anywhere but in the decisions of the composition.
+      [
+        RECEIVER_ADAPTER,
+        "import { m4aIssueNoEffect } from '@swellwright/engine/m4a-no-effect-issuer';",
+      ],
+      ['runs/x.js', "const i = await import('@swellwright/engine/m4a-no-effect-issuer');"],
     ] as const) {
       assert.equal(of(file, text).length, 1, text);
     }
@@ -261,6 +279,7 @@ describe('what the product reaches of M4a', () => {
         DECISIONS,
         "import { m4aIssueRevocationAck } from '@swellwright/engine/m4a-revocation-issuer';",
       ],
+      [DECISIONS, "import { m4aIssueNoEffect } from '@swellwright/engine/m4a-no-effect-issuer';"],
     ] as const) {
       assert.deepEqual(of(file, text), [], text);
     }

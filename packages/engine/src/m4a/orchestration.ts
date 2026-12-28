@@ -27,7 +27,18 @@
 //     orders it; it needs no hold and changes nothing else about the run, its attempt or its guard;
 //   - `m4aRecordRevocationAck` (slice 4c.1): the one writer of the receiver's acknowledgement that the revocation took
 //     effect, which takes only an acknowledgement that the composition of the executor sealed from the live answer of its
-//     receiver (`revocation-seal.ts`), for exactly this request, and orders it after any admission the store recorded.
+//     receiver (`revocation-seal.ts`), for exactly this request, and orders it after any admission the store recorded;
+//   - `m4aReadLost` (slice 4c.2): an owner's read of the run's lost attempt, under its locks, before the composition asks
+//     its receiver about it; it writes nothing;
+//   - `m4aRecordNoEffectEvidence` (slice 4c.2): the look of the slot that the composition sealed from one answer of its
+//     receiver about the run's lost attempt (`no-effect-seal.ts`), recorded whatever it shows, so that a later look
+//     refutes earlier evidence, and the evidence of no effect on it only when it shows no effect and the receiver's
+//     final record of the refusal of exactly that attempt; on a live owner's authority; it releases nothing;
+//   - `m4aResolve` (slice 4c.2): the one release of a lost guard, `proven_no_effect`, by an owner with a fresh step-up,
+//     on that evidence, checked again at the moment it is used; the attempt stays `lost` and the run where it waits.
+// Both read the installation from a source that holds it through their commit (`M4aInstallationHold`), after their
+// locks and before the session and the clock, so nothing they judge is of a time read before a wait for it; a store
+// that has none writes no evidence (only the look) and no resolution.
 //
 // A person's transaction (a request, a decision, a cancel, a revocation) carries an `M4aAuthority`, which it checks again inside the
 // transaction against the session rows (`M4aRunUnit.session`), replays included: the session is live and of an active
@@ -46,6 +57,7 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
 import {
   M4A_ERROR_MESSAGES,
+  M4A_EVIDENCE_MAX_AGE_SECONDS,
   M4A_OUTCOMES_FOR_DIRECTION,
   M4aErrorCodeSchema,
   type CreateM4aRunRequest,
@@ -75,25 +87,30 @@ import {
   type RunRisk,
   type StepRecord,
 } from '../store.js';
+import { uuidv7 } from '../id.js';
 import {
   m4aAssertId,
   m4aAssertPartialBasis,
   m4aClientRequest,
   m4aDispatchDigest,
   m4aDecisionReplay,
+  m4aEvidenceProblem,
   m4aInstantMs,
   m4aRequestReplay,
   m4aSnapshot,
   recordDecision,
+  recordEvidence,
   recordObservation,
   recordOutcome,
   recordRequest,
   recordRevocationEffect,
   requestRevocation,
   reserve,
+  resolveNoEffect,
   stageDispatch,
   type M4aUnit,
 } from './operations.js';
+import { m4aUnsealNoEffect, type M4aSealedNoEffect } from './no-effect-seal.js';
 import { m4aUnsealObservation, type M4aSealedObservation } from './observation-seal.js';
 import { m4aUnsealRevocationAck, type M4aSealedRevocationAck } from './revocation-seal.js';
 import {
@@ -101,6 +118,7 @@ import {
   type M4aActorRef,
   type M4aAttemptRecord,
   type M4aDecisionRecord,
+  type M4aEvidenceRecord,
   type M4aObservationRecord,
   type M4aRequestContext,
   type M4aRequestRecord,
@@ -121,6 +139,8 @@ export const M4A_AUTHORITY_OPERATIONS = [
   'reject',
   'cancel',
   'revoke',
+  // Slice 4c.2: the evidence of no effect of a lost attempt, and its resolution (which also needs a fresh step-up).
+  'resolve',
 ] as const;
 export type M4aAuthorityOperation = (typeof M4A_AUTHORITY_OPERATIONS)[number];
 
@@ -390,6 +410,39 @@ export interface M4aRunUnit extends M4aUnit {
   claimCandidates(now: number, limit: number): Promise<readonly string[]>;
   /** The session and its user as they are now, under a lock that a revocation waits for; null when there is none. */
   session(sessionId: string): Promise<M4aSessionRow | null>;
+  /**
+   * The installation of the lab target as the store's source holds it now (slice 4c.2), held unchanged by that source
+   * until this unit is known to have ended (committed or rolled back), and for good when its end is not known; null when
+   * the store has no source that can hold it. Only the evidence of no effect and its resolution read it, after the locks
+   * of the run, the key and the slot and before the session and the clock: without it no evidence is written (the look
+   * is) and nothing is resolved.
+   */
+  installation(): Promise<M4aHeldInstallation | null>;
+}
+
+/**
+ * The installation of the lab target as the control plane holds it (slice 4c.2): its identity and the access that is
+ * current. What a transaction decides on it holds through its commit only when the source held it (`M4aInstallationHold`).
+ */
+export interface M4aHeldInstallation {
+  readonly targetAlias: string;
+  readonly targetEpoch: number;
+  readonly hostPin: string;
+  readonly helperDigest: string;
+  readonly accessRevision: number;
+  readonly destinationRevision: number;
+}
+
+/**
+ * A source of the installation that can hold it through a transaction (slice 4c.2): `hold` answers the installation as it
+ * is now, and no change of it is made until `release` is called; the store calls `release` only once it knows how the
+ * transaction ended (committed, or rolled back), and never when it does not (a COMMIT whose answer was lost may still be
+ * applied: the hold is kept, fail closed). A source that cannot promise that is not one: the product has none yet (a
+ * durable installation that the transaction itself locks is a prerequisite of ADR 0057, Delivery), so its stores release
+ * nothing on evidence. A test stand gives a controlled source that a change of the installation waits for.
+ */
+export interface M4aInstallationHold {
+  hold(): Promise<{ readonly installation: M4aHeldInstallation; release(): void }>;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -565,6 +618,50 @@ export interface M4aRevocationAckInput {
   readonly ack: M4aSealedRevocationAck;
 }
 
+export interface M4aLostReadInput {
+  readonly runId: string;
+  /** Of the operation `resolve`, for this run. */
+  readonly authority: M4aAuthority;
+}
+
+/** The run's request and its lost attempt, as the store holds them for an owner who may resolve it (`readLost`). */
+export interface M4aLostRead {
+  readonly request: M4aRequestRecord;
+  readonly attempt: M4aAttemptRecord;
+}
+
+export interface M4aNoEffectEvidenceInput {
+  /**
+   * What the composition of the executor read from one answer of its receiver about the run's lost attempt (the look of
+   * the slot and the receiver's record of the refusal), with the IDs it made, sealed by it
+   * (`@swellwright/engine/m4a-no-effect-issuer`): anything else is refused before a lock is taken.
+   */
+  readonly evidence: M4aSealedNoEffect;
+  /** Of the operation `resolve`, for the run of the evidence. */
+  readonly authority: M4aAuthority;
+}
+
+/**
+ * The look and the evidence on it, as written (or as they were written before, for a replay). A look that does not show
+ * no effect of exactly this attempt is written too, with no evidence (`evidence` null, `unproven` why): it is newer than
+ * any earlier evidence of the slot, which no resolution can use then.
+ */
+export interface M4aNoEffectEvidenceWrite {
+  readonly observation: M4aObservationRecord;
+  readonly evidence: M4aEvidenceRecord | null;
+  /** Null exactly when `evidence` is not. */
+  readonly unproven: 'evidence_insufficient' | 'evidence_stale' | null;
+  readonly replayed: boolean;
+}
+
+export interface M4aResolveInput {
+  readonly runId: string;
+  /** The run's lost attempt, the evidence the store holds for it, under a key of its own. */
+  readonly request: Extract<M4aDecisionRequest, { decision: 'resolve_no_effect' }>;
+  /** Of the operation `resolve`, for this run, with a fresh step-up. */
+  readonly authority: M4aAuthority;
+}
+
 /**
  * The transactions of the M4a orchestration, each one commit (see the head of `orchestration.ts`). A call that throws
  * something other than a refusal of the store has an unknown outcome (`M4aCommitUnknownError`): nothing it would have
@@ -597,6 +694,25 @@ export interface M4aOrchestrationStore {
    * of the same acknowledgement is a replay; another place in the receiver order is refused.
    */
   recordRevocationAck(input: M4aRevocationAckInput): Promise<M4aWrite<M4aRevocationRecord>>;
+  /**
+   * The evidence that the run's lost attempt had no effect (slice 4c.2): the look of the slot (`purpose: 'reconcile'`),
+   * whatever it shows, and the evidence on it only when it shows no effect of a refusal the receiver recorded of exactly
+   * this attempt, in one transaction, only as the composition of the executor sealed them from one answer of its
+   * receiver, on the authority of a live owner. It releases nothing: only `resolve` does.
+   */
+  recordNoEffectEvidence(input: M4aNoEffectEvidenceInput): Promise<M4aNoEffectEvidenceWrite>;
+  /**
+   * The run's lost attempt for an owner who may resolve it (slice 4c.2), read under the locks of the run and its slot
+   * after the session was checked: still `lost`, unresolved and the holder of its guard, or refused as the evidence
+   * would be. Writes nothing: what the composition reads before it asks its receiver about the attempt, so that nobody
+   * else has the receiver asked (the evidence's own transaction checks all of it again).
+   */
+  readLost(input: M4aLostReadInput): Promise<M4aLostRead>;
+  /**
+   * The one release of the guard of a lost attempt (slice 4c.2): `proven_no_effect`, on the evidence the store holds, by
+   * an owner with a fresh step-up, replays included. The attempt stays `lost` and the run where it waits.
+   */
+  resolve(input: M4aResolveInput): Promise<M4aWrite<M4aAttemptRecord>>;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1765,4 +1881,328 @@ export async function m4aRecordRevocationAck(
     receiverSeq: ack.receiverSeq,
     effectiveAt,
   });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The evidence of no effect of a lost attempt and its resolution (slice 4c.2).
+
+const EVIDENCE_MAX_AGE_MS = M4A_EVIDENCE_MAX_AGE_SECONDS * 1000;
+
+/** The refusal of a resolution, or of the evidence it would rest on: nothing is written. */
+const resolutionRefused = (
+  reason: 'attempt_not_lost' | 'already_resolved' | 'evidence_insufficient' | 'evidence_stale',
+  attemptId: string,
+): M4aRefusedError => new M4aRefusedError('m4a_resolution_refused', { reason, attemptId });
+
+/** Whether the installation's identity (alias, epoch, host key, helper) is the one the plan was bound to. Pure. */
+const boundInstallation = (installation: M4aHeldInstallation, plan: M4aPlan): boolean =>
+  installation.targetAlias === plan.targetAlias &&
+  installation.targetEpoch === plan.binding.targetEpoch &&
+  installation.hostPin === plan.binding.hostPin &&
+  installation.helperDigest === plan.binding.helperDigest;
+
+/**
+ * The installation as the store's source held it (`M4aRunUnit.installation`, read after the locks and before the session
+ * and the clock), and the plan's own: otherwise nothing is written. A store that cannot hold it releases nothing on
+ * evidence (see `M4aInstallationHold`). Checked after the person, so nobody else learns about it.
+ */
+function boundHeld(
+  installation: M4aHeldInstallation | null,
+  request: M4aRequestRecord,
+): M4aHeldInstallation {
+  if (installation === null) {
+    throw new StateConflictError(
+      'The installation cannot be held through this transaction: nothing is released on evidence.',
+    );
+  }
+  if (!boundInstallation(installation, request.plan)) {
+    throw resolutionRefused('evidence_insufficient', request.attemptId);
+  }
+  return installation;
+}
+
+/**
+ * The lost attempt of the run, still `lost`, unresolved and the holder of the guard of its slot, with its run where a
+ * lost attempt leaves it (`awaiting_input`) and its send claimed: what both the evidence and the resolution need.
+ */
+async function lostAttemptOf(
+  u: M4aRunUnit,
+  run: RunRecord,
+  request: M4aRequestRecord,
+  attemptId: string,
+): Promise<M4aAttemptRecord & { readonly dispatch: { readonly kind: 'claimed' } }> {
+  const attempt = await u.attempt(request.attemptId);
+  if (attempt === null && attemptId === request.attemptId) {
+    // The run's attempt was never reserved: nothing was sent, and nothing is lost.
+    throw resolutionRefused('attempt_not_lost', attemptId);
+  }
+  if (attempt?.runId !== run.id || attempt.attemptId !== attemptId) {
+    throw new NotFoundError(`The run ${run.id} has no attempt ${attemptId}.`);
+  }
+  if (attempt.outcome?.outcome !== 'lost') {
+    throw resolutionRefused('attempt_not_lost', attempt.attemptId);
+  }
+  if (attempt.resolution !== null || attempt.release !== null) {
+    throw resolutionRefused('already_resolved', attempt.attemptId);
+  }
+  const head = await u.slotHead(attempt.targetEpoch, attempt.slot);
+  if (head?.attemptId !== attempt.attemptId || head.released) {
+    throw new StateConflictError('The guard of the slot is not held by this attempt.');
+  }
+  if (run.state !== 'awaiting_input' || run.waiting !== M4A_LOST_WAITING) {
+    throw new StateConflictError('The run does not wait for a person after its lost attempt.');
+  }
+  if (attempt.dispatch?.kind !== 'claimed') {
+    // A lost attempt always followed the claim of its send; one that did not has nothing to prove.
+    throw resolutionRefused('evidence_insufficient', attempt.attemptId);
+  }
+  return attempt as M4aAttemptRecord & { readonly dispatch: { readonly kind: 'claimed' } };
+}
+
+/** Whether a stored look is the sealed one, field for field (the store's places aside). */
+const sameLook = (stored: M4aObservationRecord, look: Readonly<Record<string, unknown>>): boolean =>
+  canonicalJson({ ...stored, eventSeq: 0, slotSeq: 0 }) ===
+  canonicalJson({ ...look, eventSeq: 0, slotSeq: 0 });
+
+/**
+ * The evidence that the run's lost attempt had no effect (see `M4aOrchestrationStore.recordNoEffectEvidence`). The seal is
+ * checked before any lock: only what the composition of the executor read from one answer of the receiver authority
+ * behind its own port is taken. Under the locks of the run and its slot, the installation is held by its source, then
+ * the session is checked (a live owner; the evidence releases nothing, so it needs no step-up) and the store's clock is
+ * read once after it: a wait for the installation leaves no older time behind. A repeat of the same evidence is a replay
+ * (its records as they were written), after both were checked again.
+ *
+ * Before the look is written only what makes it no look of this attempt's physical slot by this writer is refused,
+ * writing nothing: the seal, the person, the run's attempt (still `lost`, its guard held, unresolved: evidence exists and
+ * is used only for such an attempt, so nothing else is there to refute), a look of the reconcile kind for the plan's
+ * target and epoch (its slot is the slot locked), and a time not after now (no record is older than what it records).
+ * The look (`purpose: 'reconcile'`) is then written WHATEVER it shows and whatever it was made with, under the slot lock
+ * and before anything is decided on it, so that a later look that no longer supports earlier evidence makes that
+ * evidence stale. Every other mismatch only withholds the evidence: no installation held, one that is not the plan's (its
+ * alias, epoch, host key or helper), another host key or envelope in the answer, access that is not current, a look not
+ * after the claim of the send. The evidence (its seven items, which the store derives here) is written with it only
+ * when none of those holds, the receiver's record of the refusal names exactly the run's own (its approval, the
+ * operation of its direction, the create a remove undoes, a place in the order), the look shows the slot as no effect
+ * leaves it (a create: empty; a remove: the marker of its source), no late writer and a consistent ledger, within the
+ * evidence window at the clock read after the hold, and it is the newest look of the slot; otherwise the look commits
+ * alone (`evidence` null, `unproven` why).
+ */
+export async function m4aRecordNoEffectEvidence(
+  u: M4aRunUnit,
+  given: M4aNoEffectEvidenceInput,
+): Promise<M4aNoEffectEvidenceWrite> {
+  const input = m4aSnapshot(given);
+  const { evidenceId, observation, hostPin, envelopeHash, refusal } = m4aUnsealNoEffect(
+    input.evidence,
+  );
+  m4aAssertId(evidenceId, 'The evidence ID');
+  m4aAssertId(observation.runId, 'The run ID');
+  m4aAssertId(observation.attemptId, 'The attempt ID');
+  m4aAssertId(observation.observationId, 'The observation ID');
+  const attemptId = observation.attemptId;
+  // The run, then its slot: the order of every M4a write. No key: the evidence ID is the composition's own.
+  await u.lockRun(observation.runId);
+  const request = await requestOf(u, observation.runId);
+  await u.lockSlot(request.targetEpoch, request.slot);
+  const run = await requireRun(u, observation.runId);
+  const direction = directionOfRun(run);
+  // The installation is held before the session and the clock are read; the person is checked first all the same:
+  // nothing about the run, its attempt or its installation is answered to anyone else.
+  const held = await u.installation();
+  const { now } = await authorize(u, input.authority, 'resolve', run.id, 'recorded');
+  const existing = await u.evidence(evidenceId);
+  if (existing !== null) {
+    const seen = await u.observation(existing.observationId);
+    if (
+      existing.attemptId !== attemptId ||
+      existing.runId !== run.id ||
+      existing.observationId !== observation.observationId ||
+      seen === null ||
+      !sameLook(seen, observation)
+    ) {
+      throw new StateConflictError('The evidence ID is used for other evidence.');
+    }
+    return { observation: seen, evidence: existing, unproven: null, replayed: true };
+  }
+  const attempt = await lostAttemptOf(u, run, request, attemptId);
+  const binding = request.plan.binding;
+  // Not a reconcile look of this attempt's physical slot (the plan's target and epoch, the slot locked): nothing is
+  // written. A look of another kind is not this writer's to record.
+  if (
+    observation.purpose !== 'reconcile' ||
+    observation.targetAlias !== request.plan.targetAlias ||
+    observation.targetEpoch !== attempt.targetEpoch
+  ) {
+    throw resolutionRefused('evidence_insufficient', attempt.attemptId);
+  }
+  // A look after now cannot be recorded (`recordObservation` refuses one too): the composition reads the store's trusted
+  // clock before it asks, so only a clock that went back makes one.
+  if (observation.observedAt > now) {
+    throw resolutionRefused('evidence_stale', attempt.attemptId);
+  }
+  // The look first, whatever it shows and whatever it was made with: under the slot lock, newer than every earlier look
+  // of the slot it follows. Every mismatch below only withholds the evidence.
+  const look = await recordObservation(u, observation);
+  const installation = held !== null && boundInstallation(held, request.plan) ? held : null;
+  const withheld =
+    installation === null || hostPin !== binding.hostPin || envelopeHash !== binding.envelopeHash
+      ? ('evidence_insufficient' as const)
+      : observation.accessRevision !== installation.accessRevision ||
+          observation.destinationRevision !== installation.destinationRevision ||
+          observation.observedAt <= attempt.dispatch.at
+        ? ('evidence_stale' as const)
+        : null;
+  const refused =
+    refusal !== null &&
+    Number.isSafeInteger(refusal.refusalSeq) &&
+    refusal.refusalSeq >= 1 &&
+    refusal.approvalId === request.approvalId &&
+    refusal.approvalId === attempt.approvalId &&
+    refusal.operation === (direction === 'apply' ? 'create' : 'remove') &&
+    refusal.sourceAttemptId === attempt.rollbackOfAttemptId;
+  const problem = m4aEvidenceProblem(request, attempt, look.record, now);
+  const unproven =
+    withheld ??
+    (!refused ||
+    observation.noLateWriter !== 'proven' ||
+    observation.ledger !== 'consistent' ||
+    !showsNoEffectOf(attempt, observation) ||
+    problem === 'insufficient'
+      ? ('evidence_insufficient' as const)
+      : problem !== null ||
+          now - observation.observedAt > EVIDENCE_MAX_AGE_MS ||
+          (await u.newerObservation(look.record, request.slot))
+        ? ('evidence_stale' as const)
+        : null);
+  if (look.replayed) {
+    // A look written before without this evidence (its IDs are made fresh for each look): it stays without one.
+    return {
+      observation: look.record,
+      evidence: null,
+      unproven: unproven ?? 'evidence_stale',
+      replayed: true,
+    };
+  }
+  if (unproven !== null) {
+    return { observation: look.record, evidence: null, unproven, replayed: false };
+  }
+  const evidence = await recordEvidence(u, {
+    evidenceId,
+    attemptId: attempt.attemptId,
+    observationId: look.record.observationId,
+    // Derived here, by the store, from what it checked above: the receiver's final record of the attempt accounts for
+    // the sender, a delivery still queued and the receiver (a burned attempt is admitted by no later delivery), and the
+    // look made with it for the effect, the writer, the ownership of the slot and its revision.
+    accounted: {
+      sender: true,
+      queuedDelivery: true,
+      receiver: true,
+      noEffect: true,
+      noRemainingWriter: true,
+      slotOwnership: true,
+      slotRevision: true,
+    },
+  });
+  return { observation: look.record, evidence: evidence.record, unproven: null, replayed: false };
+}
+
+/**
+ * The run's lost attempt for an owner (see `M4aOrchestrationStore.readLost`): under the locks of the run and its slot the
+ * session is checked (a live owner, as for the evidence) and the attempt must be what the evidence needs. Writes nothing.
+ */
+export async function m4aReadLost(u: M4aRunUnit, given: M4aLostReadInput): Promise<M4aLostRead> {
+  const input = m4aSnapshot(given);
+  m4aAssertId(input.runId, 'The run ID');
+  await u.lockRun(input.runId);
+  const request = await requestOf(u, input.runId);
+  await u.lockSlot(request.targetEpoch, request.slot);
+  const run = await requireRun(u, input.runId);
+  directionOfRun(run);
+  await authorize(u, input.authority, 'resolve', run.id, 'recorded');
+  const attempt = await lostAttemptOf(u, run, request, request.attemptId);
+  return { request, attempt };
+}
+
+/** What a look of no effect shows: a create left the slot empty, a remove left the marker of its create. */
+const showsNoEffectOf = (
+  attempt: M4aAttemptRecord,
+  seen: Pick<M4aObservationRecord, 'slot' | 'ownerAttemptId'>,
+): boolean =>
+  attempt.direction === 'apply'
+    ? seen.slot === 'absent' && seen.ownerAttemptId === null
+    : seen.slot === 'present_owned' &&
+      attempt.rollbackOfAttemptId !== null &&
+      seen.ownerAttemptId === attempt.rollbackOfAttemptId;
+
+/**
+ * The resolution of a lost attempt as `proven_no_effect` (see `M4aOrchestrationStore.resolve`). Under the locks of the
+ * run, the key and the slot, the installation is held by its source through the commit, and only then is the session
+ * checked (an owner with a fresh step-up, for a replay too) and the store's clock read once after it; the installation
+ * must still be the plan's. A repeat of the key is a replay of the same person's resolution of this run. A new one needs
+ * the run's own lost attempt, unresolved and still the holder of the guard of its slot, and evidence the store holds for
+ * it on a reconcile look made with the access current now; the rules of `resolveNoEffect` then check the evidence at
+ * this moment (unused, made after the claim of the send, within the window, no newer look of the slot, the slot as no
+ * effect leaves it) and write the resolution, the release of the guard, its event, its strict audit and the key in one
+ * write. The attempt keeps its `lost` outcome and the run stays where it waits; the ID of the resolution is the store's.
+ */
+export async function m4aResolve(
+  u: M4aRunUnit,
+  given: M4aResolveInput,
+): Promise<M4aWrite<M4aAttemptRecord>> {
+  const input = m4aSnapshot(given);
+  m4aAssertId(input.runId, 'The run ID');
+  const asked: unknown = input.request;
+  if (
+    typeof asked !== 'object' ||
+    asked === null ||
+    (asked as { readonly decision?: unknown }).decision !== 'resolve_no_effect'
+  ) {
+    return invalid('This is not a resolution.');
+  }
+  const { idempotencyKey: key, attemptId, evidenceId } = input.request;
+  m4aAssertId(key, 'The idempotency key');
+  m4aAssertId(attemptId, 'The attempt ID');
+  m4aAssertId(evidenceId, 'The evidence ID');
+  // The run, the key, the slot: the order of every M4a write, before the installation, the session and the clock.
+  await u.lockRun(input.runId);
+  await u.lockKey(key);
+  const request = await requestOf(u, input.runId);
+  await u.lockSlot(request.targetEpoch, request.slot);
+  const run = await requireRun(u, input.runId);
+  directionOfRun(run);
+  // The installation is held before the session (its step-up) and the clock are read, for a replay too.
+  const held = await u.installation();
+  const { actor, stepUp, now } = await authorize(u, input.authority, 'resolve', run.id, 'required');
+  const installation = boundHeld(held, request);
+  if ((await u.keyOwner(key)) === null) {
+    const attempt = await lostAttemptOf(u, run, request, attemptId);
+    const evidence = await u.evidence(evidenceId);
+    const seen = evidence === null ? null : await u.observation(evidence.observationId);
+    if (evidence?.attemptId !== attempt.attemptId || seen?.purpose !== 'reconcile') {
+      throw resolutionRefused('evidence_insufficient', attempt.attemptId);
+    }
+    if (
+      seen.accessRevision !== installation.accessRevision ||
+      seen.destinationRevision !== installation.destinationRevision
+    ) {
+      throw resolutionRefused('evidence_stale', attempt.attemptId);
+    }
+  }
+  const write = await resolveNoEffect(u, {
+    runId: run.id,
+    resolutionId: uuidv7(now),
+    request: { decision: 'resolve_no_effect', idempotencyKey: key, attemptId, evidenceId },
+    actor,
+    stepUp,
+  });
+  if (write.replayed) {
+    // The key of this resolution with this content was used before: a repeat only of the same person, for this run.
+    if (write.record.runId !== run.id) {
+      throw new StateConflictError('The resolution of the key is of another run.');
+    }
+    if (write.record.resolution?.resolvedBy.id !== actor.id) {
+      throw new M4aRefusedError('m4a_idempotency_mismatch');
+    }
+  }
+  return write;
 }

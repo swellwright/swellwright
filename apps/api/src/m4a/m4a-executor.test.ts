@@ -18,7 +18,10 @@ import {
   MemoryRunStore,
   NotFoundError,
   StateConflictError,
+  M4aAuthorityError,
+  M4aRefusedError,
   type M4aExecutionRecords,
+  type M4aInstallationHold,
   type M4aOrchestrationStore,
   type M4aRunPlanner,
   type M4aSessionRow,
@@ -59,7 +62,7 @@ import {
   type M4aExecutionRuns,
   type M4aExecutionStore,
 } from './m4a-executor.js';
-import type { M4aRevokeAdvance } from './m4a-decisions.js';
+import type { M4aNoEffectPrepare, M4aRevokeAdvance } from './m4a-decisions.js';
 import {
   PrismaM4aOrchestrationStore,
   type PrismaM4aOrchestrationOptions,
@@ -195,6 +198,26 @@ async function stand(backend: Backend) {
   const installation = {
     current: () => Promise.resolve(structuredClone(installed.value)),
   };
+  // The stores hold the same installation through the commit of the evidence and of a resolution (slice 4c.2): the
+  // stand's own source, which a test changes only between two transactions (the product has none yet).
+  const holds = { count: 0 };
+  const hold: M4aInstallationHold = {
+    hold: () => {
+      holds.count += 1;
+      const now = installed.value;
+      return Promise.resolve({
+        installation: {
+          targetAlias: now.targetAlias,
+          targetEpoch: now.targetEpoch,
+          hostPin: now.hostPin,
+          helperDigest: now.helperDigest,
+          accessRevision: now.accessRevision,
+          destinationRevision: now.destinationRevision,
+        },
+        release: () => undefined,
+      });
+    },
+  };
   const owner = m4aSessionRow(OWNER_SESSION, OWNER);
   const requester = m4aSessionRow(REQUESTER_SESSION, REQUESTER);
   let store: M4aOrchestrationStore & M4aExecutionRecords;
@@ -204,7 +227,7 @@ async function stand(backend: Backend) {
     const memory = new MemoryEngineDatabase({ clock });
     memory.sessions.set(OWNER_SESSION, owner);
     memory.sessions.set(REQUESTER_SESSION, requester);
-    store = new MemoryM4aOrchestrationStore(memory, planner, { hooks });
+    store = new MemoryM4aOrchestrationStore(memory, planner, { hooks, installation: hold });
     runs = new MemoryRunStore(memory);
     close = () => Promise.resolve();
   } else {
@@ -212,7 +235,7 @@ async function stand(backend: Backend) {
     const product = isolated.database;
     await putSession(product, owner);
     await putSession(product, requester);
-    store = new StandOrchestration(product, planner, { hooks, clock });
+    store = new StandOrchestration(product, planner, { hooks, clock, installation: hold });
     runs = new PrismaRunStore(product.client, { clock });
     close = () => isolated.drop();
   }
@@ -226,6 +249,7 @@ async function stand(backend: Backend) {
     evidence,
     installation,
     installed,
+    holds,
     snapshot,
     fault,
     executions,
@@ -277,8 +301,11 @@ function storeOf(t: Stand, patch: Partial<M4aExecutionStore> = {}): M4aExecution
     getObservation: (observationId) => s.getObservation(observationId),
     getAttempt: (attemptId) => s.getAttempt(attemptId),
     recordRevocationAck: (input) => s.recordRevocationAck(input),
+    readLost: (input) => s.readLost(input),
+    recordNoEffectEvidence: (input) => s.recordNoEffectEvidence(input),
     getRequest: (runId) => s.getRequest(runId),
     getRevocation: (approvalId) => s.getRevocation(approvalId),
+    getEvidence: (evidenceId) => s.getEvidence(evidenceId),
     ...patch,
   };
 }
@@ -2102,6 +2129,554 @@ function suite(backend: Backend, skip: string | false): void {
       },
     );
   });
+
+  // Slice 4c.2: the evidence of no effect of a lost attempt, gathered by the composition from its own receiver, and the
+  // owner's resolution on it. Every test counts what the receiver changed. The runs are numbered from 0x200 up.
+  describe(
+    `the resolution of a lost attempt through the composition (${backend})`,
+    { skip },
+    () => {
+      its(
+        'releases a lost create’s guard on the receiver’s recorded refusal of it, and the slot is used by a new run only',
+        async (t) => {
+          const n = 0x200;
+          const port = executionOf(t, t.emulator.port);
+          assert.ok(port !== null);
+          const { ids, queued } = await lostHeld(t, port, n);
+          // The send was never seen: a revocation that took effect proves nothing about it, the receiver is asked and the
+          // guard stays held.
+          await revokeRequested(t, n);
+          effectiveOf(await port.advanceRevoke(ids.run));
+          t.emulator.clock.advance(SEC);
+          assert.deepEqual(await port.prepareNoEffect(ids.run, resolver(ids.run)), {
+            kind: 'not_proven',
+            reason: 'not_refused',
+          });
+          assert.equal(t.emulator.inspectionsAsked(), 1);
+          // What the receiver found is recorded all the same, with no evidence on it.
+          const [unseen, ...none] = await t.store.listObservations(ids.run);
+          assert.deepEqual(none, []);
+          assert.equal(unseen?.purpose, 'reconcile');
+          assert.equal(unseen.slot, 'absent');
+          assert.equal(unseen.noLateWriter, 'not_proven');
+          // The held send arrives after the revocation: the receiver refuses it for good and records that.
+          assert.equal(t.emulator.deliver(queued)?.kind, 'refused');
+          assert.equal(t.emulator.mutations().total, 0);
+          t.emulator.clock.advance(SEC);
+          const prepared = preparedOf(await port.prepareNoEffect(ids.run, resolver(ids.run)));
+          assert.equal(prepared.recorded, true);
+          assert.equal(prepared.attemptId, ids.attempt);
+          assert.equal(t.emulator.inspectionsAsked(), 2);
+          const evidence = await t.store.getEvidence(prepared.evidenceId);
+          assert.equal(evidence?.attemptId, ids.attempt);
+          const looks = await t.store.listObservations(ids.run);
+          assert.equal(looks.length, 2);
+          const look = looks.at(-1);
+          assert.equal(look?.observationId, evidence.observationId);
+          assert.equal(look.purpose, 'reconcile');
+          assert.equal(look.slot, 'absent');
+          assert.equal(look.observedAt, t.clock());
+          // The evidence released nothing.
+          assert.equal((await t.store.getAttempt(ids.attempt))?.release, null);
+          const resolved = await t.store.resolve(resolutionOf(n, prepared.evidenceId));
+          assert.equal(resolved.record.resolution?.kind, 'proven_no_effect');
+          assert.equal(resolved.record.outcome?.outcome, 'lost');
+          assert.notEqual(resolved.record.release, null);
+          assert.equal(await stateOf(t, ids.run), 'awaiting_input');
+          // A new approved run on the slot is admitted and creates the one marker; the lost one never does.
+          await appliedThrough(t, port, n + 1);
+          assert.equal(t.emulator.mutations().creates, 1);
+          assert.equal(t.emulator.mutations().total, 1);
+        },
+      );
+
+      its(
+        'releases a lost remove’s guard only on its recorded refusal, with the marker of its source in the slot',
+        async (t) => {
+          const n = 0x202;
+          const port = executionOf(t, t.emulator.port);
+          assert.ok(port !== null);
+          const source = await appliedThrough(t, port, n);
+          assert.equal(t.emulator.mutations().creates, 1);
+          t.emulator.clock.advance(SEC);
+          t.snapshot.value = {
+            ...snapshotOf(),
+            preimage: {
+              slot: 'present_owned',
+              ownerAttemptId: source.attempt,
+              ledger: 'consistent',
+            },
+            takenAt: t.clock(),
+          };
+          const rollback = await approvedRun(t, n + 1, source.attempt);
+          t.emulator.planDeliveries({ delivery: 'held' });
+          const sent = await port.tryRunM4a(worker, lifeOf());
+          assert.equal(sent?.kind, 'awaiting_input');
+          const [queued] = t.emulator.pending();
+          assert.ok(queued !== undefined);
+          await revokeRequested(t, n + 1);
+          effectiveOf(await port.advanceRevoke(rollback.ids.run));
+          assert.equal(t.emulator.deliver(queued.id)?.kind, 'refused');
+          t.emulator.clock.advance(SEC);
+          const prepared = preparedOf(
+            await port.prepareNoEffect(rollback.ids.run, resolver(rollback.ids.run)),
+          );
+          const [look] = await t.store.listObservations(rollback.ids.run);
+          assert.equal(look?.slot, 'present_owned');
+          assert.equal(look.ownerAttemptId, source.attempt);
+          const resolved = await t.store.resolve(resolutionOf(n + 1, prepared.evidenceId));
+          assert.equal(resolved.record.resolution?.kind, 'proven_no_effect');
+          // One create, no remove: the marker of the source is where it was.
+          assert.equal(t.emulator.mutations().creates, 1);
+          assert.equal(t.emulator.mutations().removes, 0);
+        },
+      );
+
+      its(
+        'proves nothing of a lost send that the receiver admitted later: the guard stays held, the marker stays',
+        async (t) => {
+          const n = 0x204;
+          const port = executionOf(t, t.emulator.port);
+          assert.ok(port !== null);
+          const { ids, queued } = await lostHeld(t, port, n);
+          // Admitted after the executor gave up waiting: the receiver's record is terminal, never a refusal.
+          assert.equal(t.emulator.deliver(queued)?.kind, 'terminal');
+          assert.equal(t.emulator.mutations().creates, 1);
+          t.emulator.clock.advance(SEC);
+          assert.deepEqual(await port.prepareNoEffect(ids.run, resolver(ids.run)), {
+            kind: 'not_proven',
+            reason: 'not_refused',
+          });
+          // Whatever the slot shows, the receiver's record is its admission: no proof; its look is recorded alone.
+          assert.equal(t.emulator.inspectionsAsked(), 1);
+          assert.equal((await t.store.listObservations(ids.run)).length, 1);
+          await assertHeld(t, ids);
+          assert.equal(t.emulator.mutations().total, 1);
+        },
+      );
+
+      its(
+        'asks the receiver nothing for someone who may not resolve, for an attempt that is not lost, or behind a wrapper',
+        async (t) => {
+          const n = 0x205;
+          const port = executionOf(t, t.emulator.port);
+          assert.ok(port !== null);
+          // Not lost: approved, never claimed. Nobody is asked.
+          const { ids } = await lostHeld(t, port, n, async (approved) => {
+            assert.deepEqual(await port.prepareNoEffect(approved.run, resolver(approved.run)), {
+              kind: 'not_proven',
+              reason: 'attempt_not_lost',
+            });
+          });
+          // Another operation's authority, another run's, a session that is not live: refused before the receiver is asked
+          // (the role of the user is checked by the same transaction, see the shared contract of the orchestration).
+          await assert.rejects(
+            port.prepareNoEffect(ids.run, m4aAuthorityFor('revoke', ids.run, OWNER_SESSION, OWNER)),
+            authorityRefused('authority_mismatch'),
+          );
+          await assert.rejects(
+            port.prepareNoEffect(ids.run, resolver(idsOf(n + 1).ids.run)),
+            authorityRefused('authority_mismatch'),
+          );
+          await assert.rejects(
+            port.prepareNoEffect(
+              ids.run,
+              m4aAuthorityFor('resolve', ids.run, '0193f5a0-7b3c-7000-8000-0000000000f9', OWNER),
+            ),
+            authorityRefused('session_invalid'),
+          );
+          await assert.rejects(
+            port.prepareNoEffect('not-an-id', resolver(ids.run)),
+            InvalidDataError,
+          );
+          assert.equal(t.emulator.inspectionsAsked(), 0);
+          await port.close();
+          // A port around the emulator's has no receiver authority: nobody is asked.
+          m4aResetExecutionForTests();
+          const wrapped = executionOf(t, counted(t).receiver);
+          assert.ok(wrapped !== null);
+          assert.deepEqual(await wrapped.prepareNoEffect(ids.run, resolver(ids.run)), {
+            kind: 'not_proven',
+            reason: 'receiver_unavailable',
+          });
+          assert.equal(t.emulator.inspectionsAsked(), 0);
+          await assertHeld(t, ids);
+          assert.equal(t.emulator.mutations().total, 0);
+        },
+      );
+
+      its(
+        'records nothing when the installation is not the binding’s, before the receiver is asked or after it answered',
+        async (t) => {
+          const n = 0x207;
+          const reads = { count: 0, changeAt: -1, failAt: -1 };
+          const installation = {
+            current: () => {
+              reads.count += 1;
+              if (reads.count === reads.failAt) {
+                return Promise.reject(new Error('the installation could not be read'));
+              }
+              const value = installationOf();
+              return Promise.resolve(
+                reads.count === reads.changeAt
+                  ? { ...value, accessRevision: value.accessRevision + 1 }
+                  : value,
+              );
+            },
+          };
+          const port = executionOf(t, t.emulator.port, { installation });
+          assert.ok(port !== null);
+          const { ids } = await refusedLost(t, port, n);
+          const asked = t.emulator.inspectionsAsked();
+          const pass = async () => {
+            const got = await port.prepareNoEffect(ids.run, resolver(ids.run));
+            return got.kind === 'not_proven' ? got.reason : got.kind;
+          };
+          reads.failAt = reads.count + 1;
+          assert.equal(await pass(), 'installation_unavailable');
+          assert.equal(t.emulator.inspectionsAsked(), asked);
+          // Its revisions moved after the receiver answered: the answer is recorded, with no evidence on it.
+          reads.changeAt = reads.count + 2;
+          assert.equal(await pass(), 'installation_changed');
+          assert.equal(t.emulator.inspectionsAsked(), asked + 1);
+          assert.equal((await t.store.listObservations(ids.run)).length, 1);
+          t.emulator.clock.advance(SEC);
+          // The store's own hold of the installation is another host key: the look is recorded, its evidence withheld.
+          t.installed.value = {
+            ...installationOf(),
+            hostPin: 'SHA256:ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkA',
+          };
+          assert.equal(await pass(), 'evidence_refused');
+          assert.equal((await t.store.listObservations(ids.run)).length, 2);
+          t.emulator.clock.advance(SEC);
+          t.installed.value = installationOf();
+          preparedOf(await port.prepareNoEffect(ids.run, resolver(ids.run)));
+          assert.equal(t.emulator.mutations().total, 0);
+        },
+      );
+
+      its(
+        'records the answer of the receiver when the installation cannot be read after it, so older evidence is stale',
+        async (t) => {
+          const n = 0x20e;
+          const reads = { count: 0, failAt: -1 };
+          const installation = {
+            current: () => {
+              reads.count += 1;
+              return reads.count === reads.failAt
+                ? Promise.reject(new Error('the installation could not be read'))
+                : Promise.resolve(installationOf());
+            },
+          };
+          const port = executionOf(t, t.emulator.port, { installation });
+          assert.ok(port !== null);
+          const { ids } = await refusedLost(t, port, n);
+          const first = preparedOf(await port.prepareNoEffect(ids.run, resolver(ids.run)));
+          // A foreign file appears; the next pass reads the installation, asks, and its read after the answer fails.
+          t.emulator.placeForeignEntry('file');
+          t.emulator.clock.advance(SEC);
+          reads.failAt = reads.count + 2;
+          assert.deepEqual(await port.prepareNoEffect(ids.run, resolver(ids.run)), {
+            kind: 'not_proven',
+            reason: 'installation_unavailable',
+          });
+          assert.equal(reads.count, reads.failAt);
+          const looks = await t.store.listObservations(ids.run);
+          assert.equal(looks.length, 2);
+          assert.equal(looks.at(-1)?.slot, 'present_foreign');
+          await assert.rejects(
+            t.store.resolve(resolutionOf(n, first.evidenceId)),
+            resolutionRefused('evidence_stale'),
+          );
+          await assertHeld(t, ids);
+        },
+      );
+
+      its(
+        'reads the look back before its evidence after an unknown commit: a commit between the reads is no look alone',
+        async (t) => {
+          const n = 0x20f;
+          const late: { input: Parameters<M4aExecutionStore['recordNoEffectEvidence']>[0] | null } =
+            {
+              input: null,
+            };
+          const written = { evidenceId: '' };
+          // The write's answer is lost before it committed; it commits right after the first read back.
+          const commitLate = async (): Promise<void> => {
+            const input = late.input;
+            if (input !== null) {
+              late.input = null;
+              await t.store.recordNoEffectEvidence(input);
+            }
+          };
+          const store = storeOf(t, {
+            recordNoEffectEvidence: (input) => {
+              late.input = input;
+              written.evidenceId = input.evidence.evidenceId;
+              return Promise.reject(new Error('the answer of the commit was lost'));
+            },
+            getObservation: async (observationId) => {
+              const seen = await t.store.getObservation(observationId);
+              await commitLate();
+              return seen;
+            },
+            getEvidence: async (evidenceId) => {
+              const back = await t.store.getEvidence(evidenceId);
+              await commitLate();
+              return back;
+            },
+          });
+          const port = executionOf(t, t.emulator.port, { store });
+          assert.ok(port !== null);
+          const { ids } = await refusedLost(t, port, n);
+          // Both committed together; what the pass read first saw neither: unknown, never a look recorded alone.
+          assert.deepEqual(await port.prepareNoEffect(ids.run, resolver(ids.run)), {
+            kind: 'not_proven',
+            reason: 'evidence_unknown',
+          });
+          assert.equal((await t.store.getEvidence(written.evidenceId))?.attemptId, ids.attempt);
+          assert.equal((await t.store.listObservations(ids.run)).length, 1);
+          await assertHeld(t, ids);
+        },
+      );
+
+      for (const phase of ['before', 'after'] as const) {
+        its(
+          `reads the evidence back when its record lost its answer ${phase} the commit`,
+          async (t) => {
+            const n = phase === 'before' ? 0x208 : 0x209;
+            const port = executionOf(t, t.emulator.port);
+            assert.ok(port !== null);
+            const { ids } = await refusedLost(t, port, n);
+            t.fault.operation = 'recordNoEffectEvidence';
+            t.fault.phase = phase;
+            const first = await port.prepareNoEffect(ids.run, resolver(ids.run));
+            assert.equal(t.emulator.inspectionsAsked(), 1);
+            if (phase === 'before') {
+              assert.deepEqual(first, { kind: 'not_proven', reason: 'evidence_unknown' });
+              assert.deepEqual(await t.store.listObservations(ids.run), []);
+              t.emulator.clock.advance(SEC);
+              preparedOf(await port.prepareNoEffect(ids.run, resolver(ids.run)));
+              assert.equal(t.emulator.inspectionsAsked(), 2);
+            } else {
+              const got = preparedOf(first);
+              assert.equal(got.recorded, false);
+              assert.equal((await t.store.getEvidence(got.evidenceId))?.attemptId, ids.attempt);
+            }
+            assert.equal((await t.store.listObservations(ids.run)).length, 1);
+            await assertHeld(t, ids);
+          },
+        );
+      }
+
+      for (const phase of ['before', 'after'] as const) {
+        its(
+          `keeps the resolution whose answer was lost ${phase} its commit, and its repeat finds it`,
+          async (t) => {
+            const n = phase === 'before' ? 0x20a : 0x20b;
+            const port = executionOf(t, t.emulator.port);
+            assert.ok(port !== null);
+            const { ids } = await refusedLost(t, port, n);
+            const prepared = preparedOf(await port.prepareNoEffect(ids.run, resolver(ids.run)));
+            t.fault.operation = 'resolve';
+            t.fault.phase = phase;
+            await assert.rejects(
+              t.store.resolve(resolutionOf(n, prepared.evidenceId)),
+              M4aCommitUnknownError,
+            );
+            const after = await t.store.getAttempt(ids.attempt);
+            assert.equal(after?.release !== null, phase === 'after');
+            // Read back by the same key: the same resolution, never a second one.
+            const again = await t.store.resolve(resolutionOf(n, prepared.evidenceId));
+            assert.equal(again.replayed, phase === 'after');
+            assert.equal(again.record.resolution?.kind, 'proven_no_effect');
+            assert.equal(t.emulator.mutations().total, 0);
+          },
+        );
+      }
+
+      its('resolves a lost guard once when two owners’ resolutions race for it', async (t) => {
+        const n = 0x20c;
+        const port = executionOf(t, t.emulator.port);
+        assert.ok(port !== null);
+        const { ids } = await refusedLost(t, port, n);
+        const prepared = preparedOf(await port.prepareNoEffect(ids.run, resolver(ids.run)));
+        const results = await Promise.allSettled([
+          t.store.resolve(resolutionOf(n, prepared.evidenceId, 0)),
+          t.store.resolve(resolutionOf(n, prepared.evidenceId, 1)),
+        ]);
+        const won = results.filter((result) => result.status === 'fulfilled');
+        assert.equal(won.length, 1);
+        const lost = results.find((result) => result.status === 'rejected');
+        assert.ok(lost !== undefined);
+        assert.ok(
+          lost.reason instanceof M4aRefusedError && lost.reason.code === 'm4a_resolution_refused',
+          String(lost.reason),
+        );
+        const attempt = await t.store.getAttempt(ids.attempt);
+        assert.equal(attempt?.resolution?.kind, 'proven_no_effect');
+        assert.equal(t.emulator.mutations().total, 0);
+      });
+
+      its(
+        'asks nothing once the composition is closed, and never records a late answer',
+        async (t) => {
+          const n = 0x20d;
+          const gate = { reached: barrier(), held: barrier(), armed: false };
+          const installation = {
+            current: async () => {
+              if (gate.armed) {
+                gate.armed = false;
+                gate.reached.open();
+                await gate.held.reached;
+              }
+              return installationOf();
+            },
+          };
+          const first = executionOf(t, t.emulator.port, { installation });
+          assert.ok(first !== null);
+          const { ids } = await refusedLost(t, first, n);
+          // Closed while the installation is read, before the receiver is asked: it is never asked.
+          gate.armed = true;
+          const during = first.prepareNoEffect(ids.run, resolver(ids.run));
+          await bounded(gate.reached.reached, 'the installation');
+          const closing = first.close();
+          gate.held.open();
+          assert.deepEqual(await during, { kind: 'stopped' });
+          await closing;
+          assert.equal(t.emulator.inspectionsAsked(), 0);
+          assert.deepEqual(await first.prepareNoEffect(ids.run, resolver(ids.run)), {
+            kind: 'stopped',
+          });
+          // Closed at the read of the installation after the receiver answered: the answer is not recorded.
+          const late = { done: null as Promise<void> | null };
+          let second: M4aExecution | null = null;
+          const after = {
+            current: () => {
+              if (t.emulator.inspectionsAsked() === 1 && second !== null && late.done === null) {
+                late.done = second.close();
+              }
+              return Promise.resolve(installationOf());
+            },
+          };
+          second = executionOf(t, t.emulator.port, { installation: after });
+          assert.ok(second !== null);
+          assert.deepEqual(await second.prepareNoEffect(ids.run, resolver(ids.run)), {
+            kind: 'stopped',
+          });
+          assert.ok(late.done !== null);
+          await late.done;
+          assert.equal(t.emulator.inspectionsAsked(), 1);
+          assert.deepEqual(await t.store.listObservations(ids.run), []);
+          await assertHeld(t, ids);
+        },
+      );
+    },
+  );
+}
+
+/** The owner's authority to resolve the lost attempt of a run (PR 5 binds it to the HTTP request). */
+const resolver = (runId: string) => m4aAuthorityFor('resolve', runId, OWNER_SESSION, OWNER);
+
+/** The key of the k-th resolution of the executor's n-th run: of its own, among the identities of that run. */
+const resolutionKeyOf = (n: number, k = 0): string =>
+  m4aTestId((M4A_SHARED_RUNS + n) * 0x100 + 0x0f + k * 0x10);
+
+/** The owner's resolution of the executor's n-th run's lost attempt on `evidenceId`, with a fresh step-up. */
+function resolutionOf(n: number, evidenceId: string, k = 0) {
+  const { ids } = idsOf(n);
+  return {
+    runId: ids.run,
+    request: {
+      decision: 'resolve_no_effect' as const,
+      idempotencyKey: resolutionKeyOf(n, k),
+      attemptId: ids.attempt,
+      evidenceId,
+    },
+    authority: resolver(ids.run),
+  };
+}
+
+/** A pass that gathered evidence, or a failed test. */
+function preparedOf(got: M4aNoEffectPrepare): Extract<M4aNoEffectPrepare, { kind: 'prepared' }> {
+  assert.ok(got.kind === 'prepared', JSON.stringify(got));
+  return got;
+}
+
+const authorityRefused =
+  (reason: string) =>
+  (error: unknown): boolean => {
+    assert.ok(error instanceof M4aAuthorityError, String(error));
+    assert.equal(error.reason, reason);
+    return true;
+  };
+
+const resolutionRefused =
+  (reason: string) =>
+  (error: unknown): boolean => {
+    assert.ok(error instanceof M4aRefusedError, String(error));
+    assert.equal(error.code, 'm4a_resolution_refused');
+    assert.equal(error.details.reason, reason);
+    return true;
+  };
+
+/**
+ * The executor's n-th apply, sent with its delivery held in the transport: the executor never learns what became of it,
+ * settles it `lost` and the run waits for a person, its guard held. The held delivery's ID comes with it.
+ */
+async function lostHeld(
+  t: Stand,
+  port: M4aExecution,
+  n: number,
+  approved?: (ids: ReturnType<typeof idsOf>['ids']) => Promise<void>,
+) {
+  const { ids } = await approvedRun(t, n);
+  await approved?.(ids);
+  t.emulator.planDeliveries({ delivery: 'held' });
+  assert.deepEqual(await port.tryRunM4a(worker, lifeOf()), {
+    kind: 'awaiting_input',
+    runId: ids.run,
+    reason: 'm4a_attempt_lost',
+  });
+  const attempt = await t.store.getAttempt(ids.attempt);
+  assert.equal(attempt?.outcome?.outcome, 'lost');
+  const [queued] = t.emulator.pending();
+  assert.ok(queued !== undefined);
+  return { ids, queued: queued.id };
+}
+
+/**
+ * The executor's n-th apply through a composition of the emulator's own port, to success: the send takes a second of the
+ * control plane's clock (as `counted` does), so the look after it is a new one.
+ */
+async function appliedThrough(t: Stand, port: M4aExecution, n: number) {
+  const { ids } = await approvedRun(t, n);
+  t.emulator.planDeliveries({
+    pauseAfterAdmission: (emulator) => {
+      emulator.clock.advance(SEC);
+    },
+  });
+  assert.deepEqual(await port.tryRunM4a(worker, lifeOf()), { kind: 'succeeded', runId: ids.run });
+  return ids;
+}
+
+/** A lost apply whose held delivery the receiver refused for good after its approval was revoked. */
+async function refusedLost(t: Stand, port: M4aExecution, n: number) {
+  const lost = await lostHeld(t, port, n);
+  await revokeRequested(t, n);
+  effectiveOf(await port.advanceRevoke(lost.ids.run));
+  assert.equal(t.emulator.deliver(lost.queued)?.kind, 'refused');
+  t.emulator.clock.advance(SEC);
+  return lost;
+}
+
+/** The lost attempt keeps its outcome and its guard: nothing was released. */
+async function assertHeld(t: Stand, ids: { readonly attempt: string }): Promise<void> {
+  const attempt = await t.store.getAttempt(ids.attempt);
+  assert.equal(attempt?.outcome?.outcome, 'lost');
+  assert.equal(attempt.resolution, null);
+  assert.equal(attempt.release, null);
+  assert.equal((await t.store.slotHead(attempt.targetEpoch, attempt.slot))?.released, false);
 }
 
 /** A pass that came to an effective revocation, or a failed test. */

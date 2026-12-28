@@ -24,11 +24,21 @@ import {
   m4aOneTime,
   m4aReadExecution,
   m4aRecordHeldObservation,
+  m4aReadLost,
+  m4aRecordNoEffectEvidence,
   m4aRecordRevocationAck,
   m4aRequestRevoke,
   m4aRequestRun,
   m4aReserveForExecution,
+  m4aResolve,
   m4aSettle,
+  type M4aHeldInstallation,
+  type M4aInstallationHold,
+  type M4aLostRead,
+  type M4aLostReadInput,
+  type M4aNoEffectEvidenceInput,
+  type M4aNoEffectEvidenceWrite,
+  type M4aResolveInput,
   type M4aRevocationAckInput,
   type M4aRevokeInput,
   type M4aCancelInput,
@@ -780,6 +790,28 @@ function head(s: MemoryM4aState, epoch: number, slot: string): M4aSlotHead | nul
       };
 }
 
+/** The options of the orchestration in memory: those of the records, and the source of the installation it may hold. */
+export interface MemoryM4aOrchestrationOptions extends Omit<
+  MemoryM4aStoreOptions,
+  'database' | 'clock'
+> {
+  /**
+   * The source that holds the installation through a transaction (slice 4c.2): without one, the evidence of no effect
+   * and its resolution write nothing (`M4aInstallationHold`).
+   */
+  readonly installation?: M4aInstallationHold;
+}
+
+/** The fields of the installation a transaction decides on, copied from what the source gave. */
+const heldFields = (given: M4aHeldInstallation): M4aHeldInstallation => ({
+  targetAlias: given.targetAlias,
+  targetEpoch: given.targetEpoch,
+  hostPin: given.hostPin,
+  helperDigest: given.helperDigest,
+  accessRevision: given.accessRevision,
+  destinationRevision: given.destinationRevision,
+});
+
 /** The state in which each direction's executor holds its run, and the one from which it first claims it. */
 const HELD = { apply: 'running', rollback: 'rolling_back' } as const;
 const ADMITTED = { apply: 'queued', rollback: 'rollback_requested' } as const;
@@ -793,15 +825,19 @@ const ADMITTED = { apply: 'queued', rollback: 'rollback_requested' } as const;
  * rows for tests), and the plan of a request is the given planner's.
  */
 export class MemoryM4aOrchestrationStore extends MemoryM4aStore implements M4aOrchestrationStore {
+  private readonly installationSource: M4aInstallationHold | null;
+
   constructor(
     database: MemoryEngineDatabase,
     private readonly planner: M4aRunPlanner,
-    options: Omit<MemoryM4aStoreOptions, 'database' | 'clock'> = {},
+    options: MemoryM4aOrchestrationOptions = {},
   ) {
-    super({ ...options, database });
+    const { installation, ...rest } = options;
+    super({ ...rest, database });
+    this.installationSource = installation ?? null;
   }
 
-  private runUnit(s: MemoryM4aState, t: MemoryRunTables): M4aRunUnit {
+  private runUnit(s: MemoryM4aState, t: MemoryRunTables, held: (() => void)[]): M4aRunUnit {
     const copyOf = <T>(value: T): T => structuredClone(value);
     const runOf = (runId: string): RunRecord => {
       const run = t.runs.get(runId);
@@ -819,6 +855,7 @@ export class MemoryM4aOrchestrationStore extends MemoryM4aStore implements M4aOr
       }
     };
     const database = this.database;
+    const source = this.installationSource;
     return {
       ...this.unit(s, t),
       readClock: () => this.clock(),
@@ -827,6 +864,23 @@ export class MemoryM4aOrchestrationStore extends MemoryM4aStore implements M4aOr
       session: (sessionId) => {
         const row = database?.sessions.get(sessionId);
         return Promise.resolve(row === undefined ? null : copyOf(row));
+      },
+      installation: async () => {
+        if (source === null) {
+          return null;
+        }
+        let hold: Awaited<ReturnType<M4aInstallationHold['hold']>>;
+        try {
+          // Held until the write has ended (`orchestrate`), whether it committed or not: this store always knows which.
+          hold = await source.hold();
+        } catch {
+          // A source that cannot hold it now holds nothing: the transaction writes nothing on evidence.
+          return null;
+        }
+        held.push(() => {
+          hold.release();
+        });
+        return heldFields(hold.installation);
       },
       runRecord: (runId) => {
         const run = t.runs.get(runId);
@@ -900,12 +954,21 @@ export class MemoryM4aOrchestrationStore extends MemoryM4aStore implements M4aOr
     context: M4aRequestContext | null,
     body: (u: M4aRunUnit) => Promise<T>,
   ): Promise<T> {
+    // What the unit held of the installation is let go only once the write has ended: after its commit (and the hook
+    // after it), or after it failed. This store always knows which: the staged copy replaces the state, or it does not
+    // (a store that can lose the answer of its COMMIT keeps the hold then, see `M4aInstallationHold`).
+    const held: (() => void)[] = [];
+    const letGo = (): void => {
+      for (const release of held.splice(0)) {
+        release();
+      }
+    };
     return this.stagedWrite(operation, ids, (s, t) => {
       if (t === null) {
         return Promise.reject(new Error('The orchestration needs the database of the run store.'));
       }
-      return body(m4aOneTime(this.runUnit(s, t), context));
-    });
+      return body(m4aOneTime(this.runUnit(s, t, held), context));
+    }).finally(letGo);
   }
 
   // Every transaction copies its input here, when it is called, before it waits for its turn in the queue.
@@ -1008,6 +1071,40 @@ export class MemoryM4aOrchestrationStore extends MemoryM4aStore implements M4aOr
       { runId, attemptId: runId === null ? null : this.attemptOf(runId) },
       null,
       (u) => m4aRecordRevocationAck(u, input),
+    );
+  }
+
+  recordNoEffectEvidence(given: M4aNoEffectEvidenceInput): Promise<M4aNoEffectEvidenceWrite> {
+    const input = m4aSnapshot(given);
+    // The run the evidence names, for the lookup after an unknown outcome: the store checks it under its lock.
+    const named: unknown = (input.evidence as { readonly runId?: unknown } | null | undefined)
+      ?.runId;
+    const runId = typeof named === 'string' ? named : null;
+    return this.orchestrate(
+      'recordNoEffectEvidence',
+      { runId, attemptId: runId === null ? null : this.attemptOf(runId) },
+      m4aAuthorityContext(input.authority),
+      (u) => m4aRecordNoEffectEvidence(u, input),
+    );
+  }
+
+  readLost(given: M4aLostReadInput): Promise<M4aLostRead> {
+    const input = m4aSnapshot(given);
+    return this.orchestrate(
+      'readLost',
+      { runId: input.runId, attemptId: this.attemptOf(input.runId) },
+      m4aAuthorityContext(input.authority),
+      (u) => m4aReadLost(u, input),
+    );
+  }
+
+  resolve(given: M4aResolveInput): Promise<M4aWrite<M4aAttemptRecord>> {
+    const input = m4aSnapshot(given);
+    return this.orchestrate(
+      'resolve',
+      { runId: input.runId, attemptId: this.attemptOf(input.runId) },
+      m4aAuthorityContext(input.authority),
+      (u) => m4aResolve(u, input),
     );
   }
 }

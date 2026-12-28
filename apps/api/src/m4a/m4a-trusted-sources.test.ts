@@ -3,7 +3,9 @@
 // an observation (`observation-seal`, `m4a-observation-issuer`, `m4aIssueObservation`, `m4aUnsealObservation`), the
 // decisions of the executor's composition (`m4a-decisions`, `createM4aDecisions`), the seal of a receiver's
 // acknowledgement of a revocation (`revocation-seal`, `m4a-revocation-issuer`, `m4aIssueRevocationAck`,
-// `m4aUnsealRevocationAck`) and the revoker behind the emulator's own port (`m4aRevokerOf`). Read
+// `m4aUnsealRevocationAck`), the seal of the evidence of no effect of a lost attempt (slice 4c.2: `no-effect-seal`,
+// `m4a-no-effect-issuer`, `m4aIssueNoEffect`, `m4aUnsealNoEffect`) and the receiver authority behind the emulator's own
+// port (`m4aRevokerOf`). Read
 // from the SOURCES of every package under `apps/` and `packages/` but their tests, as the compiler parses them: an
 // import, a re-export, a dynamic import or a require of one of those modules by any path (a package entry, a relative
 // path, a built file), and any mention of one of those names. Only the allowlist below may, and only what it lists;
@@ -25,6 +27,8 @@ const MODULES = new Set([
   'm4a-observation-issuer',
   'revocation-seal',
   'm4a-revocation-issuer',
+  'no-effect-seal',
+  'm4a-no-effect-issuer',
   'm4a-adapters',
   'm4a-sender-adapter',
   'm4a-emulator-adapter',
@@ -48,6 +52,9 @@ const NAMES = new Set([
   'm4aUnsealRevocationAck',
   'createM4aDecisions',
   'm4aRevokerOf',
+  // Slice 4c.2: the seal of the evidence of no effect of a lost attempt.
+  'm4aIssueNoEffect',
+  'm4aUnsealNoEffect',
 ]);
 
 /** Who may refer to what, and why. A path is relative to the root of the repository. */
@@ -70,21 +77,32 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
     'module:revocation-seal',
     'name:m4aIssueRevocationAck',
   ],
+  // The seal of the evidence of no effect, and its one entry outside the engine's index (slice 4c.2).
+  'packages/engine/src/m4a/no-effect-seal.ts': ['name:m4aIssueNoEffect', 'name:m4aUnsealNoEffect'],
+  'packages/engine/src/m4a-no-effect-issuer.ts': ['module:no-effect-seal', 'name:m4aIssueNoEffect'],
   // The one writer of each checks its seal; the index exports the types of the sealed values only.
   'packages/engine/src/m4a/orchestration.ts': [
     'module:observation-seal',
     'name:m4aUnsealObservation',
     'module:revocation-seal',
     'name:m4aUnsealRevocationAck',
+    'module:no-effect-seal',
+    'name:m4aUnsealNoEffect',
   ],
-  'packages/engine/src/index.ts': ['module:observation-seal', 'module:revocation-seal'],
-  // The shared contract of the stores seals its synthetic looks and acknowledgements; the product never imports the
-  // engine's test helpers (`m4a-product-entries.test.ts`).
+  'packages/engine/src/index.ts': [
+    'module:observation-seal',
+    'module:revocation-seal',
+    'module:no-effect-seal',
+  ],
+  // The shared contract of the stores seals its synthetic looks, acknowledgements and evidence of no effect; the product
+  // never imports the engine's test helpers (`m4a-product-entries.test.ts`).
   'packages/engine/src/testing/m4a-orchestration-contract.ts': [
     'module:observation-seal',
     'name:m4aIssueObservation',
     'module:revocation-seal',
     'name:m4aIssueRevocationAck',
+    'module:no-effect-seal',
+    'name:m4aIssueNoEffect',
   ],
   // The emulator keeps the revoker behind its own port, and its entry exports the lookup.
   'packages/steps/src/emulator/receiver.ts': ['name:m4aRevokerOf'],
@@ -121,6 +139,9 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
     'name:m4aIssueRevocationAck',
     'name:m4aRevokerOf',
     'name:createM4aDecisions',
+    // Slice 4c.2: the one product source that seals evidence of no effect, from the same receiver authority.
+    'module:m4a-no-effect-issuer',
+    'name:m4aIssueNoEffect',
   ],
 };
 
@@ -311,6 +332,24 @@ describe('who may name the trusted M4a sources', () => {
         'apps/api/src/m4a/m4a-decisions.ts',
         "import { m4aIssueObservation } from '@swellwright/engine/m4a-observation-issuer';",
       ],
+      // The seal of the evidence of no effect (slice 4c.2), from anywhere but its allowed users.
+      [
+        'apps/api/src/runs/x.ts',
+        "import { m4aIssueNoEffect } from '@swellwright/engine/m4a-no-effect-issuer';",
+      ],
+      [
+        'apps/api/src/m4a/m4a-emulator-adapter.ts',
+        "import { m4aIssueNoEffect } from '@swellwright/engine/m4a-no-effect-issuer';",
+      ],
+      [
+        'apps/api/src/m4a/m4a-executor.ts',
+        "import { m4aIssueNoEffect } from '@swellwright/engine/m4a-no-effect-issuer';",
+      ],
+      [
+        'packages/engine/src/index.ts',
+        "export { m4aUnsealNoEffect } from './m4a/no-effect-seal.js';",
+      ],
+      ['apps/api/src/runs/x.ts', "const s = engine['m4aIssueNoEffect'];"],
     ] as const) {
       assert.ok(of(file, text).length > 0, `${file}: ${text}`);
     }

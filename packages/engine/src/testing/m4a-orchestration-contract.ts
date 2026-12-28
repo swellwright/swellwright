@@ -22,6 +22,7 @@ import {
 
 import { serverResource } from '../locks.js';
 import type { M4aStoreHooks } from '../m4a/memory-store.js';
+import { m4aIssueNoEffect, type M4aNoEffectToSeal } from '../m4a/no-effect-seal.js';
 import { m4aIssueObservation } from '../m4a/observation-seal.js';
 import { m4aIssueRevocationAck } from '../m4a/revocation-seal.js';
 import {
@@ -31,6 +32,8 @@ import {
   type M4aAuthority,
   type M4aAuthorityOperation,
   type M4aAuthorityRefusal,
+  type M4aHeldInstallation,
+  type M4aInstallationHold,
   type M4aOrchestrationStore,
   type M4aPlannedRun,
   type M4aRunIds,
@@ -73,6 +76,83 @@ export interface M4aOrchestrationTestOptions {
   readonly clock: () => number;
   /** The planner the store plans every request with. */
   readonly planner: M4aRunPlanner;
+  /**
+   * The source that holds the installation through a transaction (slice 4c.2); none: the store has no such source, and
+   * releases nothing on evidence.
+   */
+  readonly installation?: M4aInstallationHold;
+}
+
+/** The installation the synthetic plans are bound to (`m4aPlan`), with the access current at the start of a test. */
+export const M4A_TEST_INSTALLATION: M4aHeldInstallation = Object.freeze({
+  targetAlias: 'lab-one',
+  targetEpoch: 3,
+  hostPin: 'SHA256:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPA',
+  helperDigest: '9'.repeat(64),
+  accessRevision: 4,
+  destinationRevision: 7,
+});
+
+/**
+ * A controlled source of the installation for a test stand (slice 4c.2): `hold` answers it as it is and keeps every
+ * change waiting until each hold was released (`change` resolves only once it was made). It counts its holds, so a test
+ * sees that a transaction held it and let it go.
+ */
+export interface M4aTestInstallation extends M4aInstallationHold {
+  /** The installation as it is now. */
+  readonly now: () => M4aHeldInstallation;
+  /** How many holds were taken, and how many are not released. */
+  readonly holds: () => number;
+  readonly active: () => number;
+  /** Changes the installation once nothing holds it; a hold taken meanwhile waits for nothing but delays the change. */
+  change(next: Partial<M4aHeldInstallation>): Promise<void>;
+  /** `hold` fails from now on (a source that cannot hold it), or works again. */
+  unavailable: boolean;
+}
+
+export function m4aTestInstallation(
+  initial: M4aHeldInstallation = M4A_TEST_INSTALLATION,
+): M4aTestInstallation {
+  let state: M4aHeldInstallation = { ...initial };
+  let active = 0;
+  let holds = 0;
+  const idle: (() => void)[] = [];
+  const source: M4aTestInstallation = {
+    unavailable: false,
+    now: () => ({ ...state }),
+    holds: () => holds,
+    active: () => active,
+    hold: () => {
+      if (source.unavailable) {
+        return Promise.reject(new Error('The installation cannot be held now.'));
+      }
+      active += 1;
+      holds += 1;
+      let released = false;
+      return Promise.resolve({
+        installation: { ...state },
+        release: () => {
+          if (released) {
+            return;
+          }
+          released = true;
+          active -= 1;
+          if (active === 0) {
+            for (const resume of idle.splice(0)) {
+              resume();
+            }
+          }
+        },
+      });
+    },
+    change: async (next) => {
+      while (active > 0) {
+        await new Promise<void>((resume) => idle.push(resume));
+      }
+      state = { ...state, ...next };
+    },
+  };
+  return source;
 }
 
 /** The sessions and users a transaction reads, as a test sets them up (memory: a fake; PostgreSQL: real rows). */
@@ -251,20 +331,32 @@ export function m4aTestPlanner(): M4aTestPlanner {
 interface Suite extends M4aOrchestrationUnderTest {
   readonly clock: FakeClock;
   readonly planner: M4aTestPlanner;
+  /** The controlled installation the store holds through its transactions (none with `installation: 'none'`). */
+  readonly installation: M4aTestInstallation;
 }
 
 async function withSuite(
   make: MakeM4aOrchestration,
-  options: Omit<M4aOrchestrationTestOptions, 'clock' | 'planner'>,
+  options: Omit<M4aOrchestrationTestOptions, 'clock' | 'planner' | 'installation'> & {
+    /** `none`: the store is given no source of the installation. */
+    readonly installation?: 'none';
+  },
   body: (t: Suite) => Promise<void>,
 ): Promise<void> {
   const clock = new FakeClock(T0);
   const planner = m4aTestPlanner();
-  const t = await make({ ...options, clock: clock.now, planner });
+  const installation = m4aTestInstallation();
+  const { installation: given, ...rest } = options;
+  const t = await make({
+    ...rest,
+    clock: clock.now,
+    planner,
+    ...(given === 'none' ? {} : { installation }),
+  });
   try {
     await t.sessions.put(m4aSessionRow(OWNER_SESSION, OWNER));
     await t.sessions.put(m4aSessionRow(REQUESTER_SESSION, REQUESTER));
-    await body({ ...t, clock, planner });
+    await body({ ...t, clock, planner, installation });
   } finally {
     await t.close?.();
   }
@@ -2120,8 +2212,789 @@ export function runM4aOrchestrationContract(
         assert.equal((await t.store.slotHead(3, 'lab-marker'))?.released, false);
       });
     });
+
+    describe('the evidence of no effect of a lost attempt and its resolution (slice 4c.2)', () => {
+      it('releases a lost create’s guard once, on the receiver’s recorded refusal, and keeps the attempt lost', async () => {
+        await withSuite(make, {}, async (t) => {
+          const n = 0x80;
+          const ids = m4aIds(n);
+          await lostAt(t, n);
+          const look = T0 + 3 * MIN + 30 * SEC;
+          t.clock.time = T0 + 4 * MIN;
+          const audit = await actions(t);
+          // The owner's read of the lost attempt, under the locks: what the composition asks its receiver about.
+          const lost = await t.store.readLost({
+            runId: ids.run,
+            authority: m4aAuthorityFor('resolve', ids.run),
+          });
+          assert.equal(lost.attempt.attemptId, ids.attempt);
+          assert.equal(lost.attempt.outcome?.outcome, 'lost');
+          assert.equal(lost.request.runId, ids.run);
+          const prepared = await prepare(t, n, look);
+          assert.equal(prepared.replayed, false);
+          assert.equal(prepared.observation.purpose, 'reconcile');
+          assert.equal(prepared.observation.observedAt, look);
+          assert.equal(prepared.evidence.observationId, prepared.observation.observationId);
+          assert.equal(prepared.evidence.recordedAt, T0 + 4 * MIN);
+          assert.deepEqual(prepared.evidence.accounted, {
+            sender: true,
+            queuedDelivery: true,
+            receiver: true,
+            noEffect: true,
+            noRemainingWriter: true,
+            slotOwnership: true,
+            slotRevision: true,
+          });
+          // The evidence releases nothing, and has no audit of its own.
+          assert.deepEqual(await actions(t), audit);
+          assert.equal((await t.store.slotHead(3, 'lab-marker'))?.released, false);
+          assert.equal((await t.store.getAttempt(ids.attempt))?.release, null);
+          // The same evidence again, after the session and the installation were checked again: a replay.
+          const again = await prepare(t, n, look);
+          assert.equal(again.replayed, true);
+          assert.deepEqual(again.evidence, prepared.evidence);
+          assert.equal((await t.store.listObservations(ids.run)).length, 1);
+          t.clock.time = T0 + 5 * MIN;
+          const resolved = await t.store.resolve(resolveOf(n, prepared.evidence.evidenceId));
+          assert.equal(resolved.replayed, false);
+          assert.equal(resolved.record.outcome?.outcome, 'lost');
+          assert.equal(resolved.record.outcome.guard, 'retained');
+          assert.equal(resolved.record.resolution?.kind, 'proven_no_effect');
+          assert.equal(resolved.record.resolution.evidenceId, prepared.evidence.evidenceId);
+          assert.equal(resolved.record.resolution.idempotencyKey, resolveKey(n));
+          assert.deepEqual(resolved.record.resolution.resolvedBy, OWNER);
+          assert.deepEqual(resolved.record.release, {
+            kind: 'resolution',
+            releasedAt: T0 + 5 * MIN,
+          });
+          // The run stays where it waits; only a new approved run may use the slot now.
+          const run = await t.runs.getRun(ids.run);
+          assert.equal(run?.state, 'awaiting_input');
+          assert.equal(run.waiting, M4A_LOST_WAITING);
+          assert.equal((await t.store.slotHead(3, 'lab-marker'))?.released, true);
+          assert.deepEqual(await actions(t), [...audit, 'm4a.resolution.recorded']);
+          assert.equal((await eventTypes(t, ids.run)).at(-1), 'm4a.resolution.recorded');
+          await assertDense(t, ids.run);
+          // A replay of the key, by the same person after the session was checked again: nothing new.
+          const replay = await t.store.resolve(resolveOf(n, prepared.evidence.evidenceId));
+          assert.equal(replay.replayed, true);
+          assert.deepEqual(replay.record.resolution, resolved.record.resolution);
+          assert.deepEqual(await actions(t), [...audit, 'm4a.resolution.recorded']);
+          // Another key on the same guard, or the same evidence again: refused.
+          await assert.rejects(
+            t.store.resolve(resolveOf(n, prepared.evidence.evidenceId, { key: resolveKey(n, 1) })),
+            resolutionRefused('already_resolved'),
+          );
+          await assert.rejects(
+            prepare(t, n, T0 + 4 * MIN + SEC, {}, 0x43),
+            resolutionRefused('already_resolved'),
+          );
+          assert.equal(t.installation.active(), 0);
+          assert.ok(t.installation.holds() >= 4);
+        });
+      });
+
+      it('releases a lost remove’s guard only while the slot holds the marker of its source create', async () => {
+        await withSuite(make, {}, async (t) => {
+          const { source, r } = await lostRollback(t, 0x84, 0x85);
+          const n = 0x85;
+          const look = T0 + 7 * MIN + 30 * SEC;
+          t.clock.time = T0 + 8 * MIN;
+          const remove = {
+            operation: 'remove' as const,
+            sourceAttemptId: source.attempt,
+            envelopeHash: r.plan.binding.envelopeHash,
+            slot: 'present_owned' as const,
+            ownerAttemptId: source.attempt,
+          };
+          // An empty slot is as compatible with a removal that happened; a marker of another attempt is not the source's.
+          // Each look is written, with no evidence on it.
+          for (const [extra, serial] of [
+            [{ slot: 'absent' as const, ownerAttemptId: null }, 0x44],
+            [{ ownerAttemptId: m4aTestId(0x7777) }, 0x45],
+            [{ sourceAttemptId: null }, 0x46],
+            [{ operation: 'create' as const }, 0x47],
+          ] as const) {
+            await lookOnly(
+              t,
+              n,
+              look,
+              { ...remove, ...extra },
+              serial,
+              undefined,
+              JSON.stringify(extra),
+            );
+          }
+          assert.equal((await t.store.listObservations(r.ids.run)).length, 4);
+          const prepared = await prepare(t, n, look + SEC, remove);
+          t.clock.time = T0 + 9 * MIN;
+          const resolved = await t.store.resolve(resolveOf(n, prepared.evidence.evidenceId));
+          assert.equal(resolved.record.resolution?.kind, 'proven_no_effect');
+          assert.equal(resolved.record.outcome?.outcome, 'lost');
+          assert.equal((await t.runs.getRun(r.ids.run))?.state, 'awaiting_input');
+        });
+      });
+
+      it('records no evidence that is not exactly this attempt’s, or not of now, and only the look of its slot then', async () => {
+        await withSuite(make, {}, async (t) => {
+          const n = 0x81;
+          const ids = m4aIds(n);
+          await lostAt(t, n);
+          const look = T0 + 3 * MIN + 30 * SEC;
+          t.clock.time = T0 + 4 * MIN;
+          const audit = await actions(t);
+          const events = await eventTypes(t, ids.run);
+          const other = m4aBoundPlan(n + 1).plan.binding;
+          // Not a reconcile look of this attempt's physical slot, or one after now: nothing is written.
+          const cases: readonly [
+            string,
+            Partial<M4aNoEffectToSeal>,
+            (error: unknown) => boolean,
+          ][] = [
+            [
+              'a verification instead of a reconcile',
+              { purpose: 'verify_apply' },
+              resolutionRefused('evidence_insufficient'),
+            ],
+            [
+              'another installation epoch',
+              { targetEpoch: 4 },
+              resolutionRefused('evidence_insufficient'),
+            ],
+            [
+              'a look after now',
+              { observedAt: T0 + 4 * MIN + 1 },
+              resolutionRefused('evidence_stale'),
+            ],
+            [
+              'another attempt',
+              { attemptId: m4aIds(n + 1).attempt },
+              (error) => error instanceof NotFoundError,
+            ],
+          ];
+          let serial = 0x44;
+          for (const [what, extra, refused] of cases) {
+            await assert.rejects(record(t, n, look, extra, serial), refused, what);
+            serial += 1;
+          }
+          assert.deepEqual(await t.store.listObservations(ids.run), []);
+          // A look of the slot for it that does not show no effect of a refusal of exactly this attempt: the look is
+          // written, with no evidence on it.
+          const unsupported: readonly [string, Partial<M4aNoEffectToSeal>][] = [
+            // What the look was made with is not the plan's or not current: the evidence is withheld.
+            ['another envelope', { envelopeHash: other.envelopeHash }],
+            ['another host key', { hostPin: 'SHA256:ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkA' }],
+            ['no refusal recorded', NO_REFUSAL],
+            ['another approval', { approvalId: m4aTestId(n * 0x100 + 0x33) }],
+            ['another operation', { operation: 'remove' }],
+            ['a source of a create', { sourceAttemptId: m4aTestId(0x7777) }],
+            ['no place in the order', { refusalSeq: 0 }],
+            ['a marker in the slot', { slot: 'present_owned', ownerAttemptId: ids.attempt }],
+            ['a foreign file in the slot', { slot: 'present_foreign' }],
+            ['a writer not proven ended', { noLateWriter: 'not_proven' }],
+          ];
+          for (const [what, extra] of unsupported) {
+            await lookOnly(t, n, look, extra, serial, 'evidence_insufficient', what);
+            serial += 1;
+          }
+          // Access that is not current, a look before the claim of the send, or one older than the window at the time
+          // the store reads: written, and stale.
+          await lookOnly(t, n, look, { accessRevision: 5 }, serial, 'evidence_stale');
+          serial += 1;
+          await lookOnly(t, n, T0 + 3 * MIN, {}, serial, 'evidence_stale');
+          serial += 1;
+          t.clock.time = look + 5 * MIN + 1;
+          await lookOnly(t, n, look, {}, serial, 'evidence_stale');
+          serial += 1;
+          t.clock.time = T0 + 4 * MIN;
+          // The installation held is not the plan's, or none can be held: written, with no evidence.
+          await t.installation.change({
+            hostPin: 'SHA256:ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkA',
+          });
+          await lookOnly(t, n, look, {}, serial);
+          serial += 1;
+          await t.installation.change({ hostPin: M4A_TEST_INSTALLATION.hostPin });
+          t.installation.unavailable = true;
+          await lookOnly(t, n, look, {}, serial);
+          serial += 1;
+          t.installation.unavailable = false;
+          const looks = (await t.store.listObservations(ids.run)).length;
+          assert.equal(looks, unsupported.length + 5);
+          assert.ok(serial < 0x80);
+          // Not sealed by the composition, or for another operation of a person, or with a session that ended.
+          await assert.rejects(
+            t.store.recordNoEffectEvidence({
+              evidence: { ...noEffect(n, look), seal: '0'.repeat(64) },
+              authority: m4aAuthorityFor('resolve', ids.run),
+            }),
+            InvalidDataError,
+          );
+          await assert.rejects(
+            t.store.recordNoEffectEvidence({
+              evidence: noEffect(n, look),
+              authority: m4aAuthorityFor('revoke', ids.run),
+            }),
+            authorityRefused('authority_mismatch'),
+          );
+          await t.sessions.remove(OWNER_SESSION);
+          await assert.rejects(prepare(t, n, look), authorityRefused('session_invalid'));
+          await assert.rejects(
+            t.store.readLost({ runId: ids.run, authority: m4aAuthorityFor('resolve', ids.run) }),
+            authorityRefused('session_invalid'),
+          );
+          await t.sessions.put(m4aSessionRow(OWNER_SESSION, OWNER));
+          // An operator may not have the receiver asked either, nor an authority for another operation or run.
+          await t.sessions.put(m4aSessionRow(REQUESTER_SESSION, REQUESTER, { role: 'operator' }));
+          for (const [authority, reason] of [
+            [m4aAuthorityFor('resolve', ids.run, REQUESTER_SESSION, REQUESTER), 'not_owner'],
+            [m4aAuthorityFor('revoke', ids.run), 'authority_mismatch'],
+            [m4aAuthorityFor('resolve', m4aIds(n + 1).run), 'authority_mismatch'],
+          ] as const) {
+            await assert.rejects(
+              t.store.readLost({ runId: ids.run, authority }),
+              authorityRefused(reason),
+            );
+          }
+          await t.sessions.put(m4aSessionRow(REQUESTER_SESSION, REQUESTER));
+          // No audit; the run's events are those of the looks only.
+          assert.deepEqual(await actions(t), audit);
+          assert.deepEqual(await eventTypes(t, ids.run), [
+            ...events,
+            ...Array.from({ length: looks }, () => 'm4a.observation.recorded'),
+          ]);
+          assert.equal((await t.store.listObservations(ids.run)).length, looks);
+          assert.equal((await t.store.slotHead(3, 'lab-marker'))?.released, false);
+          assert.equal(t.installation.active(), 0);
+        });
+      });
+
+      it('has nothing to prove of an attempt that is not lost', async () => {
+        await withSuite(make, {}, async (t) => {
+          // Sent, nothing settled: the attempt has no outcome yet.
+          const n = 0x82;
+          await sent(t, n);
+          t.clock.time = T0 + 4 * MIN;
+          await assert.rejects(
+            prepare(t, n, T0 + 3 * MIN + 30 * SEC),
+            resolutionRefused('attempt_not_lost'),
+          );
+          await assert.rejects(
+            t.store.readLost({
+              runId: m4aIds(n).run,
+              authority: m4aAuthorityFor('resolve', m4aIds(n).run),
+            }),
+            resolutionRefused('attempt_not_lost'),
+          );
+          await assert.rejects(
+            t.store.resolve(resolveOf(n, m4aTestId(n * 0x100 + 0xc2))),
+            resolutionRefused('attempt_not_lost'),
+          );
+          assert.deepEqual(await t.store.listObservations(m4aIds(n).run), []);
+          assert.equal(t.installation.active(), 0);
+        });
+      });
+
+      it('resolves only with a fresh step-up, on unused current evidence, at the installation held through its commit', async () => {
+        let failing = false;
+        await withSuite(make, { failAudit: () => failing }, async (t) => {
+          const n = 0x83;
+          const ids = m4aIds(n);
+          await lostAt(t, n);
+          t.clock.time = T0 + 4 * MIN;
+          const first = await prepare(t, n, T0 + 3 * MIN + 30 * SEC);
+          const evidenceId = first.evidence.evidenceId;
+          const audit = await actions(t);
+          // No step-up, or a step-up that ran out: refused (also below, for a replay).
+          await t.sessions.put(m4aSessionRow(OWNER_SESSION, OWNER, { elevatedUntil: null }));
+          await assert.rejects(
+            t.store.resolve(resolveOf(n, evidenceId)),
+            authorityRefused('step_up_required'),
+          );
+          await t.sessions.put(m4aSessionRow(OWNER_SESSION, OWNER));
+          // Evidence of no record, of another kind of operation, or of another attempt.
+          await assert.rejects(
+            t.store.resolve(resolveOf(n, m4aTestId(n * 0x100 + 0x99))),
+            resolutionRefused('evidence_insufficient'),
+          );
+          await assert.rejects(
+            t.store.resolve({
+              ...resolveOf(n, evidenceId),
+              authority: m4aAuthorityFor('revoke', ids.run),
+            }),
+            authorityRefused('authority_mismatch'),
+          );
+          await assert.rejects(
+            t.store.resolve(resolveOf(n, evidenceId, { attemptId: m4aIds(n + 1).attempt })),
+            (error) => error instanceof NotFoundError,
+          );
+          // The access moved since the look, or the identity of the installation: the look is not of now.
+          await t.installation.change({ accessRevision: 5 });
+          await assert.rejects(
+            t.store.resolve(resolveOf(n, evidenceId)),
+            resolutionRefused('evidence_stale'),
+          );
+          await t.installation.change({ accessRevision: 4, helperDigest: 'a'.repeat(64) });
+          await assert.rejects(
+            t.store.resolve(resolveOf(n, evidenceId)),
+            resolutionRefused('evidence_insufficient'),
+          );
+          await t.installation.change({ helperDigest: M4A_TEST_INSTALLATION.helperDigest });
+          // A newer look of the slot makes the first evidence stale; the newer one stands.
+          const second = await prepare(t, n, T0 + 3 * MIN + 40 * SEC, {}, 0x43);
+          await assert.rejects(
+            t.store.resolve(resolveOf(n, evidenceId)),
+            resolutionRefused('evidence_stale'),
+          );
+          // Past the window of the newer look: stale too.
+          t.clock.time = T0 + 3 * MIN + 40 * SEC + 5 * MIN + 1;
+          await assert.rejects(
+            t.store.resolve(resolveOf(n, second.evidence.evidenceId)),
+            resolutionRefused('evidence_stale'),
+          );
+          assert.deepEqual(await actions(t), audit);
+          assert.equal((await t.store.getAttempt(ids.attempt))?.release, null);
+          // A fresh look, and the strict audit down: nothing commits; up again, the resolution does.
+          t.clock.time = T0 + 9 * MIN;
+          const third = await prepare(t, n, T0 + 9 * MIN - SEC, {}, 0x45);
+          failing = true;
+          await assert.rejects(t.store.resolve(resolveOf(n, third.evidence.evidenceId)));
+          failing = false;
+          assert.equal((await t.store.getAttempt(ids.attempt))?.release, null);
+          const done = await t.store.resolve(resolveOf(n, third.evidence.evidenceId));
+          assert.equal(done.replayed, false);
+          // A replay needs the step-up too, and is only the same person's.
+          await t.sessions.put(m4aSessionRow(OWNER_SESSION, OWNER, { elevatedUntil: null }));
+          await assert.rejects(
+            t.store.resolve(resolveOf(n, third.evidence.evidenceId)),
+            authorityRefused('step_up_required'),
+          );
+          await t.sessions.put(m4aSessionRow(OWNER_SESSION, OWNER));
+          await assert.rejects(
+            t.store.resolve({
+              ...resolveOf(n, third.evidence.evidenceId),
+              authority: m4aAuthorityFor('resolve', ids.run, REQUESTER_SESSION, REQUESTER),
+            }),
+            refusedWith('m4a_idempotency_mismatch'),
+          );
+          assert.equal(
+            (await t.store.resolve(resolveOf(n, third.evidence.evidenceId))).replayed,
+            true,
+          );
+          assert.equal(t.installation.active(), 0);
+        });
+      });
+
+      it('releases nothing without a source that holds the installation through the commit', async () => {
+        await withSuite(make, { installation: 'none' }, async (t) => {
+          const n = 0x86;
+          await lostAt(t, n);
+          t.clock.time = T0 + 4 * MIN;
+          // The look is recorded (it can only refute), its evidence is withheld, and nothing is resolved.
+          await lookOnly(t, n, T0 + 3 * MIN + 30 * SEC, {}, 0x42);
+          await assert.rejects(
+            t.store.resolve(resolveOf(n, m4aTestId(n * 0x100 + 0xc2))),
+            StateConflictError,
+          );
+          assert.equal((await t.store.slotHead(3, 'lab-marker'))?.released, false);
+          assert.equal((await t.store.listObservations(m4aIds(n).run)).length, 1);
+        });
+      });
+
+      it('keeps the installation held to the commit of the evidence and the resolution, and lets it go on a rollback', async () => {
+        const at: { commit: ((operation: string) => Promise<void>) | null } = { commit: null };
+        const hooks: M4aStoreHooks = { beforeCommit: (operation) => at.commit?.(operation) };
+        await withSuite(make, { hooks }, async (t) => {
+          const n = 0x87;
+          await lostAt(t, n);
+          t.clock.time = T0 + 4 * MIN;
+          /**
+           * At the commit of `operation`, the transaction's work all done: a change of the installation is asked for, and
+           * it still waits after the turns of the loop that would let a released hold go.
+           */
+          const atCommit = (operation: string, next: Partial<M4aHeldInstallation>) => {
+            const seen: { change: Promise<void> | null; made: boolean } = {
+              change: null,
+              made: false,
+            };
+            at.commit = async (name) => {
+              if (name !== operation || seen.change !== null) {
+                return;
+              }
+              seen.change = t.installation.change(next).then(() => {
+                seen.made = true;
+              });
+              for (let turn = 0; turn < 5; turn += 1) {
+                await new Promise<void>((resume) => setImmediate(resume));
+              }
+              assert.equal(seen.made, false);
+              assert.equal(t.installation.active(), 1);
+            };
+            return seen;
+          };
+          const forEvidence = atCommit('recordNoEffectEvidence', {});
+          const prepared = await prepare(t, n, T0 + 3 * MIN + 30 * SEC);
+          assert.ok(forEvidence.change !== null);
+          await forEvidence.change;
+          assert.equal(forEvidence.made, true);
+          assert.equal(t.installation.active(), 0);
+          // A fault at the commit of the resolution: it rolled back, which is known, so the hold is let go.
+          t.clock.time = T0 + 5 * MIN;
+          at.commit = (name) =>
+            name === 'resolve'
+              ? Promise.reject(new Error('fault before the commit'))
+              : Promise.resolve();
+          await assert.rejects(t.store.resolve(resolveOf(n, prepared.evidence.evidenceId)));
+          assert.equal(t.installation.active(), 0);
+          assert.equal((await t.store.getAttempt(m4aIds(n).attempt))?.resolution, null);
+          // The change is asked for at the commit of the resolution, which decides on the installation it held.
+          const forResolution = atCommit('resolve', { accessRevision: 5 });
+          const resolved = await t.store.resolve(resolveOf(n, prepared.evidence.evidenceId));
+          assert.equal(resolved.record.resolution?.kind, 'proven_no_effect');
+          assert.ok(forResolution.change !== null);
+          await forResolution.change;
+          assert.equal(forResolution.made, true);
+          assert.equal(t.installation.now().accessRevision, 5);
+          assert.equal(t.installation.active(), 0);
+        });
+      });
+
+      it('refuses earlier evidence once a later look no longer supports it, and keeps the guard', async () => {
+        await withSuite(make, {}, async (t) => {
+          const n = 0x88;
+          const ids = m4aIds(n);
+          await lostAt(t, n);
+          t.clock.time = T0 + 4 * MIN;
+          const audit = await actions(t);
+          const later: readonly [string, Partial<M4aNoEffectToSeal>][] = [
+            // A foreign file in the slot, the receiver's refusal still recorded.
+            ['a foreign file', { slot: 'present_foreign' }],
+            // A ledger that was restored, or is not consistent: nothing is proven of the slot, and no refusal.
+            [
+              'a restored ledger',
+              { ...NO_REFUSAL, slot: 'unknown', ledger: 'restored', noLateWriter: 'not_proven' },
+            ],
+            [
+              'an inconsistent ledger',
+              {
+                ...NO_REFUSAL,
+                slot: 'unknown',
+                ledger: 'inconsistent',
+                noLateWriter: 'not_proven',
+              },
+            ],
+          ];
+          let serial = 0x42;
+          let time = T0 + 3 * MIN + 30 * SEC;
+          for (const [what, extra] of later) {
+            const earlier = await prepare(t, n, time, {}, serial);
+            await lookOnly(t, n, time + SEC, extra, serial + 1, 'evidence_insufficient', what);
+            await assert.rejects(
+              t.store.resolve(resolveOf(n, earlier.evidence.evidenceId)),
+              resolutionRefused('evidence_stale'),
+              what,
+            );
+            serial += 2;
+            time += 2 * SEC;
+          }
+          assert.equal((await t.store.slotHead(3, 'lab-marker'))?.released, false);
+          const attempt = await t.store.getAttempt(ids.attempt);
+          assert.equal(attempt?.resolution, null);
+          assert.equal(attempt.release, null);
+          assert.deepEqual(await actions(t), audit);
+          assert.ok(!(await eventTypes(t, ids.run)).includes('m4a.resolution.recorded'));
+          assert.equal(t.installation.active(), 0);
+        });
+      });
+
+      it('records a look made while the held installation has another helper, which refutes older evidence for good', async () => {
+        await withSuite(make, {}, async (t) => {
+          const n = 0x8c;
+          const ids = m4aIds(n);
+          await lostAt(t, n);
+          t.clock.time = T0 + 4 * MIN;
+          const audit = await actions(t);
+          const earlier = await prepare(t, n, T0 + 3 * MIN + 30 * SEC);
+          // The helper changes in the held installation: a look made now is recorded, with no evidence, even one that
+          // would show no effect; the next one sees a foreign file.
+          await t.installation.change({ helperDigest: 'a'.repeat(64) });
+          await lookOnly(t, n, T0 + 3 * MIN + 35 * SEC, {}, 0x43);
+          await lookOnly(t, n, T0 + 3 * MIN + 40 * SEC, { slot: 'present_foreign' }, 0x44);
+          // The helper is back within the window: the older evidence stays refuted by the newer looks.
+          await t.installation.change({ helperDigest: M4A_TEST_INSTALLATION.helperDigest });
+          await assert.rejects(
+            t.store.resolve(resolveOf(n, earlier.evidence.evidenceId)),
+            resolutionRefused('evidence_stale'),
+          );
+          assert.equal((await t.store.slotHead(3, 'lab-marker'))?.released, false);
+          assert.equal((await t.store.getAttempt(ids.attempt))?.release, null);
+          assert.deepEqual(await actions(t), audit);
+          assert.equal(t.installation.active(), 0);
+        });
+      });
+
+      it('refuses the evidence of a lost remove once a later look finds the marker of its source gone', async () => {
+        await withSuite(make, {}, async (t) => {
+          const { source, r } = await lostRollback(t, 0x8a, 0x8b);
+          const n = 0x8b;
+          t.clock.time = T0 + 8 * MIN;
+          const audit = await actions(t);
+          const remove = {
+            operation: 'remove' as const,
+            sourceAttemptId: source.attempt,
+            envelopeHash: r.plan.binding.envelopeHash,
+            slot: 'present_owned' as const,
+            ownerAttemptId: source.attempt,
+          };
+          const earlier = await prepare(t, n, T0 + 7 * MIN + 30 * SEC, remove);
+          await lookOnly(
+            t,
+            n,
+            T0 + 7 * MIN + 31 * SEC,
+            { ...remove, slot: 'absent', ownerAttemptId: null },
+            0x43,
+          );
+          await assert.rejects(
+            t.store.resolve(resolveOf(n, earlier.evidence.evidenceId)),
+            resolutionRefused('evidence_stale'),
+          );
+          assert.equal((await t.store.slotHead(3, 'lab-marker'))?.released, false);
+          assert.equal((await t.store.getAttempt(r.ids.attempt))?.release, null);
+          assert.deepEqual(await actions(t), audit);
+          assert.equal(t.installation.active(), 0);
+        });
+      });
+
+      it('judges the step-up and the age of the evidence at the clock read after the installation was held', async () => {
+        await withSuite(make, {}, async (t) => {
+          const n = 0x89;
+          const ids = m4aIds(n);
+          await lostAt(t, n);
+          const original = t.installation.hold.bind(t.installation);
+          /** The next hold answers only once the clock reads `to`: as a wait for the installation that took that long. */
+          const slowHold = (to: number): void => {
+            t.installation.hold = async () => {
+              t.installation.hold = original;
+              const hold = await original();
+              t.clock.time = to;
+              return hold;
+            };
+          };
+          const audit = await actions(t);
+          // The evidence: its look exactly at the end of the window when asked, one millisecond past it once held.
+          const first = T0 + 3 * MIN + 30 * SEC;
+          t.clock.time = first + 5 * MIN;
+          slowHold(first + 5 * MIN + 1);
+          await lookOnly(t, n, first, {}, 0x42, 'evidence_stale');
+          // The resolution: a step-up that runs out while the installation is held.
+          t.clock.time = T0 + 9 * MIN;
+          const look = T0 + 9 * MIN - 10 * SEC;
+          const evidence = (await prepare(t, n, look, {}, 0x43)).evidence.evidenceId;
+          await t.sessions.put(
+            m4aSessionRow(OWNER_SESSION, OWNER, { elevatedUntil: T0 + 9 * MIN + 1 }),
+          );
+          slowHold(T0 + 9 * MIN + 1);
+          await assert.rejects(
+            t.store.resolve(resolveOf(n, evidence)),
+            authorityRefused('step_up_required'),
+          );
+          await t.sessions.put(m4aSessionRow(OWNER_SESSION, OWNER));
+          // The evidence of the resolution: at the end of the window when asked, one millisecond past it once held.
+          t.clock.time = look + 5 * MIN;
+          slowHold(look + 5 * MIN + 1);
+          await assert.rejects(
+            t.store.resolve(resolveOf(n, evidence)),
+            resolutionRefused('evidence_stale'),
+          );
+          assert.equal((await t.store.getAttempt(ids.attempt))?.release, null);
+          assert.deepEqual(await actions(t), audit);
+          // Fresh evidence, a resolution; its replay with a step-up that runs out while held is refused.
+          t.clock.time = T0 + 20 * MIN;
+          const fresh = (await prepare(t, n, T0 + 20 * MIN - SEC, {}, 0x44)).evidence.evidenceId;
+          assert.equal((await t.store.resolve(resolveOf(n, fresh))).replayed, false);
+          await t.sessions.put(
+            m4aSessionRow(OWNER_SESSION, OWNER, { elevatedUntil: T0 + 20 * MIN + 1 }),
+          );
+          slowHold(T0 + 20 * MIN + 1);
+          await assert.rejects(
+            t.store.resolve(resolveOf(n, fresh)),
+            authorityRefused('step_up_required'),
+          );
+          await t.sessions.put(m4aSessionRow(OWNER_SESSION, OWNER));
+          assert.equal((await t.store.resolve(resolveOf(n, fresh))).replayed, true);
+          assert.equal(t.installation.active(), 0);
+        });
+      });
+    });
   });
 }
+
+/** The n-th run's apply, sent, its answer lost, and settled `lost` by its winner: the guard held, the run waiting. */
+async function lostAt(t: Suite, n: number) {
+  const r = await sent(t, n);
+  t.clock.time = T0 + 3 * MIN + 2;
+  await recorded(t, n, r.claim, r.sendToken, null);
+  t.clock.time = T0 + 3 * MIN + 3;
+  const settled = await t.store.settle({
+    claim: r.claim,
+    outcome: lostOutcome(n),
+    sendToken: r.sendToken,
+  });
+  assert.equal(settled.attempt.outcome?.outcome, 'lost');
+  assert.equal(settled.run.state, 'awaiting_input');
+  return r;
+}
+
+/** A verified create (run `s`), and its rollback (run `n`), sent at 10:07, its answer lost, settled `lost`. */
+async function lostRollback(t: Suite, s: number, n: number) {
+  const { ids: source, claim, sendToken } = await sent(t, s);
+  const { terminal, succeeded } = await checkpointed(t, s, claim);
+  await recorded(t, s, claim, sendToken, terminal as unknown as JsonValue);
+  t.clock.time = T0 + 5 * MIN;
+  await t.store.settle({ claim, outcome: succeeded, sendToken });
+  const r = await requested(t, n, 'rollback', source.attempt, T0 + 5 * MIN + 1);
+  t.clock.time = T0 + 6 * MIN;
+  await t.store.decide({
+    runId: r.ids.run,
+    request: approval(n, r.plan.planHash, r.plan.binding.envelopeHash),
+    authority: m4aAuthorityFor('approve', r.ids.run),
+  });
+  const held = await claimed(t, T0 + 7 * MIN);
+  assert.equal((await t.store.reserveForExecution({ claim: held, actor: OWNER })).kind, 'reserved');
+  t.clock.time = T0 + 7 * MIN + 1;
+  const won = await t.store.claimDispatch(
+    m4aClaimOf(n, T0 + 7 * MIN + 1, {
+      fence: held.fence,
+      envelopeHash: r.plan.binding.envelopeHash,
+    }),
+  );
+  assert.equal(won.kind, 'claimed');
+  t.clock.time = T0 + 7 * MIN + 2;
+  await recorded(t, n, held, won.sendToken, null);
+  t.clock.time = T0 + 7 * MIN + 3;
+  const settled = await t.store.settle({
+    claim: held,
+    outcome: lostOutcome(n),
+    sendToken: won.sendToken,
+  });
+  assert.equal(settled.attempt.outcome?.outcome, 'lost');
+  return { source, r };
+}
+
+/**
+ * What the composition seals from the receiver's recorded refusal of the n-th run's apply, with its look of the slot at
+ * `at`; `serial` gives the look and the evidence IDs of their own.
+ */
+function noEffect(n: number, at: number, extra: Partial<M4aNoEffectToSeal> = {}, serial = 0x42) {
+  const ids = m4aIds(n);
+  const binding = m4aBoundPlan(n).plan.binding;
+  return m4aIssueNoEffect({
+    evidenceId: m4aTestId(n * 0x100 + serial + 0x80),
+    observationId: m4aTestId(n * 0x100 + serial),
+    runId: ids.run,
+    attemptId: ids.attempt,
+    purpose: 'reconcile',
+    observedAt: at,
+    targetAlias: 'lab-one',
+    targetEpoch: 3,
+    accessRevision: 4,
+    destinationRevision: 7,
+    slot: 'absent',
+    ownerAttemptId: null,
+    unrelatedEntries: 'unchanged',
+    noLateWriter: 'proven',
+    ledger: 'consistent',
+    hostPin: binding.hostPin,
+    envelopeHash: binding.envelopeHash,
+    operation: 'create',
+    approvalId: ids.approval,
+    sourceAttemptId: null,
+    refusalSeq: 9,
+    ...extra,
+  });
+}
+
+/** The owner's look (and evidence, when it shows no effect) of the n-th run's lost attempt, at the suite's clock. */
+const record = (
+  t: Suite,
+  n: number,
+  at: number,
+  extra: Partial<M4aNoEffectToSeal> = {},
+  serial = 0x42,
+) =>
+  t.store.recordNoEffectEvidence({
+    evidence: noEffect(n, at, extra, serial),
+    authority: m4aAuthorityFor('resolve', m4aIds(n).run),
+  });
+
+/** The owner's evidence of no effect of the n-th run's lost attempt, at the suite's clock: written, or the test fails. */
+async function prepare(
+  t: Suite,
+  n: number,
+  at: number,
+  extra: Partial<M4aNoEffectToSeal> = {},
+  serial = 0x42,
+) {
+  const write = await record(t, n, at, extra, serial);
+  assert.ok(write.evidence !== null, `no evidence: ${String(write.unproven)}`);
+  assert.equal(write.unproven, null);
+  return { ...write, evidence: write.evidence };
+}
+
+/** The look of the n-th run's lost attempt, written with no evidence on it, for `reason`. */
+async function lookOnly(
+  t: Suite,
+  n: number,
+  at: number,
+  extra: Partial<M4aNoEffectToSeal>,
+  serial: number,
+  reason: 'evidence_insufficient' | 'evidence_stale' = 'evidence_insufficient',
+  what: string = reason,
+) {
+  const write = await record(t, n, at, extra, serial);
+  assert.equal(write.evidence, null, what);
+  assert.equal(write.unproven, reason, what);
+  assert.equal(write.replayed, false, what);
+  assert.equal(write.observation.purpose, 'reconcile', what);
+  assert.equal(write.observation.observedAt, at, what);
+  assert.equal(await t.store.getEvidence(m4aTestId(n * 0x100 + serial + 0x80)), null, what);
+  return write.observation;
+}
+
+/** What the receiver names when it holds no refusal of the attempt. */
+const NO_REFUSAL = {
+  operation: null,
+  approvalId: null,
+  sourceAttemptId: null,
+  refusalSeq: null,
+} as const satisfies Partial<M4aNoEffectToSeal>;
+
+/** The key of a resolution of the n-th run's lost attempt. */
+const resolveKey = (n: number, k = 0): string => m4aTestId(n * 0x100 + 0x30 + k);
+
+/** The owner's resolution of the n-th run's lost attempt on `evidenceId`. */
+const resolveOf = (
+  n: number,
+  evidenceId: string,
+  extra: { readonly key?: string; readonly attemptId?: string } = {},
+) => ({
+  runId: m4aIds(n).run,
+  request: {
+    decision: 'resolve_no_effect' as const,
+    idempotencyKey: extra.key ?? resolveKey(n),
+    attemptId: extra.attemptId ?? m4aIds(n).attempt,
+    evidenceId,
+  },
+  authority: m4aAuthorityFor('resolve', m4aIds(n).run),
+});
+
+const resolutionRefused =
+  (reason: string) =>
+  (error: unknown): boolean => {
+    assert.ok(error instanceof M4aRefusedError, String(error));
+    assert.equal(error.code, 'm4a_resolution_refused');
+    assert.equal(error.details.reason, reason);
+    return true;
+  };
 
 /** The key of the revocation of the n-th run's approval: of its own, in the identities of that run. */
 const revokeKey = (n: number): string => m4aTestId(n * 0x100 + 0x0e);

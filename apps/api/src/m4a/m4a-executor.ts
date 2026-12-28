@@ -33,9 +33,9 @@
 // Singleness across processes is not established here, and is a precondition of ever composing an execution in the
 // product, which no configuration does (ADR 0057, Delivery, slice 4b.2).
 //
-// The composition also carries a person's revocation to the same receiver (`advanceRevoke`, slice 4c.1, see
-// `m4a-decisions.ts`): an internal method, counted with its calls and stopped by its close, never a second factory with
-// a receiver of its own.
+// The composition also carries a person's revocation to the same receiver (`advanceRevoke`, slice 4c.1) and gathers the
+// evidence of no effect of a lost attempt from it (`prepareNoEffect`, slice 4c.2, see `m4a-decisions.ts`): internal
+// methods, counted with its calls and stopped by its close, never a second factory with a receiver of its own.
 //
 // Only the allowlist of `m4a-trusted-sources.test.ts` may name the composition.
 
@@ -48,6 +48,7 @@ import {
   m4aPartialUnverified,
   type Claim,
   type JsonValue,
+  type M4aAuthority,
   type M4aExecutionPort,
   type M4aExecutionRead,
   type M4aExecutionRecords,
@@ -91,9 +92,14 @@ export type M4aExecutionStore = Pick<
   | 'settle'
   | 'recordHeldObservation'
   | 'recordRevocationAck'
+  | 'readLost'
+  | 'recordNoEffectEvidence'
 > &
   Pick<M4aExecutionRecords, 'claimDispatch' | 'abandonDispatch' | 'recordSendResult'> &
-  Pick<M4aRecordReads, 'getObservation' | 'getAttempt' | 'getRequest' | 'getRevocation'>;
+  Pick<
+    M4aRecordReads,
+    'getObservation' | 'getAttempt' | 'getRequest' | 'getRevocation' | 'getEvidence'
+  >;
 
 /** The holder writes of the run store the executor makes, and its read of the steps. */
 export type M4aExecutionRuns = Pick<
@@ -141,7 +147,10 @@ export interface M4aExecutionPorts {
   readonly orchestration: Pick<M4aOrchestrationStore, 'settle' | 'recordHeldObservation'>;
   readonly reads: Pick<M4aRecordReads, 'getObservation'>;
   readonly facts: Pick<M4aOrchestrationStore, 'readExecution'>;
-  /** The decisions' own (slice 4c.1): the writer of a receiver's acknowledgement of a revocation, and two reads. */
+  /**
+   * The decisions' own: the writer of a receiver's acknowledgement of a revocation (slice 4c.1), an owner's read of a lost
+   * attempt and the writer of the evidence of no effect of it (slice 4c.2), and their reads.
+   */
   readonly decisions: M4aDecisionsStore;
 }
 
@@ -189,8 +198,12 @@ export function m4aExecutionPorts(
     } satisfies M4aExecutionPorts['facts']),
     decisions: Object.freeze({
       recordRevocationAck: (input) => store.recordRevocationAck(input),
+      readLost: (input) => store.readLost(input),
+      recordNoEffectEvidence: (input) => store.recordNoEffectEvidence(input),
       getRequest: (runId) => store.getRequest(runId),
       getRevocation: (approvalId) => store.getRevocation(approvalId),
+      getEvidence: (evidenceId) => store.getEvidence(evidenceId),
+      getObservation: (observationId) => store.getObservation(observationId),
     } satisfies M4aExecutionPorts['decisions']),
   });
 }
@@ -261,6 +274,7 @@ export function createM4aExecution(deps: M4aExecutionDeps): M4aExecution | null 
     receiver,
     store: ports.decisions,
     installation,
+    clock,
     stopped: () => !open,
   });
   // The process's one composition is given up only once it is closed AND none of its calls is on its way.
@@ -295,6 +309,18 @@ export function createM4aExecution(deps: M4aExecutionDeps): M4aExecution | null 
       active += 1;
       try {
         return await decisions.advanceRevoke(runId);
+      } finally {
+        active -= 1;
+        release();
+      }
+    },
+    async prepareNoEffect(runId: string, authority: M4aAuthority) {
+      if (!open) {
+        return { kind: 'stopped' } as const;
+      }
+      active += 1;
+      try {
+        return await decisions.prepareNoEffect(runId, authority);
       } finally {
         active -= 1;
         release();

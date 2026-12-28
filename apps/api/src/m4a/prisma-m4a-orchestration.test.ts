@@ -7,12 +7,14 @@ import { M4A_FIXTURES, M4A_SLOT, M4A_WORKFLOW_KEYS } from '@swellwright/contract
 import {
   FenceLostError,
   M4aAuthorityError,
+  M4aCommitUnknownError,
   M4aRefusedError,
   StateConflictError,
   StoreError,
   type Claim,
   type JsonValue,
   type M4aActorRef,
+  type M4aInstallationHold,
   type M4aRunPlanner,
   type M4aSessionRow,
   type M4aStoreHooks,
@@ -27,12 +29,14 @@ import {
   m4aSessionRow,
   m4aTerminalOf,
   m4aTestId,
+  m4aTestInstallation,
   m4aTestPlanner,
   runM4aOrchestrationContract,
   type M4aOrchestrationTestOptions,
   type M4aOrchestrationUnderTest,
   type M4aTestSessions,
 } from '@swellwright/engine/testing';
+import { m4aIssueNoEffect } from '@swellwright/engine/m4a-no-effect-issuer';
 import { m4aIssueObservation } from '@swellwright/engine/m4a-observation-issuer';
 import { m4aIssueRevocationAck } from '@swellwright/engine/m4a-revocation-issuer';
 import type { M4aPlanningFactsSource } from '@swellwright/steps';
@@ -41,6 +45,7 @@ import { AuditService, type AuditInput, type AuditWriter } from '../audit/audit.
 import {
   PrismaRunStore,
   RESOURCE_LOCK_NAMESPACE,
+  RUN_LOCK_NAMESPACE,
   resourceLockName,
 } from '../engine/prisma-run-store.js';
 import { createApiFixture, databaseUrl } from '../test-support.js';
@@ -49,7 +54,12 @@ import {
   createPrismaM4aOrchestration,
   type PrismaM4aOrchestrationOptions,
 } from './prisma-m4a-orchestration.js';
-import { M4A_SLOT_LOCK_NAMESPACE, m4aSlotLockName } from './prisma-m4a-store.js';
+import {
+  M4A_SLOT_LOCK_NAMESPACE,
+  m4aSlotLockName,
+  m4aTrackEnd,
+  type M4aTransactionEnd,
+} from './prisma-m4a-store.js';
 
 const skip = databaseUrl === undefined ? 'no PostgreSQL test database is configured' : false;
 /** The development stand serialises everything on one connection: no second connection, no race. */
@@ -142,6 +152,47 @@ async function blockedBy(tx: Prisma.TransactionClient): Promise<void> {
   throw new Error('Nothing waited for the lock within 10 s.');
 }
 
+/**
+ * Whether another connection waits, within `ms`, for the advisory lock of the run `runId` that this transaction holds
+ * (`pg_advisory_xact_lock(RUN_LOCK_NAMESPACE, hashtext(runId))`, the lock of every M4a write of the run): a waiter for any
+ * other lock of the transaction is not one. The two-key form of the lock shows its keys as `classid` and `objid` (an
+ * unsigned copy of the signed key), with `objsubid` 2.
+ */
+async function waitsForRun(
+  tx: Prisma.TransactionClient,
+  runId: string,
+  ms: number,
+): Promise<boolean> {
+  const [self] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const [row] = await tx.$queryRaw<{ n: number }[]>`
+      SELECT count(*)::int AS n
+        FROM pg_locks l
+       WHERE l.locktype = 'advisory'
+         AND NOT l.granted
+         AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+         AND l.classid::bigint = ${RUN_LOCK_NAMESPACE}::bigint
+         AND l.objid::bigint = (hashtext(${runId})::bigint & 4294967295)
+         AND l.objsubid = 2
+         AND ${self?.pid ?? -1}::int = ANY(pg_blocking_pids(l.pid))`;
+    if ((row?.n ?? 0) > 0) {
+      return true;
+    }
+    if (Date.now() >= deadline) {
+      return false;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+/** Waits until another connection waits for the lock of the run `runId` this transaction holds; bounded, as `blockedBy`. */
+async function blockedOnRun(tx: Prisma.TransactionClient, runId: string): Promise<void> {
+  if (!(await waitsForRun(tx, runId, 10_000))) {
+    throw new Error(`Nothing waited for the lock of the run ${runId} within 10 s.`);
+  }
+}
+
 /** A transaction that holds its locks while a test waits for a waiter: longer than the client's default of 5 s. */
 const HOLDING = { maxWait: 10_000, timeout: 20_000 } as const;
 
@@ -204,6 +255,7 @@ async function make(options: M4aOrchestrationTestOptions): Promise<
     store: new StandOrchestration(database, audit, options.planner, {
       hooks: options.hooks ?? {},
       clock: options.clock,
+      ...(options.installation === undefined ? {} : { installation: options.installation }),
     }),
     runs: new PrismaRunStore(client, { clock: options.clock }),
     audit: async () =>
@@ -221,6 +273,7 @@ async function make(options: M4aOrchestrationTestOptions): Promise<
         store: new StandOrchestration(actor, audit, options.planner, {
           hooks,
           clock: options.clock,
+          ...(options.installation === undefined ? {} : { installation: options.installation }),
         }),
         runs: new PrismaRunStore(actor.client, { clock: options.clock }),
         database: actor,
@@ -242,9 +295,14 @@ type Other = Awaited<ReturnType<Made['open']>>;
 
 async function withTwo(
   body: (a: Made, b: Other, clock: FakeClock) => Promise<void>,
+  installation?: M4aInstallationHold,
 ): Promise<void> {
   const clock = new FakeClock(T0);
-  const a = await make({ clock: clock.now, planner: m4aTestPlanner() });
+  const a = await make({
+    clock: clock.now,
+    planner: m4aTestPlanner(),
+    ...(installation === undefined ? {} : { installation }),
+  });
   try {
     await a.sessions.put(m4aSessionRow(OWNER_SESSION, OWNER));
     await a.sessions.put(m4aSessionRow(REQUESTER_SESSION, REQUESTER));
@@ -541,9 +599,10 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
 
   /**
    * Hooks of a store on its own connection: its first `operation` pauses before its commit, holding its locks, until
-   * another connection waits for one of them (`blockedBy`). `entered` resolves when it pauses.
+   * another connection waits for the lock of the run `runId` (`blockedOnRun`): a waiter for another of its locks (the
+   * slot, a resource, a session row) does not let it go. `entered` resolves when it pauses.
    */
-  function pauseBeforeCommit(operation: string) {
+  function pauseBeforeCommit(operation: string, runId: string) {
     const at: { store: StandOrchestration | null } = { store: null };
     let entered = (): void => undefined;
     const paused = new Promise<void>((resolve) => {
@@ -559,7 +618,7 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
         const tx = at.store?.latest;
         assert.ok(tx !== null && tx !== undefined);
         entered();
-        await blockedBy(tx);
+        await blockedOnRun(tx, runId);
       },
     };
     return { at, hooks, paused };
@@ -591,7 +650,7 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
       const { ids, plan, claim, send, until } = await claimedSend(a, clock, n);
       const won = await a.store.claimDispatch(send);
       assert.equal(won.kind, 'claimed');
-      const pause = pauseBeforeCommit('claimNextM4a');
+      const pause = pauseBeforeCommit('claimNextM4a', ids.run);
       const b = await a.open(pause.hooks);
       pause.at.store = b.store;
       // The lease ran out; the takeover holds the run while the winner's record of its answer waits for it.
@@ -654,7 +713,7 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
         }),
         { kind: 'recorded', replayed: false },
       );
-      const pause = pauseBeforeCommit('claimNextM4a');
+      const pause = pauseBeforeCommit('claimNextM4a', ids.run);
       const b = await a.open(pause.hooks);
       pause.at.store = b.store;
       clock.time = until + 1;
@@ -736,6 +795,123 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
     });
   });
 
+  // Slice 4c.2: a hold of the installation is let go only once the store knows how the transaction ended. Here the
+  // client fails right after the transaction asked for its COMMIT, while the transaction on the server has not ended yet
+  // (a barrier holds it): the COMMIT may still be applied, so the hold is kept, also after it was. Run 0x74.
+  it('keeps the installation held when the client failed after the transaction asked for its COMMIT', async () => {
+    const installation = m4aTestInstallation();
+    await withTwo(async (a, _b, clock) => {
+      const n = 0x74;
+      const { ids, plan, claim, send } = await claimedSend(a, clock, n);
+      const won = await a.store.claimDispatch(send);
+      assert.equal(won.kind, 'claimed');
+      clock.time = T0 + 2 * MIN + 2;
+      await a.store.recordSendResult({
+        runId: ids.run,
+        attemptId: ids.attempt,
+        fence: claim.fence,
+        sendToken: won.sendToken,
+        answer: null,
+      });
+      clock.time = T0 + 2 * MIN + 3;
+      const settled = await a.store.settle({ claim, outcome: lostOf(n), sendToken: won.sendToken });
+      assert.equal(settled.attempt.outcome?.outcome, 'lost');
+      let open = (): void => undefined;
+      const barrier = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      let failed = (): void => undefined;
+      const clientFailed = new Promise<void>((resolve) => {
+        failed = resolve;
+      });
+      let server: Promise<unknown> = Promise.resolve();
+      const client = a.database.client;
+      const lossy = new Proxy(client, {
+        get(target, key) {
+          if (key === '$transaction') {
+            return (
+              work: (tx: Prisma.TransactionClient) => Promise<unknown>,
+              options: Parameters<typeof client.$transaction>[1],
+            ) =>
+              new Promise((_resolve, reject) => {
+                server = target.$transaction(async (tx) => {
+                  const value = await work(tx);
+                  reject(new Error('The connection was lost at the COMMIT.'));
+                  failed();
+                  await barrier;
+                  return value;
+                }, options);
+                server.catch(() => undefined);
+              });
+          }
+          const value: unknown = Reflect.get(target, key, target);
+          return typeof value === 'function' ? (value as () => unknown).bind(target) : value;
+        },
+      });
+      const database = Object.create(a.database, { client: { value: lossy } }) as Database;
+      const store = new StandOrchestration(
+        database,
+        new AuditService(a.database),
+        m4aTestPlanner(),
+        {
+          clock: clock.now,
+          installation,
+        },
+      );
+      clock.time = T0 + 3 * MIN;
+      const evidenceId = m4aTestId(n * 0x100 + 0xc2);
+      const written = store
+        .recordNoEffectEvidence({
+          evidence: m4aIssueNoEffect({
+            evidenceId,
+            observationId: m4aTestId(n * 0x100 + 0x42),
+            runId: ids.run,
+            attemptId: ids.attempt,
+            purpose: 'reconcile',
+            observedAt: T0 + 3 * MIN - 1,
+            targetAlias: plan.targetAlias,
+            targetEpoch: plan.binding.targetEpoch,
+            accessRevision: plan.binding.accessRevision,
+            destinationRevision: plan.binding.destinationRevision,
+            slot: 'absent',
+            ownerAttemptId: null,
+            unrelatedEntries: 'unchanged',
+            noLateWriter: 'proven',
+            ledger: 'consistent',
+            hostPin: plan.binding.hostPin,
+            envelopeHash: plan.binding.envelopeHash,
+            operation: 'create',
+            approvalId: ids.approval,
+            sourceAttemptId: null,
+            refusalSeq: 9,
+          }),
+          authority: m4aAuthorityFor('resolve', ids.run, OWNER_SESSION, OWNER),
+        })
+        .then(
+          (value) => value,
+          (error: unknown) => error,
+        );
+      await clientFailed;
+      const outcome = await written;
+      assert.ok(outcome instanceof M4aCommitUnknownError, String(outcome));
+      // Between the client's error and the end of the transaction: held.
+      assert.equal(installation.active(), 1);
+      let changed = false;
+      void installation.change({ accessRevision: 5 }).then(() => {
+        changed = true;
+      });
+      open();
+      await server;
+      // The transaction committed on the server; the store cannot know it: the hold is kept, the change still waits.
+      for (let turn = 0; turn < 5; turn += 1) {
+        await new Promise<void>((resume) => setImmediate(resume));
+      }
+      assert.equal(changed, false);
+      assert.equal(installation.active(), 1);
+      assert.equal((await a.store.getEvidence(evidenceId))?.attemptId, ids.attempt);
+    }, installation);
+  });
+
   // Slice 4c.1: the receiver's acknowledgement of a revocation and the admission of the send, each on its own connection
   // and each held before its commit until the other waits for the run. Runs 0x70 and 0x71, apart from every other file.
   it('orders a revocation’s acknowledgement and the admission its winner records, in both orders', async () => {
@@ -778,7 +954,7 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
         const outcome = (error: unknown) => error;
         if (first === 'admission') {
           // The winner's record of the admission holds the run until the acknowledgement of the same place waits for it.
-          const pause = pauseBeforeCommit('recordSendResult');
+          const pause = pauseBeforeCommit('recordSendResult', ids.run);
           const p = await a.open(pause.hooks);
           pause.at.store = p.store;
           const recording = p.store.recordSendResult(result);
@@ -798,7 +974,7 @@ describe('the M4a orchestration over two connections (PostgreSQL)', { skip: race
           return;
         }
         // The acknowledgement holds the run until the winner's record of an admission at the same place waits for it.
-        const pause = pauseBeforeCommit('recordRevocationAck');
+        const pause = pauseBeforeCommit('recordRevocationAck', ids.run);
         const p = await a.open(pause.hooks);
         pause.at.store = p.store;
         const acking = p.store.recordRevocationAck({ ack: ackAt(place) });
@@ -1043,5 +1219,45 @@ describe('the M4a orchestration and its audit (PostgreSQL)', { skip }, () => {
     } finally {
       await a.close?.();
     }
+  });
+});
+
+// Slice 4c.2, without a database: how the store tells the end of a transaction, which a hold of the installation is let
+// go on (`orchestrate`), or kept for good.
+describe('the end of an M4a transaction, as the process can tell it', () => {
+  it('is known when it committed or failed before its COMMIT was asked for, and unknown after', async () => {
+    const ends: M4aTransactionEnd[] = [];
+    const end = (value: M4aTransactionEnd): void => {
+      ends.push(value);
+    };
+    assert.equal(
+      await m4aTrackEnd((committing) => {
+        committing();
+        return Promise.resolve(1);
+      }, end),
+      1,
+    );
+    // No connection, or a fault in the body or the hook before the commit: no COMMIT was asked for.
+    await assert.rejects(
+      m4aTrackEnd(() => Promise.reject(new Error('no connection')), end),
+      /no connection/u,
+    );
+    await assert.rejects(
+      m4aTrackEnd(async () => {
+        await Promise.resolve();
+        throw new Error('a fault in the body');
+      }, end),
+      /a fault in the body/u,
+    );
+    // The client failed after the COMMIT was asked for: whether it was applied is not known.
+    await assert.rejects(
+      m4aTrackEnd(async (committing) => {
+        committing();
+        await Promise.resolve();
+        throw new Error('the connection was lost at the COMMIT');
+      }, end),
+      /lost at the COMMIT/u,
+    );
+    assert.deepEqual(ends, ['committed', 'rolled_back', 'rolled_back', 'unknown']);
   });
 });

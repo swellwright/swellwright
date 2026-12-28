@@ -917,6 +917,36 @@ const TRANSACTION = {
   isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
 } as const;
 
+/**
+ * How a transaction ended, as far as this process can tell (slice 4c.2): what a hold of the installation is let go on.
+ * `unknown`: the client failed after it asked for the COMMIT, which the server may have applied, or may still apply.
+ */
+export type M4aTransactionEnd = 'committed' | 'rolled_back' | 'unknown';
+
+/**
+ * Runs a transaction whose callback calls `committing` as the last thing before it returns (the client asks for the
+ * COMMIT only then), and tells `ended` how it ended: `committed` when it resolved; `rolled_back` when it failed before
+ * `committing` (no COMMIT was asked for: the server rolls it back, or never began it); `unknown` when it failed after
+ * (the client's error says nothing of the COMMIT). The value or the error is the transaction's own.
+ */
+export async function m4aTrackEnd<T>(
+  run: (committing: () => void) => Promise<T>,
+  ended?: (end: M4aTransactionEnd) => void,
+): Promise<T> {
+  const commit = { asked: false };
+  let result: T;
+  try {
+    result = await run(() => {
+      commit.asked = true;
+    });
+  } catch (error) {
+    ended?.(commit.asked ? 'unknown' : 'rolled_back');
+    throw error;
+  }
+  ended?.('committed');
+  return result;
+}
+
 /** A unique key refused a row: the write did not commit (its statement failed inside the transaction). */
 const isUniqueViolation = (error: unknown): boolean =>
   error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
@@ -968,30 +998,37 @@ export class PrismaM4aRecords implements M4aExecutionRecords {
     operation: string,
     ids: { readonly runId: string | null; readonly attemptId: string | null },
     body: (tx: Tx) => Promise<T>,
+    ended?: (end: M4aTransactionEnd) => void,
   ): Promise<T> {
     return m4aGuardedWrite(
       operation,
       ids,
       () =>
-        this.client.$transaction(async (tx) => {
-          await this.assertDurable(tx);
-          await tx.$executeRaw`SET LOCAL synchronous_commit TO on`;
-          let result: T;
-          try {
-            result = await body(tx);
-          } catch (error) {
-            // Two writers that checked at the same time meet at a unique key (an approval or a resolution ID used by
-            // another run): the statement failed, so this transaction rolls back and nothing was written.
-            if (isUniqueViolation(error)) {
-              throw new StateConflictError(
-                `The ${operation} conflicts with a record written meanwhile: nothing was written.`,
-              );
-            }
-            throw error;
-          }
-          await this.hooks.beforeCommit?.(operation);
-          return result;
-        }, TRANSACTION),
+        m4aTrackEnd(
+          (committing) =>
+            this.client.$transaction(async (tx) => {
+              await this.assertDurable(tx);
+              await tx.$executeRaw`SET LOCAL synchronous_commit TO on`;
+              let result: T;
+              try {
+                result = await body(tx);
+              } catch (error) {
+                // Two writers that checked at the same time meet at a unique key (an approval or a resolution ID used
+                // by another run): the statement failed, so this transaction rolls back and nothing was written.
+                if (isUniqueViolation(error)) {
+                  throw new StateConflictError(
+                    `The ${operation} conflicts with a record written meanwhile: nothing was written.`,
+                  );
+                }
+                throw error;
+              }
+              await this.hooks.beforeCommit?.(operation);
+              // The last moment before the client asks for the COMMIT.
+              committing();
+              return result;
+            }, TRANSACTION),
+          ended,
+        ),
       this.hooks.afterCommit,
     );
   }
