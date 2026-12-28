@@ -236,7 +236,9 @@ unchanged history and a retained guard whenever the outcome is unknown.
 ## Delivery
 
 In order of dependency. Slices 1 to 4 exist (2 to 4 are not wired into the product), and slice 5: the two reads
-(PR 5a) and the three commands (PR 5b), which answer `m4a_disabled` in the product (below); the others are planned.
+(PR 5a) and the three commands (PR 5b), which answer `m4a_disabled` in the product (below); slice 6, a read-only
+screen; and slice 7, the acceptance on the emulator ([`docs/en/m4a-acceptance.md`](../en/m4a-acceptance.md)), which
+proves nothing about a host.
 
 | Slice | Work | Depends on |
 | --- | --- | --- |
@@ -824,6 +826,28 @@ Slice 6 (2026-12-28; read only, no API, database or executor change; execution s
   (the product build starts from `index.html`); it answers every `/api/` call itself and has no fall-back to a real
   server. See `apps/web/README.md`.
 - Not covered: the screen in a browser against a real API with a real session; the confirmations of slice 7.
+
+Slice 7 (2026-12-28; tests and documentation only, emulator only; no product code, route, migration or screen
+changes, and execution stays disabled in every build):
+
+- The trace from every obligation of "Acceptance and relationship to prior decisions" and of the mandatory negative
+  tests to the test that holds it is [`docs/en/m4a-acceptance.md`](../en/m4a-acceptance.md), with the gaps named there.
+- Added: `packages/steps/src/emulator/receiver-clock.test.ts`, the slice's obligation as a matrix (create and remove;
+  start and end of the window, end of the approval, expiry of the evidence; the receiver's clock ahead and behind;
+  admission recorded with its place in the receiver order before the effect and the answer);
+  `apps/api/src/m4a/m4a-acceptance.test.ts`, the same failure scenarios through the product's executor and stores, on
+  memory and on PostgreSQL with two stores on two connections and two processes, counting the receiver's changes; and
+  `apps/api/src/m4a/m4a-acceptance-http.test.ts`, apply and rollback, revocation, a lost send with its evidence and
+  resolution, and a refusal on the receiver's clock through the registered routes with a signed-in owner (PostgreSQL
+  only; the commands are carried out by the test composition, as in `m4a-commands-pg.test.ts`).
+- Nine mutations of the built code (clock bound, receiver clock, admission record, revocation order, ledger replay,
+  takeover path, live lease, lost run as work, partial rollback) are each killed by the new memory tests; the
+  PostgreSQL and HTTP cases were not run under mutation.
+- No product defect was found.
+- Not covered: everything on a disposable host; a connection cut while PostgreSQL answers a `COMMIT`; a restore of the
+  control plane's database; the two preconditions of composing an execution in the product (above, slice 4b.2), which
+  local recomposition in a test does not prove; and the working confirmations in the console, which slice 6 assigned
+  here and which this slice does not build.
 
 Reused rather than rebuilt: `planRun` (creation and `queue` are separate steps there), the PostgreSQL run store with
 its lock, fence and events, and strict audit inside a caller's transaction. No new scheduler, queue or general policy
