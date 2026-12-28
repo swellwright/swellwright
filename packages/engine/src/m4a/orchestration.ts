@@ -72,6 +72,7 @@ import {
 } from '../store.js';
 import {
   m4aAssertId,
+  m4aAssertPartialBasis,
   m4aClientRequest,
   m4aDispatchDigest,
   m4aDecisionReplay,
@@ -455,6 +456,12 @@ export interface M4aSettleInput {
    * fence (a takeover) it is not needed: the new holder reads the result the winner recorded and settles on that.
    */
   readonly sendToken?: string | null;
+  /**
+   * Internal to the settlement (no API field, no column): the look the open postconditions of a `rollback_partial` were
+   * read from. Required for that outcome and refused for any other; under the slot lock it must be the newest current
+   * look of the attempt, and `unverified` exactly what it leaves open (`m4aPartialUnverified`), or nothing is written.
+   */
+  readonly basisObservationId?: string;
 }
 
 export interface M4aSettleWrite {
@@ -1499,6 +1506,18 @@ export async function m4aSettle(u: M4aRunUnit, given: M4aSettleInput): Promise<M
     }
     // Checked before any write: a step that cannot fail now refuses the whole settlement.
     transitionStep(failedStep.state, 'fail');
+  }
+  if (outcome.outcome === 'rollback_partial') {
+    await m4aAssertPartialBasis(
+      u,
+      request,
+      attempt,
+      input.basisObservationId,
+      outcome.unverified,
+      now,
+    );
+  } else if (input.basisObservationId !== undefined) {
+    invalid('Only a partial rollback names the look its open postconditions were read from.');
   }
   const write = await recordOutcome(u, outcome);
   if (failedStep !== null && failedCode !== null) {

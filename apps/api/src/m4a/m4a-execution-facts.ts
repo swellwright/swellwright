@@ -77,6 +77,11 @@ export interface M4aExecutionFacts {
   readInstalled(claim: Claim, runId: string): Promise<M4aInstalledFacts | null>;
   /** The installation as the control plane holds it now, read again (a look checks it after the receiver answered). */
   installation(): Promise<M4aInstallation>;
+  /**
+   * Proves that `claim` is the live hold of its run now: one fresh read under it, which throws `FenceLostError` when the
+   * lease ran out or another holder took the run (a send checks it immediately before the receiver is asked).
+   */
+  holds(claim: Claim): Promise<void>;
 }
 
 /** The facts of the reserved attempt, the installation and the stored plan of the run, from one read. */
@@ -288,6 +293,11 @@ export function m4aExecutionFacts(deps: M4aExecutionFactsDeps): M4aExecutionFact
     },
     async installation() {
       return structuredClone(await deps.installation.current());
+    },
+    async holds(given) {
+      await deps.store.readExecution({
+        claim: { runId: given.runId, workerId: given.workerId, fence: given.fence },
+      });
     },
   };
 }

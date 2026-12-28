@@ -20,21 +20,27 @@
 //     a lost hold (`FenceLostError`) is never a reason to write `lost`;
 //   - write after a stop: the worker's stop and the loss of the call's fence abort one signal, and once it is aborted
 //     the call makes no new store call and asks the receiver nothing (no hand-back, no requeue, no clean-up): the run is
-//     left to its lease and the next holder goes on from the store.
+//     left to its lease and the next holder goes on from the store. Every store call, the send's and the look's included,
+//     goes through the worker's tracked call, so none starts once the worker is halted. The one write that may follow a
+//     stop is the record of an answer the receiver already gave, before the halt and under the live fence;
+//   - leave a verified-to-be-unverifiable run running: after a stored terminal answer, an installation whose identity
+//     left the binding's, or a send older than the window of evidence that still gets no proof, is settled `lost` with
+//     its guard held.
 //
-// One emulator receiver authority per installation: a composition binds its receiver to the database it is over, and a
-// second composition over the same database with another receiver is disabled (`null`). The disabled build composes no
-// executor at all, so a worker of a disabled build never asks for M4a work. Uniqueness across processes is not
-// established here: no product configuration composes an execution yet (ADR 0057, Delivery, slice 4b.2).
+// One live composition per process: a second `createM4aExecution` is disabled (`null`) until the first is closed and
+// none of its calls is left on its way, whatever it is given. The disabled build composes none, so a worker of a disabled build never asks for M4a work.
+// Singleness across processes is not established here, and is a precondition of ever composing an execution in the
+// product, which no configuration does (ADR 0057, Delivery, slice 4b.2).
 //
 // Only the allowlist of `m4a-trusted-sources.test.ts` may name the composition.
 
-import type { M4aPlan } from '@swellwright/contracts';
+import { M4A_EVIDENCE_MAX_AGE_SECONDS, type M4aPlan } from '@swellwright/contracts';
 import {
   FenceLostError,
   M4A_LOST_WAITING,
   M4aCommitUnknownError,
   StoreError,
+  m4aPartialUnverified,
   type Claim,
   type JsonValue,
   type M4aExecutionPort,
@@ -83,11 +89,6 @@ export type M4aExecutionRuns = Pick<
 export interface M4aExecutionDeps {
   /** The closed receiver port of the build (`m4aReceiverFor`): the disabled one composes nothing. */
   readonly receiver: M4aReceiverPort;
-  /**
-   * The database the store and the run store are over (the `Database`, or the `MemoryEngineDatabase`): the scope of the
-   * one receiver authority of its installation.
-   */
-  readonly database: object;
   readonly store: M4aExecutionStore;
   readonly runs: M4aExecutionRuns;
   /** The installation of the lab target as the control plane holds it now. */
@@ -165,26 +166,32 @@ export function m4aExecutionPorts(
   });
 }
 
-/** The receiver each database's executions were composed with: one emulator authority per installation. */
-const AUTHORITIES = new WeakMap<object, M4aReceiverPort>();
+/** A live composition of the executor: its port, until it is closed. */
+export interface M4aExecution extends M4aExecutionPort {
+  /**
+   * Ends the composition: it claims nothing more. A call on its way is not stopped (the worker's stop does that); the
+   * returned promise settles once none is left, and only then may another composition of the process be made.
+   */
+  close(): Promise<void>;
+}
+
+/** The one live composition of the process, or null: there is one lab installation. */
+let live: object | null = null;
 
 /**
  * The one composition of the M4a executor (see the head of this file). `null` when execution stays disabled: the build
- * is disabled (its receiver is the disabled one), or another receiver was composed over this database already.
+ * is disabled (its receiver is the disabled one), or a composition of this process is live, whatever it was given.
  */
-export function createM4aExecution(deps: M4aExecutionDeps): M4aExecutionPort | null {
+export function createM4aExecution(deps: M4aExecutionDeps): M4aExecution | null {
   // Read once, here: the caller's object of dependencies is not consulted again.
-  const { receiver, database, store, runs, installation, evidence, clock } = deps;
+  const { receiver, store, runs, installation, evidence, clock } = deps;
   const renewIntervalMs = deps.renewIntervalMs;
   const heartbeat = deps.heartbeat ?? true;
-  if (receiver.mode !== 'emulator') {
+  if (receiver.mode !== 'emulator' || live !== null) {
     return null;
   }
-  const bound = AUTHORITIES.get(database);
-  if (bound !== undefined && bound !== receiver) {
-    return null;
-  }
-  AUTHORITIES.set(database, receiver);
+  const self = {};
+  live = self;
   const ports = m4aExecutionPorts(store, runs);
   const adapters = createM4aAdapters({
     receiver,
@@ -194,7 +201,48 @@ export function createM4aExecution(deps: M4aExecutionDeps): M4aExecutionPort | n
     reads: ports.reads,
     clock,
   });
-  return createM4aExecutor({ ...ports.executor, adapters, clock, renewIntervalMs, heartbeat });
+  const executor = createM4aExecutor({
+    ...ports.executor,
+    adapters,
+    clock,
+    renewIntervalMs,
+    heartbeat,
+  });
+  let open = true;
+  let active = 0;
+  const idle: (() => void)[] = [];
+  // The process's one composition is given up only once it is closed AND none of its calls is on its way.
+  const release = (): void => {
+    if (open || active > 0) {
+      return;
+    }
+    if (live === self) {
+      live = null;
+    }
+    for (const done of idle.splice(0)) {
+      done();
+    }
+  };
+  return Object.freeze({
+    async tryRunM4a(worker: M4aWorkerClaim, life: WorkerExecutionScope) {
+      if (!open) {
+        return null;
+      }
+      active += 1;
+      try {
+        return await executor.tryRunM4a(worker, life);
+      } finally {
+        active -= 1;
+        release();
+      }
+    },
+    close(): Promise<void> {
+      open = false;
+      const drained = new Promise<void>((resolve) => idle.push(resolve));
+      release();
+      return drained;
+    },
+  });
 }
 
 /** Why a call let go of its run without settling it: the run is left to its lease, and the next holder goes on. */
@@ -213,6 +261,12 @@ export type M4aLetGo = (typeof M4A_LET_GO)[number];
 
 /** How often a call writes the same settlement again after an unknown acknowledgement (an identical replay). */
 export const M4A_SETTLE_RETRIES = 2;
+
+/**
+ * How long after the claim of the send, on the store's clock, a run may still be left for a new look: past it an attempt
+ * that gets no proof in a call is `lost` (the window of evidence of the contract).
+ */
+const EVIDENCE_WINDOW_MS = M4A_EVIDENCE_MAX_AGE_SECONDS * 1000;
 
 /** How often a call waits (2 ms each) for the trusted clock to pass the claim of the send before its look. */
 const M4A_CLOCK_WAITS = 5;
@@ -277,6 +331,9 @@ const commitUnknown = (error: unknown): boolean =>
 const SEND_KEY = { apply: M4A_STEP_KEYS.create, rollback: M4A_STEP_KEYS.remove } as const;
 const PURPOSE = { apply: 'verify_apply', rollback: 'verify_rollback' } as const;
 
+/** What a look of a call answers. */
+type M4aVerification = Awaited<ReturnType<M4aAdapters['verifyAndRecord']>>;
+
 /** The places of the send step and of the verification in the stored plan of the run. */
 interface Places {
   readonly send: number;
@@ -338,6 +395,9 @@ class M4aCall {
     }
     return this.life.call(work);
   }
+
+  /** The worker's tracked call alone (refused once it is halted): for the send's and the look's own store calls. */
+  private readonly track = <T>(work: () => Promise<T>): Promise<T> => this.life.call(work);
 
   private read(): Promise<M4aExecutionRead> {
     return this.call(() => this.deps.orchestration.readExecution({ claim: this.claim }));
@@ -489,7 +549,7 @@ class M4aCall {
       }
       let output: M4aDispatchStepOutput;
       try {
-        output = await scope.dispatch({ signal: this.signal });
+        output = await scope.dispatch({ signal: this.signal, call: this.track });
       } catch (error) {
         if (this.stopped()) {
           throw new Stopped();
@@ -529,16 +589,16 @@ class M4aCall {
   private async abandonInterrupted(read: M4aExecutionRead, places: Places): Promise<RunOutcome> {
     const scope = this.scope(read);
     try {
-      let closed: Awaited<ReturnType<M4aSendScope['abandon']>>;
+      let closed: Awaited<ReturnType<M4aSendScope['abandon']>> | null = null;
       try {
         closed = await this.call(() => scope.abandon());
       } catch (error) {
         if (error instanceof FenceLostError || error instanceof Stopped) {
           throw error;
         }
-        throw new LetGo('send_unknown');
       }
-      if (closed.kind !== 'abandoned') {
+      if (closed?.kind !== 'abandoned') {
+        // Refused or unknown: only what the store holds says whether the attempt is closed (read back by its ID).
         const again = await this.read();
         if (again.attempt?.dispatch?.kind !== 'abandoned') {
           throw new LetGo('send_unknown');
@@ -663,7 +723,12 @@ class M4aCall {
     }
   }
 
-  /** A new look, made by this call, and the outcome it shows; a look that failed settles nothing positive. */
+  /**
+   * A new look, made by this call, and the outcome it shows. Without a recorded look of this call nothing positive is
+   * settled: an installation whose identity left the binding's can never be verified, so the attempt is `lost` (guard
+   * held); any other failure leaves the run for a new look, until the send is older than the window of evidence on the
+   * store's clock, when an attempt that still got no proof in this call is `lost` as well. The look is always tried first.
+   */
   private async verify(
     scope: M4aSendScope,
     read: M4aExecutionRead,
@@ -672,6 +737,10 @@ class M4aCall {
   ): Promise<RunOutcome> {
     const direction = read.request.direction;
     const attemptId = read.request.attemptId;
+    const dispatch = read.attempt?.dispatch;
+    if (dispatch?.kind !== 'claimed') {
+      throw new LetGo('state_unexpected');
+    }
     let steps = await this.steps();
     if (steps[places.verify]?.state === 'pending') {
       await this.call(() =>
@@ -679,45 +748,69 @@ class M4aCall {
       );
       steps = await this.steps();
     }
-    // Evidence is asked strictly after the claim of the send on the control plane's clock: a look in the same
-    // millisecond could have been made before it, so it would settle nothing. Waited for briefly, then let go.
-    const dispatch = read.attempt?.dispatch;
-    if (dispatch?.kind !== 'claimed' || !(await this.clockPast(dispatch.at))) {
-      throw new LetGo('verification_unavailable');
+    const look = await this.look(attemptId, PURPOSE[direction], dispatch.at);
+    if (look?.kind === 'recorded') {
+      const seen = look.observation;
+      if (steps[places.verify]?.state === 'running') {
+        await this.checkpoint(places.verify, { observationId: seen.observationId });
+      } else if (steps[places.verify]?.state !== 'succeeded') {
+        throw new LetGo('state_unexpected');
+      }
+      const { outcome, basis } = outcomeOf(attemptId, direction, answer, seen);
+      try {
+        return await this.settle(scope, outcome, undefined, basis);
+      } catch (error) {
+        // A positive settlement the store refused on this look (a newer look, or one no longer current) is no proof:
+        // the run is left for a new look, or `lost` past the window, as when the look failed.
+        if (
+          !(error instanceof LetGo) ||
+          error.reason !== 'settlement_refused' ||
+          outcome.outcome === 'lost'
+        ) {
+          throw error;
+        }
+      }
+    } else if (look?.kind === 'not_current' && look.cause === 'identity') {
+      return this.settle(scope, lostOf(attemptId, 'effect'));
     }
-    let look: Awaited<ReturnType<M4aAdapters['verifyAndRecord']>>;
+    const now = (await this.read()).now;
+    if (now - dispatch.at > EVIDENCE_WINDOW_MS) {
+      return this.settle(scope, lostOf(attemptId, 'effect'));
+    }
+    throw new LetGo('verification_unavailable');
+  }
+
+  /**
+   * The look of this call, or null when it failed or could not be asked: evidence is asked strictly after the claim of
+   * the send on the control plane's clock (a look in the same millisecond could have been made before it, so it is waited
+   * for briefly). Its store calls go through the worker's tracked call, and it stops with the call.
+   */
+  private async look(
+    attemptId: string,
+    purpose: (typeof PURPOSE)[keyof typeof PURPOSE],
+    claimedAt: number,
+  ): Promise<M4aVerification | null> {
+    if (!(await this.clockPast(claimedAt))) {
+      return null;
+    }
+    let look: M4aVerification;
     try {
-      look = await this.call(() =>
-        this.deps.adapters.verifyAndRecord(
-          this.claim,
-          { attemptId, purpose: PURPOSE[direction] },
-          { signal: this.signal },
-        ),
+      look = await this.deps.adapters.verifyAndRecord(
+        this.claim,
+        { attemptId, purpose },
+        { signal: this.signal, call: this.track },
       );
     } catch (error) {
-      if (error instanceof FenceLostError || error instanceof Stopped) {
-        throw error;
+      if (error instanceof FenceLostError || this.stopped()) {
+        throw this.stopped() && !(error instanceof FenceLostError) ? new Stopped() : error;
       }
-      if (this.stopped()) {
-        throw new Stopped();
-      }
-      throw new LetGo('verification_unavailable');
+      return null;
     }
     if (this.stopped()) {
       // A look that was written before the stop stays a look; nothing is settled on it by this call.
       throw new Stopped();
     }
-    if (look.kind !== 'recorded') {
-      // No look of this call: nothing positive is settled on an older one, and nothing is replaced by `lost`.
-      throw new LetGo('verification_unavailable');
-    }
-    const seen = look.observation;
-    if (steps[places.verify]?.state === 'running') {
-      await this.checkpoint(places.verify, { observationId: seen.observationId });
-    } else if (steps[places.verify]?.state !== 'succeeded') {
-      throw new LetGo('state_unexpected');
-    }
-    return this.settle(scope, outcomeOf(attemptId, direction, answer, seen));
+    return look;
   }
 
   /** The attempt closed without a send: failed, and cancelled when a person asked for it. */
@@ -754,10 +847,12 @@ class M4aCall {
     scope: M4aSendScope,
     outcome: NewM4aOutcome,
     failedStep?: M4aScopeSettleInput['failedStep'],
+    basisObservationId?: string,
   ): Promise<RunOutcome> {
     const input: M4aScopeSettleInput = {
       outcome,
       ...(failedStep === undefined ? {} : { failedStep }),
+      ...(basisObservationId === undefined ? {} : { basisObservationId }),
     };
     for (let turn = 0; ; turn += 1) {
       let written: M4aSettleWrite;
@@ -803,87 +898,75 @@ function storedAnswer(value: JsonValue): M4aDispatchResult | null {
   return parsed.success ? parsed.data : null;
 }
 
-function lost(attemptId: string, result: M4aAttemptResult): NewM4aOutcome {
-  return {
-    attemptId,
-    outcome: 'lost',
-    failure: null,
-    uncertainty: result.kind === 'unknown' ? result.uncertainty : 'admission',
-    unverified: [],
-    verifiedByObservationId: null,
-    terminal: null,
-    confirmation: null,
-  };
-}
+/** A lost attempt: what is uncertain, and nothing else; its guard stays held. */
+const lostOf = (
+  attemptId: string,
+  uncertainty: NonNullable<NewM4aOutcome['uncertainty']>,
+): NewM4aOutcome => ({
+  attemptId,
+  outcome: 'lost',
+  failure: null,
+  uncertainty,
+  unverified: [],
+  verifiedByObservationId: null,
+  terminal: null,
+  confirmation: null,
+});
+
+const lost = (attemptId: string, result: M4aAttemptResult): NewM4aOutcome =>
+  lostOf(attemptId, result.kind === 'unknown' ? result.uncertainty : 'admission');
 
 /**
  * What a fresh look shows after a terminal answer (ADR 0057, "Results and recovery"): a create is `succeeded` when the
  * slot holds its marker with no late writer; a remove is `rolled_back` when the slot is empty and nothing else changed,
- * `rollback_partial` (with exactly what stays open) when its writer is proven to have ended and a postcondition is open,
- * and `lost` when the end of the writer is not proven. Anything else is `lost`, with the guard held.
+ * `rollback_partial` when its writer is proven to have ended and a postcondition is open (exactly what
+ * `m4aPartialUnverified` says of this look, which the settlement names as its basis), and `lost` when the end of the
+ * writer is not proven. Anything else is `lost`, with the guard held.
  */
 function outcomeOf(
   attemptId: string,
   direction: M4aPlan['direction'],
   answer: M4aDispatchResult,
   seen: M4aObservationRecord,
-): NewM4aOutcome {
+): { readonly outcome: NewM4aOutcome; readonly basis?: string } {
   const terminal = answer as unknown as NonNullable<NewM4aOutcome['terminal']>;
   const writerEnded = seen.noLateWriter === 'proven' && seen.ledger === 'consistent';
-  const base = {
+  const verified = (outcome: 'succeeded' | 'rolled_back'): NewM4aOutcome => ({
     attemptId,
+    outcome,
     failure: null,
     uncertainty: null,
     unverified: [],
+    verifiedByObservationId: seen.observationId,
+    terminal,
     confirmation: null,
-  } as const;
+  });
   if (direction === 'apply') {
-    if (writerEnded && seen.slot === 'present_owned' && seen.ownerAttemptId === attemptId) {
-      return {
-        ...base,
-        outcome: 'succeeded',
-        verifiedByObservationId: seen.observationId,
-        terminal,
-      };
-    }
-    return { ...lostBase(attemptId), uncertainty: 'effect' };
+    return writerEnded && seen.slot === 'present_owned' && seen.ownerAttemptId === attemptId
+      ? { outcome: verified('succeeded') }
+      : { outcome: lostOf(attemptId, 'effect') };
   }
   if (!writerEnded) {
-    return { ...lostBase(attemptId), uncertainty: 'writer_termination' };
+    return { outcome: lostOf(attemptId, 'writer_termination') };
   }
-  if (seen.slot === 'absent' && seen.unrelatedEntries === 'unchanged') {
-    return {
-      ...base,
-      outcome: 'rolled_back',
-      verifiedByObservationId: seen.observationId,
-      terminal,
-    };
+  const unverified = m4aPartialUnverified(seen);
+  if (unverified.length === 0) {
+    return { outcome: verified('rolled_back') };
   }
-  const slotOpen = seen.slot !== 'absent';
   return {
-    ...base,
-    outcome: 'rollback_partial',
-    unverified: [
-      ...(slotOpen ? (['slot_absent'] as const) : []),
-      ...(seen.unrelatedEntries === 'unchanged' ? [] : (['unrelated_entries_unchanged'] as const)),
-      // A slot that is not shown empty keeps its guard.
-      ...(slotOpen ? (['guard_retained'] as const) : []),
-    ],
-    verifiedByObservationId: null,
-    terminal,
+    outcome: {
+      attemptId,
+      outcome: 'rollback_partial',
+      failure: null,
+      uncertainty: null,
+      unverified,
+      verifiedByObservationId: null,
+      terminal,
+      confirmation: null,
+    },
+    basis: seen.observationId,
   };
 }
-
-const lostBase = (attemptId: string): NewM4aOutcome => ({
-  attemptId,
-  outcome: 'lost',
-  failure: null,
-  uncertainty: 'effect',
-  unverified: [],
-  verifiedByObservationId: null,
-  terminal: null,
-  confirmation: null,
-});
 
 /** The worker's outcome of a settled run, from the state the store moved it to. */
 function outcomeOfRun(runId: string, written: M4aSettleWrite): RunOutcome {

@@ -14,6 +14,7 @@ import {
   MemoryEngineDatabase,
   MemoryM4aOrchestrationStore,
   MemoryRunStore,
+  StateConflictError,
   type M4aExecutionRecords,
   type M4aOrchestrationStore,
   type M4aRunPlanner,
@@ -38,6 +39,7 @@ import { createApiFixture, databaseUrl } from '../test-support.js';
 import type { M4aInstallation } from './m4a-execution-facts.js';
 import {
   createM4aExecution,
+  type M4aExecution,
   type M4aExecutionDeps,
   type M4aExecutionRuns,
   type M4aExecutionStore,
@@ -172,12 +174,13 @@ async function stand(backend: Backend) {
   const snapshot = { value: snapshotOf() };
   const evidence = { facts: () => Promise.resolve(structuredClone(snapshot.value)) };
   const planner = m4aRunPlanner(CONFIG, evidence);
+  // The installation as the control plane holds it: a test may change it between two reads.
+  const installed = { value: installationOf() };
   const installation = {
-    current: () => Promise.resolve(structuredClone(installationOf())),
+    current: () => Promise.resolve(structuredClone(installed.value)),
   };
   const owner = m4aSessionRow(OWNER_SESSION, OWNER);
   const requester = m4aSessionRow(REQUESTER_SESSION, REQUESTER);
-  let database: object;
   let store: M4aOrchestrationStore & M4aExecutionRecords;
   let runs: RunStore;
   let close: () => Promise<void>;
@@ -185,7 +188,6 @@ async function stand(backend: Backend) {
     const memory = new MemoryEngineDatabase({ clock });
     memory.sessions.set(OWNER_SESSION, owner);
     memory.sessions.set(REQUESTER_SESSION, requester);
-    database = memory;
     store = new MemoryM4aOrchestrationStore(memory, planner, { hooks });
     runs = new MemoryRunStore(memory);
     close = () => Promise.resolve();
@@ -194,12 +196,25 @@ async function stand(backend: Backend) {
     const product = isolated.database;
     await putSession(product, owner);
     await putSession(product, requester);
-    database = product;
     store = new StandOrchestration(product, planner, { hooks, clock });
     runs = new PrismaRunStore(product.client, { clock });
     close = () => isolated.drop();
   }
-  return { emulator, clock, database, store, runs, evidence, installation, snapshot, fault, close };
+  // Every composition a test makes, closed after it: there is one live composition per process.
+  const executions: M4aExecution[] = [];
+  return {
+    emulator,
+    clock,
+    store,
+    runs,
+    evidence,
+    installation,
+    installed,
+    snapshot,
+    fault,
+    executions,
+    close,
+  };
 }
 type Stand = Awaited<ReturnType<typeof stand>>;
 
@@ -270,12 +285,10 @@ function executionOf(
     readonly runs?: M4aExecutionRuns;
     readonly heartbeat?: boolean;
     readonly renewIntervalMs?: number;
-    readonly database?: object;
   } = {},
 ) {
   const deps: M4aExecutionDeps = {
     receiver,
-    database: options.database ?? t.database,
     store: options.store ?? t.store,
     runs: options.runs ?? t.runs,
     installation: t.installation,
@@ -284,7 +297,60 @@ function executionOf(
     renewIntervalMs: options.renewIntervalMs ?? LEASE / 3,
     heartbeat: options.heartbeat ?? false,
   };
-  return createM4aExecution(deps);
+  const execution = createM4aExecution(deps);
+  if (execution !== null) {
+    t.executions.push(execution);
+  }
+  return execution;
+}
+
+/** Waits for a barrier of a test, failing it when the barrier is never reached (instead of hanging the file). */
+async function bounded(barrier: Promise<void>, label: string): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      barrier,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Never reached: ${label}.`));
+        }, 10_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** A barrier a test opens once: `open` resolves `reached`. */
+function barrier(): { readonly reached: Promise<void>; readonly open: () => void } {
+  let open = (): void => undefined;
+  const reached = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { reached, open };
+}
+
+/**
+ * A worker's scope that can be halted as `stop` with a timeout halts it: from then on every call is refused before it
+ * starts, and `after` counts the store calls that were made anyway (none may be).
+ */
+function haltableLife(stop = new AbortController()) {
+  const state = { halted: false, refused: 0 };
+  const life: WorkerExecutionScope = {
+    signal: stop.signal,
+    call: (work) => {
+      if (state.halted) {
+        state.refused += 1;
+        return Promise.reject(new Error('The worker was halted: it writes nothing more.'));
+      }
+      return work();
+    },
+  };
+  const halt = (): void => {
+    stop.abort();
+    state.halted = true;
+  };
+  return { life, state, halt };
 }
 
 /** The worker's scope of one call: its stop, and its calls made as they come. */
@@ -342,6 +408,9 @@ function suite(backend: Backend, skip: string | false): void {
       try {
         await body(t);
       } finally {
+        for (const execution of t.executions) {
+          await execution.close();
+        }
         await t.close();
       }
     });
@@ -353,15 +422,56 @@ function suite(backend: Backend, skip: string | false): void {
     });
 
     its(
-      'binds one emulator receiver per database: another receiver over the same database is disabled',
-      (t) => {
+      'composes one live execution per process, whatever the second is given, until the first is closed',
+      async (t) => {
         const first = counted(t).receiver;
-        assert.ok(executionOf(t, first) !== null);
-        // The same receiver again: the same authority.
-        assert.ok(executionOf(t, first) !== null);
+        const live = executionOf(t, first);
+        assert.ok(live !== null);
+        // The same receiver, another receiver, other stores: all disabled while one is live.
+        assert.equal(executionOf(t, first), null);
         assert.equal(executionOf(t, counted(t).receiver), null);
-        // Another database is another installation.
-        assert.ok(executionOf(t, counted(t).receiver, { database: {} }) !== null);
+        assert.equal(executionOf(t, first, { store: storeOf(t), runs: runsOf(t) }), null);
+        await live.close();
+        // A closed composition claims nothing, and another may be made.
+        const { ids } = await approvedRun(t, 30);
+        assert.equal(await live.tryRunM4a(worker, lifeOf()), null);
+        assert.equal(await t.store.getAttempt(ids.attempt), null);
+        assert.ok(executionOf(t, counted(t).receiver) !== null);
+      },
+    );
+
+    its(
+      'keeps the one composition until none of its calls is on its way: a closing one is not replaced',
+      async (t) => {
+        const inside = barrier();
+        const held = barrier();
+        const inner = counted(t);
+        const receiver: M4aReceiverPort = {
+          ...inner.receiver,
+          dispatchCreate: async (request) => {
+            inside.open();
+            await held.reached;
+            return inner.receiver.dispatchCreate(request);
+          },
+        };
+        const live = executionOf(t, receiver);
+        assert.ok(live !== null);
+        const { ids } = await approvedRun(t, 31);
+        const call = live.tryRunM4a(worker, lifeOf());
+        await bounded(inside.reached, 'the receiver');
+        let closed = false;
+        const closing = live.close().then(() => {
+          closed = true;
+        });
+        // Its call is still asking the receiver: no other composition, and the close has not settled.
+        assert.equal(executionOf(t, counted(t).receiver), null);
+        await Promise.resolve();
+        assert.equal(closed, false);
+        held.open();
+        assert.deepEqual(await call, { kind: 'succeeded', runId: ids.run });
+        await closing;
+        assert.equal(closed, true);
+        assert.ok(executionOf(t, counted(t).receiver) !== null);
       },
     );
   });
@@ -496,10 +606,16 @@ function suite(backend: Backend, skip: string | false): void {
     its(
       'lets go of its run when its fence is lost: no look and no settlement after the refused renewal',
       async (t) => {
-        const renewals = { refused: 0 };
+        // Renewals pass until the receiver is asked; from then on the hold is lost, and the receiver answers only once a
+        // renewal was refused. No timing decides the order: a slow store renews as often as it likes before the send.
+        const lose = { now: false };
+        const refused = barrier();
         const runs = runsOf(t, {
-          renewLease: (claim) => {
-            renewals.refused += 1;
+          renewLease: (claim, input) => {
+            if (!lose.now) {
+              return t.runs.renewLease(claim, input);
+            }
+            refused.open();
             return Promise.reject(new FenceLostError(claim.runId, 'The hold is another worker’s.'));
           },
         });
@@ -507,13 +623,9 @@ function suite(backend: Backend, skip: string | false): void {
         const receiver: M4aReceiverPort = {
           ...inner.receiver,
           dispatchCreate: async (request) => {
+            lose.now = true;
             const answer = await inner.receiver.dispatchCreate(request);
-            // The answer comes back after the heartbeat learnt that the hold is lost.
-            for (let turn = 0; renewals.refused === 0; turn += 1) {
-              assert.ok(turn < 500, 'the heartbeat renews');
-              await new Promise((resolve) => setTimeout(resolve, 2));
-            }
-            await new Promise((resolve) => setTimeout(resolve, 5));
+            await bounded(refused.reached, 'a renewal after the send');
             return answer;
           },
         };
@@ -788,16 +900,29 @@ function suite(backend: Backend, skip: string | false): void {
           at: new Date(t.clock()).toISOString(),
         });
         assert.equal(claimed.kind, 'claimed');
-        // A checkpoint that says the receiver made the marker, with no send result behind it.
+        // Checkpoints that say the receiver made the marker and a look saw it, with no send result behind them.
         await t.runs.checkpointStep(claim, 0, {
           now: t.clock(),
           output: { attemptId: ids.attempt, dispatch: 'sent', senderRefusal: null, answer: null },
           undo: [],
         });
+        await t.runs.beginStep(claim, 1, { now: t.clock() });
+        await t.runs.checkpointStep(claim, 1, {
+          now: t.clock(),
+          output: { observationId: m4aIds(17).decisionKey },
+          undo: [],
+        });
+        assert.deepEqual(
+          (await t.runs.getSteps(ids.run)).map((step) => step.state),
+          ['succeeded', 'succeeded'],
+        );
         t.emulator.clock.advance(LEASE + SEC);
         const outcome = await port.tryRunM4a(worker, lifeOf());
         assert.equal(outcome?.kind, 'awaiting_input');
-        assert.equal((await t.store.getAttempt(ids.attempt))?.outcome?.outcome, 'lost');
+        const attempt = await t.store.getAttempt(ids.attempt);
+        assert.equal(attempt?.outcome?.outcome, 'lost');
+        assert.equal(attempt.outcome.guard, 'retained');
+        assert.equal(attempt.sendResult, null);
         assert.deepEqual(asked, { creates: 0, removes: 0, observes: 0 });
       },
     );
@@ -828,6 +953,439 @@ function suite(backend: Backend, skip: string | false): void {
       },
     );
   });
+
+  describe(`the last line before the receiver (${backend})`, { skip }, () => {
+    its(
+      'asks the receiver nothing on a claim whose acknowledgement came after its lease ran out, and records nothing',
+      async (t) => {
+        const { asked, receiver } = counted(t);
+        const store = storeOf(t, {
+          claimDispatch: async (request) => {
+            const answer = await t.store.claimDispatch(request);
+            // The claim committed; its acknowledgement comes back only after the lease of the call ran out.
+            t.emulator.clock.advance(LEASE + SEC);
+            return answer;
+          },
+        });
+        const port = executionOf(t, receiver, { store });
+        assert.ok(port !== null);
+        const { ids } = await approvedRun(t, 32);
+        assert.deepEqual(await port.tryRunM4a(worker, lifeOf()), {
+          kind: 'lost',
+          runId: ids.run,
+          reason: 'hold_lost',
+        });
+        assert.deepEqual(asked, { creates: 0, removes: 0, observes: 0 });
+        const claimed = await t.store.getAttempt(ids.attempt);
+        assert.equal(claimed?.dispatch?.kind, 'claimed');
+        assert.equal(claimed.sendResult, null);
+        // The next holder sends nothing again and settles lost, with the guard held.
+        const outcome = await port.tryRunM4a({ ...worker, workerId: 'm4a-exec-b' }, lifeOf());
+        assert.equal(outcome?.kind, 'awaiting_input');
+        const attempt = await t.store.getAttempt(ids.attempt);
+        assert.equal(attempt?.outcome?.outcome, 'lost');
+        assert.equal(attempt.outcome.guard, 'retained');
+        assert.equal(attempt.sendResult, null);
+        assert.deepEqual(asked, { creates: 0, removes: 0, observes: 0 });
+        assert.equal(t.emulator.mutations().total, 0);
+      },
+    );
+
+    for (const at of ['send', 'look'] as const) {
+      its(
+        `records nothing once its worker is halted while the receiver answers its ${at}: no store call after the halt`,
+        async (t) => {
+          const { life, state, halt } = haltableLife();
+          const late: string[] = [];
+          const inner = counted(t);
+          const receiver: M4aReceiverPort = {
+            ...inner.receiver,
+            dispatchCreate: async (request) => {
+              const answer = await inner.receiver.dispatchCreate(request);
+              if (at === 'send') {
+                halt();
+              }
+              return answer;
+            },
+            observe: async (request) => {
+              const answer = await inner.receiver.observe(request);
+              halt();
+              return answer;
+            },
+          };
+          const port = executionOf(t, receiver, {
+            store: spied(storeOf(t), state, late),
+            runs: spied(runsOf(t), state, late),
+          });
+          assert.ok(port !== null);
+          const { ids } = await approvedRun(t, at === 'send' ? 33 : 34);
+          assert.deepEqual(await port.tryRunM4a(worker, life), { kind: 'stopped', runId: ids.run });
+          // Every call after the halt was refused at the worker's barrier; none reached a store.
+          assert.deepEqual(late, []);
+          assert.ok(state.refused > 0);
+          const attempt = await t.store.getAttempt(ids.attempt);
+          assert.equal(attempt?.outcome, null);
+          assert.deepEqual(await t.store.listObservations(ids.run), []);
+          if (at === 'send') {
+            // The receiver answered, but the answer came after the halt: it is not recorded.
+            assert.equal(attempt.sendResult, null);
+            assert.deepEqual(inner.asked, { creates: 1, removes: 0, observes: 0 });
+          } else {
+            assert.notEqual(attempt.sendResult, null);
+            assert.deepEqual(inner.asked, { creates: 1, removes: 0, observes: 1 });
+          }
+        },
+      );
+    }
+  });
+
+  describe(`the verification after a terminal answer (${backend})`, { skip }, () => {
+    /** A receiver whose create answers and then lets the test change the world; its looks may fail or change it too. */
+    function changing(
+      t: Stand,
+      after: {
+        readonly send?: () => void;
+        readonly look?: () => void;
+        readonly fail?: () => boolean;
+      },
+    ) {
+      const inner = counted(t);
+      const receiver: M4aReceiverPort = {
+        ...inner.receiver,
+        dispatchCreate: async (request) => {
+          const answer = await inner.receiver.dispatchCreate(request);
+          after.send?.();
+          return answer;
+        },
+        observe: async (request) => {
+          if (after.fail?.() === true) {
+            inner.asked.observes += 1;
+            throw new Error('the receiver did not answer');
+          }
+          const answer = await inner.receiver.observe(request);
+          after.look?.();
+          return answer;
+        },
+      };
+      return { asked: inner.asked, receiver };
+    }
+
+    const otherEpoch = (t: Stand): void => {
+      t.installed.value = { ...installationOf(), targetEpoch: D.targetEpoch + 1 };
+    };
+
+    async function assertLostHeld(t: Stand, runId: string, attemptId: string): Promise<void> {
+      const attempt = await t.store.getAttempt(attemptId);
+      assert.equal(attempt?.outcome?.outcome, 'lost');
+      assert.equal(attempt.outcome.uncertainty, 'effect');
+      assert.equal(attempt.outcome.guard, 'retained');
+      assert.equal(await stateOf(t, runId), 'awaiting_input');
+    }
+
+    its(
+      'settles lost with the guard held when the installation left the binding before the look: nothing is asked',
+      async (t) => {
+        const { asked, receiver } = changing(t, {
+          send: () => {
+            otherEpoch(t);
+          },
+        });
+        const port = executionOf(t, receiver);
+        assert.ok(port !== null);
+        const { ids } = await approvedRun(t, 35);
+        assert.equal((await port.tryRunM4a(worker, lifeOf()))?.kind, 'awaiting_input');
+        await assertLostHeld(t, ids.run, ids.attempt);
+        assert.deepEqual(asked, { creates: 1, removes: 0, observes: 0 });
+        assert.deepEqual(await t.store.listObservations(ids.run), []);
+      },
+    );
+
+    its(
+      'settles lost with the guard held when the installation left the binding while the receiver looked',
+      async (t) => {
+        const { asked, receiver } = changing(t, {
+          look: () => {
+            otherEpoch(t);
+          },
+        });
+        const port = executionOf(t, receiver);
+        assert.ok(port !== null);
+        const { ids } = await approvedRun(t, 36);
+        assert.equal((await port.tryRunM4a(worker, lifeOf()))?.kind, 'awaiting_input');
+        await assertLostHeld(t, ids.run, ids.attempt);
+        assert.deepEqual(asked, { creates: 1, removes: 0, observes: 1 });
+        assert.deepEqual(await t.store.listObservations(ids.run), []);
+      },
+    );
+
+    its(
+      'leaves the run for a new look when only a revision moved while the receiver looked, inside the window',
+      async (t) => {
+        const { asked, receiver } = changing(t, {
+          look: () => {
+            t.installed.value = { ...installationOf(), accessRevision: D.accessRevision + 1 };
+          },
+        });
+        const port = executionOf(t, receiver);
+        assert.ok(port !== null);
+        const { ids } = await approvedRun(t, 37);
+        assert.deepEqual(await port.tryRunM4a(worker, lifeOf()), {
+          kind: 'lost',
+          runId: ids.run,
+          reason: 'verification_unavailable',
+        });
+        assert.equal((await t.store.getAttempt(ids.attempt))?.outcome, null);
+        assert.deepEqual(asked, { creates: 1, removes: 0, observes: 1 });
+        assert.deepEqual(await t.store.listObservations(ids.run), []);
+      },
+    );
+
+    its(
+      'looks again first, and settles lost with the guard held once the send is older than the window without proof',
+      async (t) => {
+        const { asked, receiver } = changing(t, { fail: () => true });
+        const port = executionOf(t, receiver);
+        assert.ok(port !== null);
+        const { ids } = await approvedRun(t, 38);
+        // Inside the window: the run is left for a new look.
+        assert.deepEqual(await port.tryRunM4a(worker, lifeOf()), {
+          kind: 'lost',
+          runId: ids.run,
+          reason: 'verification_unavailable',
+        });
+        assert.equal((await t.store.getAttempt(ids.attempt))?.outcome, null);
+        // Past it (the lease is longer than the window): the next holder looks first, gets no proof, and settles lost.
+        t.emulator.clock.advance(LEASE + SEC);
+        const outcome = await port.tryRunM4a({ ...worker, workerId: 'm4a-exec-b' }, lifeOf());
+        assert.equal(outcome?.kind, 'awaiting_input');
+        await assertLostHeld(t, ids.run, ids.attempt);
+        assert.deepEqual(asked, { creates: 1, removes: 0, observes: 2 });
+      },
+    );
+
+    its(
+      'takes a refused positive settlement as no proof: left inside the window, lost with the guard held past it',
+      async (t) => {
+        const { asked, receiver } = counted(t);
+        const refusals = { positive: 0 };
+        const store = storeOf(t, {
+          settle: (input) => {
+            if (input.outcome.outcome === 'succeeded') {
+              refusals.positive += 1;
+              return Promise.reject(new StateConflictError('The look is not the latest look.'));
+            }
+            return t.store.settle(input);
+          },
+        });
+        const port = executionOf(t, receiver, { store });
+        assert.ok(port !== null);
+        const { ids } = await approvedRun(t, 39);
+        assert.deepEqual(await port.tryRunM4a(worker, lifeOf()), {
+          kind: 'lost',
+          runId: ids.run,
+          reason: 'verification_unavailable',
+        });
+        assert.equal((await t.store.getAttempt(ids.attempt))?.outcome, null);
+        t.emulator.clock.advance(LEASE + SEC);
+        const outcome = await port.tryRunM4a({ ...worker, workerId: 'm4a-exec-b' }, lifeOf());
+        assert.equal(outcome?.kind, 'awaiting_input');
+        await assertLostHeld(t, ids.run, ids.attempt);
+        assert.equal(refusals.positive, 2);
+        assert.deepEqual(asked, { creates: 1, removes: 0, observes: 2 });
+        assert.equal((await t.store.listObservations(ids.run)).length, 2);
+      },
+    );
+  });
+
+  describe(`lost acknowledgements (${backend})`, { skip }, () => {
+    /** What a fault does to the call that meets it, and to the next holder after the lease (if the run is left). */
+    interface Case {
+      readonly label: string;
+      /** A fault of the store's commit, or of the run store's checkpoint of one step. */
+      readonly fault:
+        | { readonly operation: string; readonly phase: 'before' | 'after' }
+        | { readonly checkpoint: number; readonly phase: 'before' | 'after' };
+      readonly first: RunOutcome['kind'] | `lost:${string}`;
+      readonly second?: RunOutcome['kind'];
+      readonly asked: { readonly creates: number; readonly observes: number };
+      readonly outcome: string;
+      readonly guard: 'released' | 'retained';
+    }
+    const ok = { outcome: 'succeeded', guard: 'released' } as const;
+    const CASES: readonly Case[] = [
+      ...(['before', 'after'] as const).flatMap((phase): Case[] => [
+        {
+          label: `the record of the send, ${phase} its commit`,
+          fault: { operation: 'recordSendResult', phase },
+          first: 'succeeded',
+          asked: { creates: 1, observes: 1 },
+          ...ok,
+        },
+        {
+          label: `the record of the look, ${phase} its commit`,
+          fault: { operation: 'recordHeldObservation', phase },
+          first: phase === 'before' ? 'lost:verification_unavailable' : 'succeeded',
+          ...(phase === 'before' ? { second: 'succeeded' as const } : {}),
+          asked: { creates: 1, observes: phase === 'before' ? 2 : 1 },
+          ...ok,
+        },
+        {
+          label: `the settlement, ${phase} its commit`,
+          fault: { operation: 'settle', phase },
+          first: 'succeeded',
+          asked: { creates: 1, observes: 1 },
+          ...ok,
+        },
+        {
+          label: `the checkpoint of the send, ${phase} its commit`,
+          fault: { checkpoint: 0, phase },
+          first: phase === 'before' ? 'lost:checkpoint_unknown' : 'succeeded',
+          ...(phase === 'before' ? { second: 'succeeded' as const } : {}),
+          asked: { creates: 1, observes: 1 },
+          ...ok,
+        },
+        {
+          label: `the checkpoint of the look, ${phase} its commit`,
+          fault: { checkpoint: 1, phase },
+          first: phase === 'before' ? 'lost:checkpoint_unknown' : 'succeeded',
+          ...(phase === 'before' ? { second: 'succeeded' as const } : {}),
+          asked: { creates: 1, observes: phase === 'before' ? 2 : 1 },
+          ...ok,
+        },
+      ]),
+      {
+        label: 'the claim of the send, before its commit',
+        fault: { operation: 'claimDispatch', phase: 'before' },
+        first: 'lost:send_unknown',
+        // Never claimed: the next holder closes the attempt unsent.
+        second: 'failed',
+        asked: { creates: 0, observes: 0 },
+        outcome: 'failed',
+        guard: 'released',
+      },
+      {
+        label: 'the claim of the send, after its commit',
+        fault: { operation: 'claimDispatch', phase: 'after' },
+        first: 'lost:send_unknown',
+        // Claimed, never sent and no result: the next holder settles lost, and the guard stays held.
+        second: 'awaiting_input',
+        asked: { creates: 0, observes: 0 },
+        outcome: 'lost',
+        guard: 'retained',
+      },
+    ];
+
+    CASES.forEach((c, index) => {
+      its(`answers a lost acknowledgement of ${c.label}`, async (t) => {
+        const { asked, receiver } = counted(t);
+        const armed = { checkpoint: true };
+        const fault = c.fault;
+        const runs =
+          'checkpoint' in fault
+            ? runsOf(t, {
+                checkpointStep: async (claim, step, input) => {
+                  if (step !== fault.checkpoint || !armed.checkpoint) {
+                    return t.runs.checkpointStep(claim, step, input);
+                  }
+                  armed.checkpoint = false;
+                  if (fault.phase === 'after') {
+                    await t.runs.checkpointStep(claim, step, input);
+                  }
+                  throw new Error('the answer of the run store was lost');
+                },
+              })
+            : runsOf(t);
+        if ('operation' in fault) {
+          t.fault.operation = fault.operation;
+          t.fault.phase = fault.phase;
+        }
+        const port = executionOf(t, receiver, { runs });
+        assert.ok(port !== null);
+        const { ids } = await approvedRun(t, 60 + index);
+        const kindOf = (outcome: RunOutcome | null): string =>
+          outcome?.kind === 'lost' ? `lost:${outcome.reason}` : String(outcome?.kind);
+        assert.equal(kindOf(await port.tryRunM4a(worker, lifeOf())), c.first);
+        if (c.second !== undefined) {
+          t.emulator.clock.advance(LEASE + SEC);
+          const next = await port.tryRunM4a({ ...worker, workerId: 'm4a-exec-b' }, lifeOf());
+          assert.equal(next?.kind, c.second);
+        }
+        assert.deepEqual(asked, { ...c.asked, removes: 0 });
+        assert.equal(t.emulator.mutations().creates, c.asked.creates);
+        const attempt = await t.store.getAttempt(ids.attempt);
+        assert.equal(attempt?.outcome?.outcome, c.outcome);
+        assert.equal(attempt.outcome.guard, c.guard);
+      });
+    });
+
+    for (const phase of ['before', 'after'] as const) {
+      its(
+        `closes an interrupted send unsent when the abandonment lost its acknowledgement ${phase} its commit`,
+        async (t) => {
+          const { asked, receiver } = counted(t);
+          const port = executionOf(t, receiver);
+          assert.ok(port !== null);
+          const { ids } = await approvedRun(t, phase === 'before' ? 80 : 81);
+          // An earlier holder reserved and began the send step, then was gone before its claim.
+          const got = await t.store.claimNextM4a({ workerId: 'm4a-gone', leaseMs: LEASE });
+          assert.equal(got?.kind, 'claimed');
+          const claim = got.claimed.claim;
+          assert.equal(
+            (await t.runs.acquireLocks(claim, { now: t.clock(), ttlMs: LEASE })).ok,
+            true,
+          );
+          assert.equal(
+            (await t.store.reserveForExecution({ claim, actor: null })).kind,
+            'reserved',
+          );
+          await t.runs.beginStep(claim, 0, { now: t.clock() });
+          t.emulator.clock.advance(LEASE + SEC);
+          t.fault.operation = 'abandonDispatch';
+          t.fault.phase = phase;
+          const first = await port.tryRunM4a(worker, lifeOf());
+          if (phase === 'before') {
+            // Not closed, and never sent: the next holder closes it.
+            assert.deepEqual(first, { kind: 'lost', runId: ids.run, reason: 'send_unknown' });
+            assert.equal((await t.store.getAttempt(ids.attempt))?.dispatch, null);
+            t.emulator.clock.advance(LEASE + SEC);
+            assert.deepEqual(
+              await port.tryRunM4a({ ...worker, workerId: 'm4a-exec-b' }, lifeOf()),
+              {
+                kind: 'failed',
+                runId: ids.run,
+              },
+            );
+          } else {
+            // Read back by its ID: closed, and settled in the same call.
+            assert.deepEqual(first, { kind: 'failed', runId: ids.run });
+          }
+          const attempt = await t.store.getAttempt(ids.attempt);
+          assert.equal(attempt?.dispatch?.kind, 'abandoned');
+          assert.equal(attempt.outcome?.outcome, 'failed');
+          assert.deepEqual(asked, { creates: 0, removes: 0, observes: 0 });
+          assert.equal(t.emulator.mutations().total, 0);
+        },
+      );
+    }
+  });
+}
+
+/**
+ * The same port with every call counted in `late` when it reaches it after the worker was halted (none may: the
+ * worker's barrier refuses them before they start).
+ */
+function spied<T extends object>(port: T, state: { readonly halted: boolean }, late: string[]): T {
+  return Object.fromEntries(
+    Object.entries(port).map(([name, call]) => [
+      name,
+      (...args: unknown[]) => {
+        if (state.halted) {
+          late.push(name);
+        }
+        return (call as (...a: unknown[]) => unknown)(...args);
+      },
+    ]),
+  ) as T;
 }
 
 suite('memory', false);

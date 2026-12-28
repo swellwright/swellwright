@@ -88,6 +88,12 @@ export interface M4aSendScopeDeps {
 export interface M4aDispatchRun {
   /** Stops the call: once aborted, the scope claims nothing and asks the receiver nothing. */
   readonly signal?: AbortSignal;
+  /**
+   * The worker's tracked way of making a store call (`WorkerExecutionScope.call`): every store call of the step goes
+   * through it, so none starts once the worker is halted, and `stop` waits for the ones on their way. Without it the calls
+   * are made as they come (tests of the scope alone).
+   */
+  readonly call?: <T>(work: () => Promise<T>) => Promise<T>;
 }
 
 /** What a scope settles: the outcome and the failed step, never a claim or a send token. */
@@ -225,14 +231,34 @@ export function openM4aSendScope(
   // receiver nothing.
   let signal: AbortSignal | null = null;
   const stopped = (): boolean => !open || signal?.aborted === true;
-  // The receiver of the composition, behind the scope's own check at the very boundary: a stop that came after the
-  // claim committed makes zero receiver calls. The attempt it claimed stays claimed (unknown, then lost), never abandoned.
+  // The worker's tracked call, once the step runs: every store call of the scope goes through it.
+  let track: <T>(work: () => Promise<T>) => Promise<T> = (work) => work();
+  // Whether this scope asked the receiver to act: only then is there an answer to record.
+  let asked = false;
+  /**
+   * The scope's own check at the very boundary, immediately before the receiver: the call is not stopped, its hold is
+   * proved live by a fresh read under it (which throws `FenceLostError` once the lease ran out or another holder took the
+   * run: a claim whose acknowledgement came late is no hold), and it is still not stopped after that read. Otherwise the
+   * receiver is not asked. The attempt it claimed stays claimed (unknown, then lost), never abandoned for the stop. This
+   * check narrows the window; the receiver's own admission checks remain the last line.
+   */
+  const boundary = async <T>(send: () => Promise<T>): Promise<T> => {
+    if (stopped()) {
+      throw new StoppedError();
+    }
+    await track(() => facts.holds(held));
+    if (stopped()) {
+      throw new StoppedError();
+    }
+    asked = true;
+    return send();
+  };
   const guarded: M4aReceiverPort = Object.freeze({
     mode: receiver.mode,
     dispatchCreate: (request: Parameters<M4aReceiverPort['dispatchCreate']>[0]) =>
-      stopped() ? Promise.reject(new StoppedError()) : receiver.dispatchCreate(request),
+      boundary(() => receiver.dispatchCreate(request)),
     dispatchRemove: (request: Parameters<M4aReceiverPort['dispatchRemove']>[0]) =>
-      stopped() ? Promise.reject(new StoppedError()) : receiver.dispatchRemove(request),
+      boundary(() => receiver.dispatchRemove(request)),
     observe: () => Promise.reject(new Error('A send scope does not look at the slot.')),
   });
   // The store's token of the won claim, and the handle the step is given for it: both only here.
@@ -262,13 +288,17 @@ export function openM4aSendScope(
     if (token === null) {
       return { kind: 'not_owner' };
     }
-    const written = await records.recordSendResult({
-      runId: bound.runId,
-      attemptId: bound.attemptId,
-      fence: bound.fence,
-      sendToken: token,
-      answer: structuredClone(answer),
-    });
+    const sendToken = token;
+    // Through the worker's barrier: refused once it is halted. The store refuses it without the live fence.
+    const written = await track(() =>
+      records.recordSendResult({
+        runId: bound.runId,
+        attemptId: bound.attemptId,
+        fence: bound.fence,
+        sendToken,
+        answer: structuredClone(answer),
+      }),
+    );
     if (written.kind === 'recorded') {
       confirmed = written;
     }
@@ -281,7 +311,7 @@ export function openM4aSendScope(
       if (!open) {
         throw new ScopeClosedError();
       }
-      const read = await facts.readReserved(held, runId);
+      const read = await track(() => facts.readReserved(held, runId));
       reservedPlan = read === null ? null : structuredClone(read.plan);
       return read;
     },
@@ -293,7 +323,7 @@ export function openM4aSendScope(
       }
       phase = 'done';
       // Passed on as it came: a claim that throws may have committed, and nothing here makes it a refusal.
-      const answer = await records.claimDispatch(own(request));
+      const answer = await track(() => records.claimDispatch(own(request)));
       if (answer.kind === 'claimed') {
         if (!isOpen()) {
           // Closed while the claim was under way: the token is not kept and no send follows. The claim committed, so
@@ -316,12 +346,15 @@ export function openM4aSendScope(
         return { kind: 'not_owner' };
       }
       phase = 'done';
-      return records.abandonDispatch(own(request));
+      return track(() => records.abandonDispatch(own(request)));
     },
 
     async recordSendResult(request: M4aSendResultRequest): Promise<M4aSendResultWrite> {
+      // A receiver this scope never asked gave no answer: nothing is recorded, not even "no answer" (a stop or a hold
+      // that could not be proved refused the send, and the attempt stays claimed without a result).
       if (
         !open ||
+        !asked ||
         phase !== 'claimed' ||
         captured !== null ||
         reservedPlan === null ||
@@ -352,14 +385,17 @@ export function openM4aSendScope(
         throw new StateConflictError('A send scope runs its step once.');
       }
       ran = true;
-      // Taken once, at the call: only the signal comes from the caller.
+      // Taken once, at the call: only the signal and the worker's tracked call come from the caller.
       signal = run.signal ?? new AbortController().signal;
+      if (run.call !== undefined) {
+        track = run.call;
+      }
       if (stopped()) {
         // Stopped before it began: nothing is read, claimed or asked.
         throw new StoppedError();
       }
       // Which step, where and on what input: the stored plan of the run, in the direction of its request.
-      const installed = await facts.readInstalled(held, bound.runId);
+      const installed = await track(() => facts.readInstalled(held, bound.runId));
       if (installed === null) {
         throw notOurStep();
       }
@@ -427,6 +463,9 @@ export function openM4aSendScope(
       const settled: M4aSettleInput = {
         outcome: input.outcome,
         ...(input.failedStep === undefined ? {} : { failedStep: input.failedStep }),
+        ...(input.basisObservationId === undefined
+          ? {}
+          : { basisObservationId: input.basisObservationId }),
         claim: held,
         sendToken: token,
       };

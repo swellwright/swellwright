@@ -36,6 +36,7 @@ import {
   type M4aRunState,
   type RequestM4aRollbackRequest,
   type M4aStaleReason,
+  type M4aUnverified,
 } from '@swellwright/contracts';
 
 import { canonicalJson, sha256Hex, type JsonValue } from '../plan.js';
@@ -1468,6 +1469,56 @@ async function currentEvidenceProblem(
     return problem;
   }
   return (await u.newerObservation(observation, attempt.slot)) ? 'stale' : null;
+}
+
+/**
+ * What a look after a terminal remove leaves open (the one rule of the executor and of the settlement): the slot not shown
+ * empty (and so its guard kept), and unrelated entries not shown unchanged; in the order of `M4A_UNVERIFIED`. Empty when
+ * the look shows the rollback complete. Pure.
+ */
+export function m4aPartialUnverified(
+  seen: Pick<M4aObservationRecord, 'slot' | 'unrelatedEntries'>,
+): M4aUnverified[] {
+  const slotOpen = seen.slot !== 'absent';
+  const open: readonly M4aUnverified[] = [
+    ...(slotOpen ? (['slot_absent', 'guard_retained'] as const) : []),
+    ...(seen.unrelatedEntries === 'unchanged' ? [] : (['unrelated_entries_unchanged'] as const)),
+  ];
+  return M4A_UNVERIFIED.filter((item) => open.includes(item));
+}
+
+/**
+ * The settlement of a partial rollback names the look its open list was read from (`basisObservationId`, internal to the
+ * settlement). Under the locks of the run and its slot, before anything is written, that look must be the newest look of
+ * the attempt and current (no later look of the slot, fresh, made after the claim of the send, the writer ended), and
+ * the list must be exactly what that look leaves open: a list read from an older look is refused.
+ */
+export async function m4aAssertPartialBasis(
+  u: M4aUnit,
+  request: M4aRequestRecord,
+  attempt: M4aAttemptRecord,
+  basisObservationId: string | undefined,
+  unverified: readonly string[],
+  now: number,
+): Promise<void> {
+  if (basisObservationId === undefined) {
+    invalid('A partial rollback names the look its open postconditions were read from.');
+  }
+  assertId(basisObservationId, 'The basis observation ID');
+  const latest = (await u.observationsOf(attempt.attemptId)).at(-1) ?? null;
+  if (
+    latest?.observationId !== basisObservationId ||
+    (await currentEvidenceProblem(u, request, attempt, latest, now)) !== null
+  ) {
+    throw new StateConflictError(
+      'The open postconditions of a partial rollback stand only on the newest current look of the attempt.',
+    );
+  }
+  if (canonicalJson(m4aPartialUnverified(latest)) !== canonicalJson([...unverified])) {
+    throw new StateConflictError(
+      'The open postconditions of a partial rollback are exactly what its basis look leaves open.',
+    );
+  }
 }
 
 /** What an observation of no effect shows: a create left the slot empty, a remove left the marker of its create. */

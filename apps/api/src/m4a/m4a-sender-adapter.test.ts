@@ -944,7 +944,8 @@ describe('the send scope of one call of an executor', () => {
       assert.equal((await t.store.getAttempt(ids.attempt))?.dispatch, null);
     }
     // Aborted between the committed claim and the delivery: the receiver is asked nothing, and the attempt stays
-    // claimed with no readable answer (unknown), never abandoned.
+    // claimed (unknown), never abandoned. A receiver that was never asked gave no answer, so no result is recorded,
+    // not even "no answer".
     {
       const t = stand();
       const { plan, claim, ids } = await reservedRun(t, 37);
@@ -967,7 +968,7 @@ describe('the send scope of one call of an executor', () => {
       assert.equal(seen.abandons, 0);
       const attempt = await t.store.getAttempt(ids.attempt);
       assert.equal(attempt?.dispatch?.kind, 'claimed');
-      assert.equal(attempt.sendResult?.answer, null);
+      assert.equal(attempt.sendResult, null);
       assert.equal(t.emulator.mutations().total, 0);
     }
     // Closed while the claim was under way: no send, no abandonment, the claim stays.
@@ -1104,7 +1105,8 @@ describe('the trusted source of an M4a observation', () => {
       change(t);
       const { asked, receiver } = counted(t);
       const answer = await adaptersOf(t, { receiver }).verifyAndRecord(claim, verifyOf(24));
-      assert.deepEqual(answer, { kind: 'not_current' }, label);
+      // No look can verify the attempt any more.
+      assert.deepEqual(answer, { kind: 'not_current', cause: 'identity' }, label);
       assert.equal(asked.observes, 0, label);
       assert.deepEqual(await t.store.listObservations(ids.run), [], label);
     }
@@ -1118,15 +1120,17 @@ describe('the trusted source of an M4a observation', () => {
   });
 
   it('writes nothing when the installation changed while the receiver was asked', async () => {
-    const changes: readonly (readonly [string, Partial<M4aInstallation>])[] = [
-      ['host pin', { hostPin: `SHA256:${'B'.repeat(43)}` }],
-      ['target alias', { targetAlias: 'lab-other' }],
-      ['target epoch', { targetEpoch: D.targetEpoch + 1 }],
-      ['helper', { helperDigest: 'e'.repeat(64) }],
-      ['access revision', { accessRevision: D.accessRevision + 1 }],
-      ['destination revision', { destinationRevision: D.destinationRevision + 1 }],
-    ];
-    for (const [label, change] of changes) {
+    // An identity that left the binding's can never verify the attempt; a revision that moved leaves it to a later look.
+    const changes: readonly (readonly [string, Partial<M4aInstallation>, 'identity' | 'moved'])[] =
+      [
+        ['host pin', { hostPin: `SHA256:${'B'.repeat(43)}` }, 'identity'],
+        ['target alias', { targetAlias: 'lab-other' }, 'identity'],
+        ['target epoch', { targetEpoch: D.targetEpoch + 1 }, 'identity'],
+        ['helper', { helperDigest: 'e'.repeat(64) }, 'identity'],
+        ['access revision', { accessRevision: D.accessRevision + 1 }, 'moved'],
+        ['destination revision', { destinationRevision: D.destinationRevision + 1 }, 'moved'],
+      ];
+    for (const [label, change, cause] of changes) {
       const t = stand();
       const { plan, claim, ids } = await reservedRun(t, 39);
       assert.equal((await create(scopeOf(t, claim, plan))).dispatch, 'sent', label);
@@ -1143,7 +1147,7 @@ describe('the trusted source of an M4a observation', () => {
         claim,
         verifyOf(39),
       );
-      assert.deepEqual(answer, { kind: 'not_current' }, label);
+      assert.deepEqual(answer, { kind: 'not_current', cause }, label);
       assert.deepEqual(await t.store.listObservations(ids.run), [], label);
     }
   });
