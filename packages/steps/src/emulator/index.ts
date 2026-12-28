@@ -10,7 +10,9 @@ export {
   M4aEmulatorOptionsSchema,
   M4aReceiverEmulator,
   createM4aEmulator,
+  m4aRevokerOf,
   type M4aDeliveryPlan,
+  type M4aEmulatorRevoker,
   type M4aEmulatorEvent,
   type M4aEmulatorOptions,
   type M4aJournalEntry,
@@ -20,5 +22,7 @@ export {
   type M4aQueuedDelivery,
   type M4aReceiverCrashPoint,
   type M4aRevocationAck,
+  type M4aRevocationFault,
+  type M4aRevocationRequest,
   type M4aSlotView,
 } from './receiver.js';

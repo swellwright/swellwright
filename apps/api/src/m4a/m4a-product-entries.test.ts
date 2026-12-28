@@ -81,6 +81,9 @@ const ISSUER = '@swellwright/engine/m4a-authority-issuer';
 /** The seal of an observation: only the trusted receiver adapter makes one, from the live answer of the receiver. */
 const OBSERVATION_ISSUER = '@swellwright/engine/m4a-observation-issuer';
 const RECEIVER_ADAPTER = 'm4a/m4a-emulator-adapter.js';
+/** The seal of a receiver's acknowledgement of a revocation: only the decisions of the executor's composition make one. */
+const REVOCATION_ISSUER = '@swellwright/engine/m4a-revocation-issuer';
+const DECISIONS = 'm4a/m4a-decisions.js';
 const RECORDS_UNIT = /(?:^|\/)prisma-m4a-store(?:\.js)?$/u;
 /** The engine's operations that write one M4a record apart from the run it belongs to. */
 const RECORD_WRITERS = new Set([
@@ -122,6 +125,12 @@ function violations(imports: readonly Import[]): string[] {
     ) {
       found.push(`${file} imports the issuer of an observation`);
     }
+    if (
+      (specifier === REVOCATION_ISSUER || specifier.startsWith(`${REVOCATION_ISSUER}/`)) &&
+      file !== DECISIONS
+    ) {
+      found.push(`${file} imports the issuer of an acknowledgement of a revocation`);
+    }
     if (ORCHESTRATION.test(specifier)) {
       if (names?.some((name) => name !== 'createPrismaM4aOrchestration') ?? true) {
         found.push(`${file} reaches the orchestration past its factory`);
@@ -159,6 +168,10 @@ describe('what the product reaches of M4a', () => {
       imports.some(
         (entry) => entry.file === RECEIVER_ADAPTER && entry.specifier === OBSERVATION_ISSUER,
       ),
+    );
+    // And the one issuer of an acknowledgement of a revocation.
+    assert.ok(
+      imports.some((entry) => entry.file === DECISIONS && entry.specifier === REVOCATION_ISSUER),
     );
   });
 
@@ -209,6 +222,12 @@ describe('what the product reaches of M4a', () => {
         "export { m4aIssueObservation } from '@swellwright/engine/m4a-observation-issuer';",
       ],
       ['runs/x.js', "import * as seal from '@swellwright/engine/m4a-observation-issuer';"],
+      // The seal of an acknowledgement of a revocation, anywhere but in the decisions of the composition.
+      [
+        RECEIVER_ADAPTER,
+        "import { m4aIssueRevocationAck } from '@swellwright/engine/m4a-revocation-issuer';",
+      ],
+      ['runs/x.js', "const i = await import('@swellwright/engine/m4a-revocation-issuer');"],
     ] as const) {
       assert.equal(of(file, text).length, 1, text);
     }
@@ -238,6 +257,10 @@ describe('what the product reaches of M4a', () => {
         "import { m4aIssueObservation } from '@swellwright/engine/m4a-observation-issuer';",
       ],
       ['runs/x.js', "import type { M4aSealedObservation } from '@swellwright/engine';"],
+      [
+        DECISIONS,
+        "import { m4aIssueRevocationAck } from '@swellwright/engine/m4a-revocation-issuer';",
+      ],
     ] as const) {
       assert.deepEqual(of(file, text), [], text);
     }

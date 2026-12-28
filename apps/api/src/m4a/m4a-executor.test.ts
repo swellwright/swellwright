@@ -11,9 +11,12 @@ import { M4A_SLOT } from '@swellwright/contracts';
 import type { Database, Prisma } from '@swellwright/db';
 import {
   FenceLostError,
+  InvalidDataError,
+  M4aCommitUnknownError,
   MemoryEngineDatabase,
   MemoryM4aOrchestrationStore,
   MemoryRunStore,
+  NotFoundError,
   StateConflictError,
   type M4aExecutionRecords,
   type M4aOrchestrationStore,
@@ -30,6 +33,7 @@ import {
   m4aIds,
   m4aRunIdsOf,
   m4aSessionRow,
+  m4aTestId,
 } from '@swellwright/engine/testing';
 import {
   DISABLED_M4A_RECEIVER,
@@ -37,7 +41,11 @@ import {
   type M4aPlanningFacts,
   type M4aReceiverPort,
 } from '@swellwright/steps';
-import { M4A_EMULATOR_DEFAULTS, createM4aEmulator } from '@swellwright/steps/emulator';
+import {
+  M4A_EMULATOR_DEFAULTS,
+  createM4aEmulator,
+  type M4aRevocationAck,
+} from '@swellwright/steps/emulator';
 
 import { AuditService } from '../audit/audit.service.js';
 import { PrismaRunStore } from '../engine/prisma-run-store.js';
@@ -51,6 +59,7 @@ import {
   type M4aExecutionRuns,
   type M4aExecutionStore,
 } from './m4a-executor.js';
+import type { M4aRevokeAdvance } from './m4a-decisions.js';
 import {
   PrismaM4aOrchestrationStore,
   type PrismaM4aOrchestrationOptions,
@@ -267,6 +276,9 @@ function storeOf(t: Stand, patch: Partial<M4aExecutionStore> = {}): M4aExecution
     recordSendResult: (request) => s.recordSendResult(request),
     getObservation: (observationId) => s.getObservation(observationId),
     getAttempt: (attemptId) => s.getAttempt(attemptId),
+    recordRevocationAck: (input) => s.recordRevocationAck(input),
+    getRequest: (runId) => s.getRequest(runId),
+    getRevocation: (approvalId) => s.getRevocation(approvalId),
     ...patch,
   };
 }
@@ -1683,6 +1695,449 @@ function suite(backend: Backend, skip: string | false): void {
       );
     }
   });
+
+  // Slice 4c.1: a person's revocation, carried by the composition to its own receiver. The runs are numbered from 0x100
+  // up, apart from the other tests of this file.
+  describe(`the revocation of an approval through the composition (${backend})`, { skip }, () => {
+    its(
+      'carries a pending revocation to its receiver once, and the run it revoked is failed without a send',
+      async (t) => {
+        const n = 0x100;
+        const port = executionOf(t, t.emulator.port);
+        assert.ok(port !== null);
+        const { ids } = await approvedRun(t, n);
+        const pending = await revokeRequested(t, n);
+        // Asking for it asked no receiver.
+        assert.equal(t.emulator.revocationsAsked(), 0);
+        assert.equal(t.emulator.revocation(ids.approval).state, 'pending');
+        const first = effectiveOf(await port.advanceRevoke(ids.run));
+        assert.equal(first.recorded, true);
+        assert.equal(t.emulator.revocationsAsked(), 1);
+        // The place and the time are the receiver's own; the time of the record is the store's.
+        const ordered = placeOf(t.emulator.revocation(ids.approval));
+        const stored = await t.store.getRevocation(ids.approval);
+        assert.equal(stored?.idempotencyKey, pending.idempotencyKey);
+        assert.equal(stored.effect?.receiverSeq, ordered.receiverSeq);
+        assert.equal(stored.effect.effectiveAt, Date.parse(ordered.effectiveAt));
+        assert.equal(stored.effect.recordedAt, t.clock());
+        // Effective already: returned, and the receiver is not asked again.
+        const again = await port.advanceRevoke(ids.run);
+        assert.deepEqual(again, { kind: 'effective', revocation: stored, recorded: false });
+        assert.equal(t.emulator.revocationsAsked(), 1);
+        // The executor reserves nothing on a revoked approval: the run fails, nothing is sent, nothing changes.
+        assert.deepEqual(await port.tryRunM4a(worker, lifeOf()), {
+          kind: 'failed',
+          runId: ids.run,
+        });
+        assert.equal(await t.store.getAttempt(ids.attempt), null);
+        assert.equal(t.emulator.mutations().total, 0);
+      },
+    );
+
+    its('asks nothing for a revocation that was never committed, or of no run', async (t) => {
+      const n = 0x101;
+      const port = executionOf(t, t.emulator.port);
+      assert.ok(port !== null);
+      const { ids } = await approvedRun(t, n);
+      await assert.rejects(port.advanceRevoke(ids.run), NotFoundError);
+      // The request did not commit (its answer is unknown, and it is not read back): nothing to carry.
+      t.fault.operation = 'requestRevoke';
+      t.fault.phase = 'before';
+      await assert.rejects(revokeRequested(t, n), M4aCommitUnknownError);
+      await assert.rejects(port.advanceRevoke(ids.run), NotFoundError);
+      await assert.rejects(port.advanceRevoke(idsOf(n + 1).ids.run), NotFoundError);
+      await assert.rejects(port.advanceRevoke('not-an-id'), InvalidDataError);
+      assert.equal(t.emulator.revocationsAsked(), 0);
+      assert.equal(t.emulator.revocation(ids.approval).state, 'pending');
+    });
+
+    for (const fault of ['request_lost', 'ack_lost', 'transport_error', 'down'] as const) {
+      its(
+        `leaves the revocation pending when ${fault === 'down' ? 'the receiver is down' : `its ${fault}`}, and the next pass carries it`,
+        async (t) => {
+          const n = 0x102 + ['request_lost', 'ack_lost', 'transport_error', 'down'].indexOf(fault);
+          const port = executionOf(t, t.emulator.port);
+          assert.ok(port !== null);
+          const { ids } = await approvedRun(t, n);
+          await revokeRequested(t, n);
+          if (fault === 'down') {
+            t.emulator.crash();
+          } else {
+            t.emulator.planRevocations(fault);
+          }
+          assert.equal(
+            reasonOf(await port.advanceRevoke(ids.run)),
+            fault === 'transport_error' ? 'receiver_failed' : 'receiver_pending',
+          );
+          // Pending, not "it did not happen": nothing was recorded, and the run, its approval and its guard are as they were.
+          assert.equal((await t.store.getRevocation(ids.approval))?.effect, null);
+          assert.equal(await stateOf(t, ids.run), 'queued');
+          // A lost answer: the receiver ordered it all the same.
+          assert.equal(
+            t.emulator.revocation(ids.approval).state,
+            fault === 'ack_lost' ? 'effective' : 'pending',
+          );
+          const placed = t.emulator.revocation(ids.approval);
+          if (fault === 'down') {
+            t.emulator.restart();
+          }
+          effectiveOf(await port.advanceRevoke(ids.run));
+          const ordered = placeOf(t.emulator.revocation(ids.approval));
+          if (placed.state === 'effective') {
+            // The same request again is the same place in the receiver order.
+            assert.equal(ordered.receiverSeq, placed.receiverSeq);
+          }
+          assert.equal(
+            (await t.store.getRevocation(ids.approval))?.effect?.receiverSeq,
+            ordered.receiverSeq,
+          );
+          assert.equal(t.emulator.revocationsAsked(), 2);
+          assert.equal(t.emulator.mutations().total, 0);
+        },
+      );
+    }
+
+    its(
+      'asks nothing and records nothing for an installation that is not the binding’s, before or after the answer',
+      async (t) => {
+        const n = 0x106;
+        const reads = { count: 0, changeAt: -1, failAt: -1 };
+        const installation = {
+          current: () => {
+            reads.count += 1;
+            if (reads.count === reads.failAt) {
+              return Promise.reject(new Error('the installation could not be read'));
+            }
+            const value = installationOf();
+            return Promise.resolve(
+              reads.count === reads.changeAt ? { ...value, hostPin: 'SHA256:other' } : value,
+            );
+          },
+        };
+        const port = executionOf(t, t.emulator.port, { installation });
+        assert.ok(port !== null);
+        const { ids } = await approvedRun(t, n);
+        await revokeRequested(t, n);
+        const pass = async () => {
+          const got = await port.advanceRevoke(ids.run);
+          return got.kind === 'pending' ? got.reason : got.kind;
+        };
+        // Changed, or unreadable, before the receiver is asked: it is not asked.
+        reads.changeAt = reads.count + 1;
+        assert.equal(await pass(), 'installation_changed');
+        reads.failAt = reads.count + 1;
+        assert.equal(await pass(), 'installation_unavailable');
+        assert.equal(t.emulator.revocationsAsked(), 0);
+        // Changed after it answered: the receiver ordered it, and nothing is recorded.
+        reads.changeAt = reads.count + 2;
+        assert.equal(await pass(), 'installation_changed');
+        assert.equal(t.emulator.revocationsAsked(), 1);
+        assert.equal(t.emulator.revocation(ids.approval).state, 'effective');
+        assert.equal((await t.store.getRevocation(ids.approval))?.effect, null);
+        // The installation is the binding's again: the next pass records the same place.
+        assert.equal(await pass(), 'effective');
+        assert.equal(t.emulator.revocationsAsked(), 2);
+      },
+    );
+
+    its('asks no receiver but the one behind the composition’s own port', async (t) => {
+      const n = 0x107;
+      // A port around the emulator's is not its receiver authority: it has no revoker.
+      const wrapped = counted(t).receiver;
+      const port = executionOf(t, wrapped);
+      assert.ok(port !== null);
+      const { ids } = await approvedRun(t, n);
+      await revokeRequested(t, n);
+      const got = await port.advanceRevoke(ids.run);
+      assert.equal(got.kind === 'pending' && got.reason, 'receiver_unavailable');
+      await port.close();
+      // The emulator of another installation, in a fresh process, is asked for the installation of the request, and
+      // refuses it: nothing in its ledger, nothing recorded.
+      m4aResetExecutionForTests();
+      const other = createM4aEmulator({ targetEpoch: D.targetEpoch + 1 });
+      const elsewhere = executionOf(t, other.port);
+      assert.ok(elsewhere !== null);
+      assert.equal(reasonOf(await elsewhere.advanceRevoke(ids.run)), 'receiver_refused');
+      assert.equal(other.revocationsAsked(), 1);
+      assert.equal(other.revocation(ids.approval).state, 'pending');
+      assert.equal(t.emulator.revocationsAsked(), 0);
+      assert.equal((await t.store.getRevocation(ids.approval))?.effect, null);
+    });
+
+    its(
+      'is refused by a receiver of the same epoch and another host key: nothing in its ledger, no event, pending',
+      async (t) => {
+        const n = 0x10e;
+        const other = createM4aEmulator({
+          hostPin: 'SHA256:ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkA',
+        });
+        assert.equal(other.epoch, t.emulator.epoch);
+        const port = executionOf(t, other.port);
+        assert.ok(port !== null);
+        const { ids } = await approvedRun(t, n);
+        await revokeRequested(t, n);
+        assert.equal(reasonOf(await port.advanceRevoke(ids.run)), 'receiver_refused');
+        assert.equal(other.revocationsAsked(), 1);
+        assert.equal(other.revocation(ids.approval).state, 'pending');
+        assert.equal(
+          other.journal().some((entry) => entry.event === 'revocation_effective'),
+          false,
+        );
+        assert.equal((await t.store.getRevocation(ids.approval))?.effect, null);
+        assert.equal(await stateOf(t, ids.run), 'queued');
+      },
+    );
+
+    its(
+      'records only the acknowledgement the receiver gave for this approval, never one a replaced method answers',
+      async (t) => {
+        const n = 0x10f;
+        const port = executionOf(t, t.emulator.port);
+        assert.ok(port !== null);
+        const { ids } = await approvedRun(t, n);
+        await revokeRequested(t, n);
+        // An acknowledgement the receiver gave for another approval, which a replaced method answers with.
+        const stale = t.emulator.revoke(m4aTestId((M4A_SHARED_RUNS + n) * 0x100 + 0x33));
+        const place = placeOf(stale);
+        t.emulator.revoke = () => stale;
+        const got = effectiveOf(await port.advanceRevoke(ids.run));
+        // This approval's own place in the receiver order, after the other one; it admits nothing more.
+        const ordered = placeOf(t.emulator.revocation(ids.approval));
+        assert.ok(ordered.receiverSeq > place.receiverSeq);
+        assert.equal(got.revocation.effect?.receiverSeq, ordered.receiverSeq);
+        assert.equal(
+          (await t.store.getRevocation(ids.approval))?.effect?.receiverSeq,
+          ordered.receiverSeq,
+        );
+        assert.deepEqual(await port.tryRunM4a(worker, lifeOf()), {
+          kind: 'failed',
+          runId: ids.run,
+        });
+        assert.equal(t.emulator.mutations().total, 0);
+      },
+    );
+
+    its(
+      'asks nothing once the composition is closed, and never records a late answer',
+      async (t) => {
+        const n = 0x108;
+        const gate = { reached: barrier(), held: barrier(), armed: false };
+        // Closes a composition at the first read of the installation after the receiver answered.
+        const late: { close: (() => Promise<void>) | null; done: Promise<void> | null } = {
+          close: null,
+          done: null,
+        };
+        const installation = {
+          current: async () => {
+            if (gate.armed) {
+              gate.armed = false;
+              gate.reached.open();
+              await gate.held.reached;
+            }
+            if (late.close !== null && t.emulator.revocationsAsked() === 1) {
+              late.done = late.close();
+              late.close = null;
+            }
+            return installationOf();
+          },
+        };
+        const first = executionOf(t, t.emulator.port, { installation });
+        assert.ok(first !== null);
+        const { ids } = await approvedRun(t, n);
+        await revokeRequested(t, n);
+        // Closed while the installation is read, before the receiver is asked: it is never asked.
+        gate.armed = true;
+        const during = first.advanceRevoke(ids.run);
+        await bounded(gate.reached.reached, 'the installation');
+        const closing = first.close();
+        gate.held.open();
+        assert.deepEqual(await during, { kind: 'stopped' });
+        await closing;
+        assert.equal(t.emulator.revocationsAsked(), 0);
+        assert.deepEqual(await first.advanceRevoke(ids.run), { kind: 'stopped' });
+        // Closed right after the receiver answered: the answer is not recorded.
+        const second = executionOf(t, t.emulator.port, { installation });
+        assert.ok(second !== null);
+        late.close = () => second.close();
+        assert.deepEqual(await second.advanceRevoke(ids.run), { kind: 'stopped' });
+        assert.ok(late.done !== null);
+        await late.done;
+        assert.equal(t.emulator.revocationsAsked(), 1);
+        assert.equal(t.emulator.revocation(ids.approval).state, 'effective');
+        assert.equal((await t.store.getRevocation(ids.approval))?.effect, null);
+        // The next composition of the same receiver carries the same request to the same place.
+        const third = executionOf(t, t.emulator.port);
+        assert.ok(third !== null);
+        assert.equal((await third.advanceRevoke(ids.run)).kind, 'effective');
+        assert.equal(t.emulator.revocationsAsked(), 2);
+      },
+    );
+
+    for (const phase of ['before', 'after'] as const) {
+      its(
+        `reads the acknowledgement back when its record lost its answer ${phase} the commit`,
+        async (t) => {
+          const n = phase === 'before' ? 0x109 : 0x10a;
+          const port = executionOf(t, t.emulator.port);
+          assert.ok(port !== null);
+          const { ids } = await approvedRun(t, n);
+          await revokeRequested(t, n);
+          t.fault.operation = 'recordRevocationAck';
+          t.fault.phase = phase;
+          const first = await port.advanceRevoke(ids.run);
+          // Read back by the approval ID, never written again in the same pass.
+          assert.equal(t.emulator.revocationsAsked(), 1);
+          if (phase === 'before') {
+            assert.equal(reasonOf(first), 'ack_unknown');
+            assert.equal((await t.store.getRevocation(ids.approval))?.effect, null);
+            effectiveOf(await port.advanceRevoke(ids.run));
+            assert.equal(t.emulator.revocationsAsked(), 2);
+          } else {
+            // The record committed and its answer was lost: what the pass returns is the record it read back.
+            const got = effectiveOf(first);
+            assert.equal(got.recorded, false);
+            const stored = await t.store.getRevocation(ids.approval);
+            assert.notEqual(stored?.effect, null);
+            assert.deepEqual(got.revocation.effect, stored?.effect);
+          }
+          const ordered = placeOf(t.emulator.revocation(ids.approval));
+          assert.equal(
+            (await t.store.getRevocation(ids.approval))?.effect?.receiverSeq,
+            ordered.receiverSeq,
+          );
+        },
+      );
+    }
+
+    its(
+      'does not undo an admitted operation: a revocation that was only pending let it run, and is ordered after it',
+      async (t) => {
+        const n = 0x10b;
+        const port = executionOf(t, t.emulator.port);
+        assert.ok(port !== null);
+        const { ids } = await approvedRun(t, n);
+        await revokeRequested(t, n);
+        // The send takes a second of the control plane's clock, so the look after it is a new one.
+        t.emulator.planDeliveries({
+          pauseAfterAdmission: (emulator) => {
+            emulator.clock.advance(SEC);
+          },
+        });
+        // Pending: the approval still admits, and the run succeeds with its one create.
+        assert.deepEqual(await port.tryRunM4a(worker, lifeOf()), {
+          kind: 'succeeded',
+          runId: ids.run,
+        });
+        assert.equal(t.emulator.mutations().creates, 1);
+        const attempt = await t.store.getAttempt(ids.attempt);
+        const admitted = attempt?.outcome?.terminal?.admission.receiverSeq ?? Infinity;
+        const got = effectiveOf(await port.advanceRevoke(ids.run));
+        // After the admission in the receiver order; the run, its outcome and the marker stay.
+        assert.ok((got.revocation.effect?.receiverSeq ?? 0) > admitted);
+        assert.equal(await stateOf(t, ids.run), 'succeeded');
+        assert.equal((await t.store.getAttempt(ids.attempt))?.outcome?.outcome, 'succeeded');
+        assert.equal(t.emulator.mutations().total, 1);
+        assert.equal(t.emulator.revocationsAsked(), 1);
+      },
+    );
+
+    its(
+      'orders a revocation that came while the receiver admitted after that admission, and records it so',
+      async (t) => {
+        const n = 0x10c;
+        const port = executionOf(t, t.emulator.port);
+        assert.ok(port !== null);
+        const { ids } = await approvedRun(t, n);
+        await revokeRequested(t, n);
+        // The revocation reaches the receiver while it is admitting the send: it waits for it, and comes after it.
+        t.emulator.planDeliveries({
+          pauseAfterAdmission: (emulator) => {
+            assert.equal(emulator.revoke(ids.approval).state, 'pending');
+            emulator.clock.advance(SEC);
+          },
+        });
+        assert.deepEqual(await port.tryRunM4a(worker, lifeOf()), {
+          kind: 'succeeded',
+          runId: ids.run,
+        });
+        const ordered = placeOf(t.emulator.revocation(ids.approval));
+        const admitted =
+          (await t.store.getAttempt(ids.attempt))?.outcome?.terminal?.admission.receiverSeq ??
+          Infinity;
+        assert.ok(ordered.receiverSeq > admitted);
+        const got = effectiveOf(await port.advanceRevoke(ids.run));
+        assert.equal(got.revocation.effect?.receiverSeq, ordered.receiverSeq);
+        assert.equal(t.emulator.mutations().creates, 1);
+        // The pause asked the emulator directly; the composition asked once.
+        assert.equal(t.emulator.revocationsAsked(), 1);
+      },
+    );
+
+    its(
+      'refuses a delivery that arrives after the revocation took effect: nothing is changed',
+      async (t) => {
+        const n = 0x10d;
+        const port = executionOf(t, t.emulator.port);
+        assert.ok(port !== null);
+        const { ids } = await approvedRun(t, n);
+        // The send is held in the transport: the executor does not know what became of it.
+        t.emulator.planDeliveries({ delivery: 'held' });
+        const sent = await port.tryRunM4a(worker, lifeOf());
+        assert.notEqual(sent?.kind, 'succeeded');
+        const [queued] = t.emulator.pending();
+        assert.ok(queued !== undefined);
+        await revokeRequested(t, n);
+        const got = await port.advanceRevoke(ids.run);
+        assert.equal(got.kind, 'effective');
+        // The held send arrives after the revocation in the receiver order: refused, and the slot is not touched.
+        const answer = t.emulator.deliver(queued.id);
+        assert.equal(answer?.kind, 'refused');
+        assert.equal(t.emulator.mutations().total, 0);
+        // Effective is not "it had no effect": the attempt is not resolved and its guard stays held (slice 4c.2).
+        const attempt = await t.store.getAttempt(ids.attempt);
+        assert.ok(attempt !== null);
+        assert.notEqual(attempt.outcome?.outcome, 'proven_no_effect');
+        assert.equal(attempt.release, null);
+        assert.equal((await t.store.slotHead(attempt.targetEpoch, attempt.slot))?.released, false);
+      },
+    );
+  });
+}
+
+/** A pass that came to an effective revocation, or a failed test. */
+function effectiveOf(got: M4aRevokeAdvance): Extract<M4aRevokeAdvance, { kind: 'effective' }> {
+  assert.ok(got.kind === 'effective', JSON.stringify(got));
+  return got;
+}
+
+/** Why a pass left the revocation pending, or a failed test. */
+function reasonOf(got: M4aRevokeAdvance): string {
+  assert.ok(got.kind === 'pending', JSON.stringify(got));
+  return got.reason;
+}
+
+/** The place and time of a revocation the emulator ordered, or a failed test. */
+function placeOf(ack: M4aRevocationAck): {
+  readonly receiverSeq: number;
+  readonly effectiveAt: string;
+} {
+  assert.ok(ack.state === 'effective', JSON.stringify(ack));
+  return ack;
+}
+
+/** The key of the revocation of the executor's n-th run: of its own, among the identities of that run. */
+const revokeKeyOf = (n: number): string => m4aTestId((M4A_SHARED_RUNS + n) * 0x100 + 0x0e);
+
+/** The owner asks to revoke the approval of the executor's n-th run: committed `pending`, and no receiver is asked. */
+async function revokeRequested(t: Stand, n: number) {
+  const { ids } = idsOf(n);
+  const write = await t.store.requestRevoke({
+    runId: ids.run,
+    request: { decision: 'revoke', idempotencyKey: revokeKeyOf(n), approvalId: ids.approval },
+    authority: m4aAuthorityFor('revoke', ids.run, OWNER_SESSION, OWNER),
+  });
+  assert.equal(write.record.effect, null);
+  return write.record;
 }
 
 /**

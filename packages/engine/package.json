@@ -18,6 +18,10 @@
       "types": "./dist/m4a-observation-issuer.d.ts",
       "default": "./dist/m4a-observation-issuer.js"
     },
+    "./m4a-revocation-issuer": {
+      "types": "./dist/m4a-revocation-issuer.d.ts",
+      "default": "./dist/m4a-revocation-issuer.js"
+    },
     "./testing": {
       "types": "./dist/testing/index.d.ts",
       "default": "./dist/testing/index.js"

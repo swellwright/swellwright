@@ -1,6 +1,9 @@
-// Who may name the trusted M4a sources (ADR 0057, Delivery slice 4b): the composition of the send and the look
-// (`createM4aAdapters`), the two factories it composes (`openM4aSendScope`, `createM4aEmulatorAdapter`), and the seal of
-// an observation (`observation-seal`, `m4a-observation-issuer`, `m4aIssueObservation`, `m4aUnsealObservation`). Read
+// Who may name the trusted M4a sources (ADR 0057, Delivery slices 4b and 4c.1): the composition of the send and the look
+// (`createM4aAdapters`), the two factories it composes (`openM4aSendScope`, `createM4aEmulatorAdapter`), the seal of
+// an observation (`observation-seal`, `m4a-observation-issuer`, `m4aIssueObservation`, `m4aUnsealObservation`), the
+// decisions of the executor's composition (`m4a-decisions`, `createM4aDecisions`), the seal of a receiver's
+// acknowledgement of a revocation (`revocation-seal`, `m4a-revocation-issuer`, `m4aIssueRevocationAck`,
+// `m4aUnsealRevocationAck`) and the revoker behind the emulator's own port (`m4aRevokerOf`). Read
 // from the SOURCES of every package under `apps/` and `packages/` but their tests, as the compiler parses them: an
 // import, a re-export, a dynamic import or a require of one of those modules by any path (a package entry, a relative
 // path, a built file), and any mention of one of those names. Only the allowlist below may, and only what it lists;
@@ -20,13 +23,16 @@ import ts from 'typescript';
 const MODULES = new Set([
   'observation-seal',
   'm4a-observation-issuer',
+  'revocation-seal',
+  'm4a-revocation-issuer',
   'm4a-adapters',
   'm4a-sender-adapter',
   'm4a-emulator-adapter',
   'm4a-executor',
+  'm4a-decisions',
 ]);
 
-/** The names of the factories and of the seal. */
+/** The names of the factories, of the seals and of the receiver authority behind a port. */
 const NAMES = new Set([
   'createM4aExecution',
   // The tests' reset of the process's one composition and its receiver authority: never in a product source.
@@ -36,6 +42,12 @@ const NAMES = new Set([
   'createM4aEmulatorAdapter',
   'm4aIssueObservation',
   'm4aUnsealObservation',
+  // Slice 4c.1: the seal of a receiver's acknowledgement of a revocation, the decisions of the composition, and the
+  // revoker of the emulator behind its own port.
+  'm4aIssueRevocationAck',
+  'm4aUnsealRevocationAck',
+  'createM4aDecisions',
+  'm4aRevokerOf',
 ]);
 
 /** Who may refer to what, and why. A path is relative to the root of the repository. */
@@ -49,18 +61,34 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
     'module:observation-seal',
     'name:m4aIssueObservation',
   ],
-  // The one writer checks a seal; the index exports the type of a sealed observation only.
+  // The seal of an acknowledgement of a revocation, and its one entry outside the engine's index.
+  'packages/engine/src/m4a/revocation-seal.ts': [
+    'name:m4aIssueRevocationAck',
+    'name:m4aUnsealRevocationAck',
+  ],
+  'packages/engine/src/m4a-revocation-issuer.ts': [
+    'module:revocation-seal',
+    'name:m4aIssueRevocationAck',
+  ],
+  // The one writer of each checks its seal; the index exports the types of the sealed values only.
   'packages/engine/src/m4a/orchestration.ts': [
     'module:observation-seal',
     'name:m4aUnsealObservation',
+    'module:revocation-seal',
+    'name:m4aUnsealRevocationAck',
   ],
-  'packages/engine/src/index.ts': ['module:observation-seal'],
-  // The shared contract of the stores seals its synthetic looks; the product never imports the engine's test helpers
-  // (`m4a-product-entries.test.ts`).
+  'packages/engine/src/index.ts': ['module:observation-seal', 'module:revocation-seal'],
+  // The shared contract of the stores seals its synthetic looks and acknowledgements; the product never imports the
+  // engine's test helpers (`m4a-product-entries.test.ts`).
   'packages/engine/src/testing/m4a-orchestration-contract.ts': [
     'module:observation-seal',
     'name:m4aIssueObservation',
+    'module:revocation-seal',
+    'name:m4aIssueRevocationAck',
   ],
+  // The emulator keeps the revoker behind its own port, and its entry exports the lookup.
+  'packages/steps/src/emulator/receiver.ts': ['name:m4aRevokerOf'],
+  'packages/steps/src/emulator/index.ts': ['name:m4aRevokerOf'],
   // The two adapters, and the one composition of them.
   'apps/api/src/m4a/m4a-emulator-adapter.ts': [
     'module:m4a-observation-issuer',
@@ -80,9 +108,19 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
   'apps/api/src/m4a/m4a-executor.ts': [
     'module:m4a-adapters',
     'module:m4a-sender-adapter',
+    'module:m4a-decisions',
     'name:createM4aAdapters',
+    'name:createM4aDecisions',
     'name:createM4aExecution',
     'name:m4aResetExecutionForTests',
+  ],
+  // The decisions of that composition (slice 4c.1): the one product source that seals an acknowledgement, from the
+  // answer of the revoker behind the composition's own port.
+  'apps/api/src/m4a/m4a-decisions.ts': [
+    'module:m4a-revocation-issuer',
+    'name:m4aIssueRevocationAck',
+    'name:m4aRevokerOf',
+    'name:createM4aDecisions',
   ],
 };
 
@@ -252,6 +290,26 @@ describe('who may name the trusted M4a sources', () => {
       [
         'packages/engine/src/index.ts',
         "export { m4aIssueObservation } from './m4a/observation-seal.js';",
+      ],
+      // The seal of an acknowledgement of a revocation, the decisions and the revoker (slice 4c.1).
+      [
+        'apps/api/src/runs/x.ts',
+        "import { m4aIssueRevocationAck } from '@swellwright/engine/m4a-revocation-issuer';",
+      ],
+      [
+        'apps/api/src/m4a/m4a-emulator-adapter.ts',
+        "import { m4aIssueRevocationAck } from '@swellwright/engine/m4a-revocation-issuer';",
+      ],
+      [
+        'packages/engine/src/index.ts',
+        "export { m4aUnsealRevocationAck } from './m4a/revocation-seal.js';",
+      ],
+      ['apps/api/src/runs/x.ts', "import { m4aRevokerOf } from '@swellwright/steps/emulator';"],
+      ['apps/api/src/m4a/m4a-adapters.ts', 'const r = emulator.m4aRevokerOf(port);'],
+      ['apps/api/src/runs/x.ts', "import { createM4aDecisions } from '../m4a/m4a-decisions.js';"],
+      [
+        'apps/api/src/m4a/m4a-decisions.ts',
+        "import { m4aIssueObservation } from '@swellwright/engine/m4a-observation-issuer';",
       ],
     ] as const) {
       assert.ok(of(file, text).length > 0, `${file}: ${text}`);

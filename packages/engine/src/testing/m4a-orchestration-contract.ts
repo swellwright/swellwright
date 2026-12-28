@@ -23,6 +23,7 @@ import {
 import { serverResource } from '../locks.js';
 import type { M4aStoreHooks } from '../m4a/memory-store.js';
 import { m4aIssueObservation } from '../m4a/observation-seal.js';
+import { m4aIssueRevocationAck } from '../m4a/revocation-seal.js';
 import {
   M4A_LOST_WAITING,
   M4aAuthorityError,
@@ -49,6 +50,7 @@ import { buildPlan, planHash, type JsonValue, type RunPlan } from '../plan.js';
 import {
   FenceLostError,
   InvalidDataError,
+  NotFoundError,
   StateConflictError,
   type Claim,
   type RunStore,
@@ -1783,5 +1785,383 @@ export function runM4aOrchestrationContract(
         }
       });
     });
+  });
+
+  // The revocation of an approval (slice 4c.1). Its runs are numbered from 0x60 up, apart from every other test of the
+  // shared contracts: their PostgreSQL files run at the same time on one database, and advisory locks span its schemas.
+  describe(`the revocation of an M4a approval (${label})`, { skip }, () => {
+    it('asks for it pending, with its event and strict audit, and changes nothing else about the run', async () => {
+      await withSuite(make, {}, async (t) => {
+        const n = 0x60;
+        const { ids } = await approved(t, n);
+        const before = await eventTypes(t, ids.run);
+        t.clock.time = T0 + 3 * MIN;
+        const first = await revoke(t, n);
+        assert.equal(first.replayed, false);
+        assert.equal(first.record.effect, null);
+        assert.equal(first.record.runId, ids.run);
+        assert.equal(first.record.approvalId, ids.approval);
+        assert.equal(first.record.requestedAt, T0 + 3 * MIN);
+        // The actor is the session's user, never a name the caller gave.
+        assert.deepEqual(first.record.requestedBy, OWNER);
+        assert.deepEqual(await eventTypes(t, ids.run), [...before, 'm4a.approval.revocation']);
+        assert.deepEqual(await actions(t), [
+          'm4a.run.requested',
+          'm4a.approval.granted',
+          'm4a.revocation.requested',
+        ]);
+        assert.deepEqual(await t.store.getRevocation(ids.approval), first.record);
+        // The run, its decision and its guard are as they were: a pending revocation changes nothing.
+        assert.equal((await t.runs.getRun(ids.run))?.state, 'queued');
+        assert.equal((await t.store.getDecision(ids.run))?.decision, 'approved');
+        await assertDense(t, ids.run);
+        // A repeat by the same person is a replay, after the session was checked again: nothing new.
+        t.clock.time = T0 + 4 * MIN;
+        const again = await revoke(t, n);
+        assert.equal(again.replayed, true);
+        assert.deepEqual(again.record, first.record);
+        assert.equal((await actions(t)).length, 3);
+        // A revocation needs no step-up: an expired one does not refuse a repeat.
+        await t.sessions.put(m4aSessionRow(OWNER_SESSION, OWNER, { elevatedUntil: null }));
+        assert.equal((await revoke(t, n)).replayed, true);
+        // The same key and content from another owner is another request: refused, and nothing is replayed to them.
+        await assert.rejects(
+          revoke(t, n, {
+            authority: m4aAuthorityFor('revoke', ids.run, REQUESTER_SESSION, REQUESTER),
+          }),
+          refusedWith('m4a_idempotency_mismatch'),
+        );
+        // A repeat whose session has ended is refused before any replay.
+        await t.sessions.remove(OWNER_SESSION);
+        await assert.rejects(revoke(t, n), authorityRefused('session_invalid'));
+        assert.equal((await actions(t)).length, 3);
+        // The approval still admits: the executor reserves on it while the revocation is only pending.
+        const claim = await claimed(t, T0 + 5 * MIN);
+        t.clock.time = T0 + 5 * MIN;
+        assert.equal((await t.store.reserveForExecution({ claim, actor: null })).kind, 'reserved');
+      });
+    });
+
+    it('refuses another run’s approval, another operation or subject, and anyone but a live owner, writing nothing', async () => {
+      await withSuite(make, {}, async (t) => {
+        const n = 0x61;
+        const { ids } = await approved(t, n);
+        t.clock.time = T0 + 3 * MIN;
+        const audit = await actions(t);
+        const events = await eventTypes(t, ids.run);
+        const refusals: readonly [string, () => Promise<unknown>, (error: unknown) => boolean][] = [
+          [
+            'an approval that is not this run’s',
+            () => revoke(t, n, { approvalId: m4aTestId(n * 0x100 + 0x33) }),
+            (error) => error instanceof NotFoundError,
+          ],
+          [
+            'an authority for another operation',
+            () => revoke(t, n, { authority: m4aAuthorityFor('cancel', ids.run) }),
+            authorityRefused('authority_mismatch'),
+          ],
+          [
+            'an authority for another run',
+            () => revoke(t, n, { authority: m4aAuthorityFor('revoke', m4aIds(n + 1).run) }),
+            authorityRefused('authority_mismatch'),
+          ],
+          [
+            'an authority whose fields were changed after it was sealed',
+            () =>
+              revoke(t, n, {
+                authority: { ...m4aAuthorityFor('revoke', ids.run), userId: REQUESTER.id },
+              }),
+            authorityRefused('authority_unverified'),
+          ],
+          [
+            'a request that is not a revocation',
+            () =>
+              t.store.requestRevoke({
+                runId: ids.run,
+                request: {
+                  decision: 'approve',
+                  idempotencyKey: revokeKey(n),
+                } as never,
+                authority: m4aAuthorityFor('revoke', ids.run),
+              }),
+            (error) => error instanceof InvalidDataError,
+          ],
+        ];
+        for (const [what, attempt, refused] of refusals) {
+          await assert.rejects(attempt(), refused, what);
+        }
+        // A person who is not an owner now.
+        await t.sessions.put(m4aSessionRow(OWNER_SESSION, OWNER, { role: 'operator' }));
+        await assert.rejects(revoke(t, n), authorityRefused('not_owner'));
+        await t.sessions.put(m4aSessionRow(OWNER_SESSION, OWNER));
+        assert.deepEqual(await actions(t), audit);
+        assert.deepEqual(await eventTypes(t, ids.run), events);
+        assert.equal(await t.store.getRevocation(ids.approval), null);
+        // A run that was never approved, and one that was rejected, have no approval to revoke.
+        const w = 0x65;
+        const waiting = await requested(t, w);
+        t.clock.time = T0 + 3 * MIN;
+        await assert.rejects(revoke(t, w), (error) => error instanceof NotFoundError);
+        await t.store.decide({
+          runId: waiting.ids.run,
+          request: {
+            decision: 'reject',
+            idempotencyKey: waiting.ids.decisionKey,
+            planHash: waiting.plan.planHash,
+          },
+          authority: m4aAuthorityFor('reject', waiting.ids.run),
+        });
+        await assert.rejects(
+          revoke(t, w, { approvalId: waiting.ids.approval }),
+          refusedWith('m4a_decision_conflict'),
+        );
+        assert.equal(await t.store.getRevocation(waiting.ids.approval), null);
+        // The key of a revocation is not the key of anything else: the decision's key with a revocation is refused.
+        await assert.rejects(
+          revoke(t, n, { idempotencyKey: ids.decisionKey }),
+          refusedWith('m4a_idempotency_mismatch'),
+        );
+      });
+    });
+
+    it('rolls the whole request back when its audit fails, and keeps a commit whose answer was lost', async () => {
+      let failing = false;
+      let lost: string | null = null;
+      await withSuite(
+        make,
+        {
+          failAudit: () => failing,
+          hooks: {
+            afterCommit: (operation) => {
+              if (operation === lost) {
+                lost = null;
+                throw new Error('the answer was lost after the commit');
+              }
+            },
+          },
+        },
+        async (t) => {
+          const n = 0x62;
+          const { ids } = await approved(t, n);
+          const events = await eventTypes(t, ids.run);
+          t.clock.time = T0 + 3 * MIN;
+          failing = true;
+          await assert.rejects(revoke(t, n), M4aCommitUnknownError);
+          failing = false;
+          assert.equal(await t.store.getRevocation(ids.approval), null);
+          assert.deepEqual(await eventTypes(t, ids.run), events);
+          lost = 'requestRevoke';
+          await assert.rejects(revoke(t, n), M4aCommitUnknownError);
+          // Read back by the IDs the caller holds: the revocation committed, pending.
+          const back = await t.store.getRevocation(ids.approval);
+          assert.equal(back?.effect, null);
+          const again = await revoke(t, n);
+          assert.equal(again.replayed, true);
+          assert.deepEqual(again.record, back);
+          assert.deepEqual(await eventTypes(t, ids.run), [...events, 'm4a.approval.revocation']);
+          // The acknowledgement too: its audit fails whole, and a lost answer is found again.
+          failing = true;
+          await assert.rejects(
+            t.store.recordRevocationAck({ ack: ackOf(n, 40) }),
+            M4aCommitUnknownError,
+          );
+          failing = false;
+          assert.equal((await t.store.getRevocation(ids.approval))?.effect, null);
+          lost = 'recordRevocationAck';
+          await assert.rejects(
+            t.store.recordRevocationAck({ ack: ackOf(n, 40) }),
+            M4aCommitUnknownError,
+          );
+          assert.equal((await t.store.getRevocation(ids.approval))?.effect?.receiverSeq, 40);
+          assert.equal((await t.store.recordRevocationAck({ ack: ackOf(n, 40) })).replayed, true);
+        },
+      );
+    });
+
+    it('records the receiver’s acknowledgement only as the composition sealed it, for exactly this request', async () => {
+      await withSuite(make, {}, async (t) => {
+        const n = 0x63;
+        const { ids } = await approved(t, n);
+        // Nothing was asked for: an acknowledgement has nothing to answer.
+        t.clock.time = T0 + 3 * MIN;
+        await assert.rejects(
+          t.store.recordRevocationAck({ ack: ackOf(n, 30) }),
+          (error) => error instanceof NotFoundError,
+        );
+        await revoke(t, n);
+        const audit = await actions(t);
+        const events = await eventTypes(t, ids.run);
+        const sealed = ackOf(n, 30);
+        const fields = Object.fromEntries(
+          Object.entries(sealed).filter(([name]) => name !== 'seal'),
+        );
+        const forged: readonly [string, unknown][] = [
+          ['no seal', fields],
+          ['a seal of other fields', { ...sealed, receiverSeq: 31 }],
+          ['a later time under the seal', { ...sealed, effectiveAt: '2026-12-26T10:09:00.000Z' }],
+          ['a field of its own', { ...sealed, admitted: false }],
+          ['a seal that is not hex', { ...sealed, seal: 'z'.repeat(64) }],
+          ['not an object', 'ack'],
+          ['null', null],
+        ];
+        for (const [what, ack] of forged) {
+          await assert.rejects(
+            t.store.recordRevocationAck({ ack: ack as never }),
+            (error) => error instanceof InvalidDataError,
+            what,
+          );
+        }
+        // Sealed, but for another request than this one's.
+        const other: readonly [string, Parameters<typeof ackOf>[2]][] = [
+          ['another run', { runId: m4aIds(n + 1).run }],
+          ['another idempotency key', { idempotencyKey: m4aTestId(n * 0x100 + 0x0f) }],
+          ['another installation', { targetEpoch: 4 }],
+          ['a time that is not an instant', { effectiveAt: 'yesterday' }],
+          ['a place that is not one', { receiverSeq: 0 }],
+        ];
+        for (const [what, extra] of other) {
+          await assert.rejects(
+            t.store.recordRevocationAck({ ack: ackOf(n, 30, extra) }),
+            (error) => error instanceof InvalidDataError,
+            what,
+          );
+        }
+        await assert.rejects(
+          t.store.recordRevocationAck({
+            ack: ackOf(n, 30, { approvalId: m4aTestId(n * 0x100 + 0x33) }),
+          }),
+          (error) => error instanceof NotFoundError,
+        );
+        assert.deepEqual(await actions(t), audit);
+        assert.deepEqual(await eventTypes(t, ids.run), events);
+        assert.equal((await t.store.getRevocation(ids.approval))?.effect, null);
+        // This request's acknowledgement: the receiver's place and time, the store's time of the record.
+        t.clock.time = T0 + 4 * MIN;
+        const effective = await t.store.recordRevocationAck({ ack: sealed });
+        assert.equal(effective.replayed, false);
+        assert.equal(effective.record.effect?.receiverSeq, 30);
+        assert.equal(effective.record.effect.effectiveAt, Date.parse(sealed.effectiveAt));
+        assert.equal(effective.record.effect.recordedAt, T0 + 4 * MIN);
+        assert.deepEqual(await actions(t), [...audit, 'm4a.revocation.effective']);
+        assert.deepEqual(await eventTypes(t, ids.run), [...events, 'm4a.approval.revocation']);
+        // The same acknowledgement again is a replay; another place in the order is refused.
+        assert.equal((await t.store.recordRevocationAck({ ack: sealed })).replayed, true);
+        await assert.rejects(
+          t.store.recordRevocationAck({ ack: ackOf(n, 31) }),
+          (error) => error instanceof StateConflictError,
+        );
+        assert.equal((await actions(t)).length, audit.length + 1);
+        // The run is as it was, and its approval admits nothing more: the executor fails the run without an attempt.
+        assert.equal((await t.runs.getRun(ids.run))?.state, 'queued');
+        const claim = await claimed(t, T0 + 5 * MIN);
+        t.clock.time = T0 + 5 * MIN;
+        const reservation = await t.store.reserveForExecution({ claim, actor: null });
+        assert.ok(reservation.kind === 'approval_unusable', reservation.kind);
+        assert.equal(reservation.revoked, true);
+        assert.equal(await t.store.getAttempt(ids.attempt), null);
+      });
+    });
+
+    it('orders an acknowledgement after the admission the winner recorded, and leaves an admitted attempt alone', async () => {
+      await withSuite(make, {}, async (t) => {
+        const n = 0x64;
+        const { claim, sendToken } = await sent(t, n);
+        const ids = m4aIds(n);
+        // The receiver admitted the send at its place 10 + n, and the winner recorded that answer.
+        t.clock.time = T0 + 3 * MIN + 2;
+        await recorded(t, n, claim, sendToken, terminalOf(n) as unknown as JsonValue);
+        t.clock.time = T0 + 3 * MIN + 3;
+        await revoke(t, n);
+        const audit = await actions(t);
+        for (const receiverSeq of [10 + n - 1, 10 + n]) {
+          // The receiver would say the revocation came first, and also that it admitted the send: refused.
+          await assert.rejects(
+            t.store.recordRevocationAck({ ack: ackOf(n, receiverSeq) }),
+            (error) => error instanceof StateConflictError,
+            String(receiverSeq),
+          );
+        }
+        assert.deepEqual(await actions(t), audit);
+        const effective = await t.store.recordRevocationAck({ ack: ackOf(n, 10 + n + 1) });
+        assert.equal(effective.record.effect?.receiverSeq, 10 + n + 1);
+        // An admitted operation is not undone: the run is still held, its attempt claimed, its guard held.
+        assert.equal((await t.runs.getRun(ids.run))?.state, 'running');
+        const attempt = await t.store.getAttempt(ids.attempt);
+        assert.equal(attempt?.dispatch?.kind, 'claimed');
+        assert.equal(attempt.outcome, null);
+        assert.equal(attempt.release, null);
+        assert.deepEqual(await t.store.slotHead(3, 'lab-marker'), {
+          attemptId: ids.attempt,
+          generation: 1,
+          released: false,
+        });
+      });
+    });
+
+    it('settles nothing on an admission at or after the place of a revocation the store took first', async () => {
+      await withSuite(make, {}, async (t) => {
+        const n = 0x66;
+        const { claim, sendToken } = await sent(t, n);
+        const ids = m4aIds(n);
+        t.clock.time = T0 + 3 * MIN + 2;
+        await revoke(t, n);
+        // The acknowledgement is recorded before the winner records the answer of its send.
+        await t.store.recordRevocationAck({ ack: ackOf(n, 10 + n) });
+        // The receiver's answer says it admitted the send at that same place: the record of it is only the answer.
+        await recorded(t, n, claim, sendToken, terminalOf(n) as unknown as JsonValue);
+        const { succeeded } = await checkpointed(t, n, claim);
+        await assert.rejects(
+          t.store.settle({ claim, outcome: succeeded, sendToken }),
+          (error) => error instanceof StateConflictError && error.message.includes('revocation'),
+        );
+        const attempt = await t.store.getAttempt(ids.attempt);
+        assert.equal(attempt?.outcome, null);
+        assert.equal(attempt.release, null);
+        assert.equal((await t.store.slotHead(3, 'lab-marker'))?.released, false);
+      });
+    });
+  });
+}
+
+/** The key of the revocation of the n-th run's approval: of its own, in the identities of that run. */
+const revokeKey = (n: number): string => m4aTestId(n * 0x100 + 0x0e);
+
+/** The owner revokes the approval of the n-th run, at the suite's clock. */
+function revoke(
+  t: Suite,
+  n: number,
+  extra: {
+    readonly approvalId?: string;
+    readonly idempotencyKey?: string;
+    readonly authority?: M4aAuthority;
+  } = {},
+) {
+  const ids = m4aIds(n);
+  return t.store.requestRevoke({
+    runId: ids.run,
+    request: {
+      decision: 'revoke',
+      idempotencyKey: extra.idempotencyKey ?? revokeKey(n),
+      approvalId: extra.approvalId ?? ids.approval,
+    },
+    authority: extra.authority ?? m4aAuthorityFor('revoke', ids.run),
+  });
+}
+
+/** The receiver's acknowledgement of the n-th run's revocation, sealed as the composition seals what it answered. */
+function ackOf(
+  n: number,
+  receiverSeq: number,
+  extra: Partial<Parameters<typeof m4aIssueRevocationAck>[0]> = {},
+) {
+  const ids = m4aIds(n);
+  return m4aIssueRevocationAck({
+    runId: ids.run,
+    approvalId: ids.approval,
+    idempotencyKey: revokeKey(n),
+    targetEpoch: 3,
+    receiverSeq,
+    effectiveAt: '2026-12-26T10:03:30.000Z',
+    ...extra,
   });
 }

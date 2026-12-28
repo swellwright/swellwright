@@ -22,9 +22,14 @@
 //   - `m4aReadExecution` (slice 4b): under a live claim, the one consistent read of the run, its records, the guard of the
 //     slot and the latest look at it, from which the API builds what a step is about to send on; it writes nothing;
 //   - `m4aRecordHeldObservation` (slice 4b): under a live claim, the one product writer of an observation, which takes
-//     only an observation that the trusted receiver adapter sealed (`observation-seal.ts`).
+//     only an observation that the trusted receiver adapter sealed (`observation-seal.ts`);
+//   - `m4aRequestRevoke` (slice 4c.1): a person's request to revoke the approval of a run, `pending` until the receiver
+//     orders it; it needs no hold and changes nothing else about the run, its attempt or its guard;
+//   - `m4aRecordRevocationAck` (slice 4c.1): the one writer of the receiver's acknowledgement that the revocation took
+//     effect, which takes only an acknowledgement that the composition of the executor sealed from the live answer of its
+//     receiver (`revocation-seal.ts`), for exactly this request, and orders it after any admission the store recorded.
 //
-// A person's transaction (a request, a decision, a cancel) carries an `M4aAuthority`, which it checks again inside the
+// A person's transaction (a request, a decision, a cancel, a revocation) carries an `M4aAuthority`, which it checks again inside the
 // transaction against the session rows (`M4aRunUnit.session`), replays included: the session is live and of an active
 // owner of the same credential epoch, and an approval has a step-up that is still fresh. The actor and the audit context
 // come from it.
@@ -76,17 +81,21 @@ import {
   m4aClientRequest,
   m4aDispatchDigest,
   m4aDecisionReplay,
+  m4aInstantMs,
   m4aRequestReplay,
   m4aSnapshot,
   recordDecision,
   recordObservation,
   recordOutcome,
   recordRequest,
+  recordRevocationEffect,
+  requestRevocation,
   reserve,
   stageDispatch,
   type M4aUnit,
 } from './operations.js';
 import { m4aUnsealObservation, type M4aSealedObservation } from './observation-seal.js';
+import { m4aUnsealRevocationAck, type M4aSealedRevocationAck } from './revocation-seal.js';
 import {
   M4aRefusedError,
   type M4aActorRef,
@@ -106,7 +115,13 @@ import { m4aDirectionOf } from './workflow.js';
 // The authority of a person.
 
 /** What a person may ask of an M4a run, each a transaction of its own. */
-export const M4A_AUTHORITY_OPERATIONS = ['request', 'approve', 'reject', 'cancel'] as const;
+export const M4A_AUTHORITY_OPERATIONS = [
+  'request',
+  'approve',
+  'reject',
+  'cancel',
+  'revoke',
+] as const;
 export type M4aAuthorityOperation = (typeof M4A_AUTHORITY_OPERATIONS)[number];
 
 /** What the API verified of a person's request, before it is sealed (`m4aIssueAuthority`). */
@@ -533,6 +548,23 @@ export interface M4aHeldObservationInput {
   readonly observation: M4aSealedObservation;
 }
 
+export interface M4aRevokeInput {
+  readonly runId: string;
+  /** The approval of this run, revoked under a key of its own. */
+  readonly request: Extract<M4aDecisionRequest, { decision: 'revoke' }>;
+  /** Of the operation `revoke`, for this run. */
+  readonly authority: M4aAuthority;
+}
+
+export interface M4aRevocationAckInput {
+  /**
+   * The receiver's acknowledgement that the revocation took effect, as the composition of the executor read it from the
+   * live answer of its receiver and sealed it (`@swellwright/engine/m4a-revocation-issuer`): anything else is refused
+   * before a lock is taken.
+   */
+  readonly ack: M4aSealedRevocationAck;
+}
+
 /**
  * The transactions of the M4a orchestration, each one commit (see the head of `orchestration.ts`). A call that throws
  * something other than a refusal of the store has an unknown outcome (`M4aCommitUnknownError`): nothing it would have
@@ -553,6 +585,18 @@ export interface M4aOrchestrationStore {
    * a repeat of the same observation is a replay (its record as it was written, never dated again).
    */
   recordHeldObservation(input: M4aHeldObservationInput): Promise<M4aWrite<M4aObservationRecord>>;
+  /**
+   * A person's request to revoke the approval of a run (slice 4c.1): `pending`, with its event and strict audit, on the
+   * authority of a live owner session; a repeat of the same request by the same person is a replay, after the session
+   * was checked again. It needs no hold, asks no receiver and changes nothing else.
+   */
+  requestRevoke(input: M4aRevokeInput): Promise<M4aWrite<M4aRevocationRecord>>;
+  /**
+   * The receiver's acknowledgement that a pending revocation took effect (slice 4c.1), only as the composition of the
+   * executor sealed it for this request, and only after any admission the store recorded for the run's attempt. A repeat
+   * of the same acknowledgement is a replay; another place in the receiver order is refused.
+   */
+  recordRevocationAck(input: M4aRevocationAckInput): Promise<M4aWrite<M4aRevocationRecord>>;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1598,4 +1642,127 @@ export async function m4aCancel(u: M4aRunUnit, given: M4aCancelInput): Promise<M
     throw new StateConflictError('The cancel could not be carried out as it was audited.');
   }
   return { kind: 'cancelled', run: closed.run, attempt: closed.attempt };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The revocation of an approval (slice 4c.1).
+
+/**
+ * A person's request to revoke the approval of a run (see the head of this file). Under the lock of the run and then of
+ * the key of the revocation, the session is checked (a live owner; a revocation needs no step-up), and only then is a
+ * repeat looked for: a replay is the same request of the same person, its record as it was written. A new request must
+ * name the approval the run's decision granted, which no revocation has asked for yet; it is written `pending`, with
+ * its event and its strict audit (`requestRevocation`), and nothing else about the run, its attempt or its guard moves.
+ * No hold is needed, and no receiver is asked here: until the receiver orders it, the approval still admits.
+ */
+export async function m4aRequestRevoke(
+  u: M4aRunUnit,
+  given: M4aRevokeInput,
+): Promise<M4aWrite<M4aRevocationRecord>> {
+  const input = m4aSnapshot(given);
+  m4aAssertId(input.runId, 'The run ID');
+  const request: unknown = input.request;
+  if (
+    typeof request !== 'object' ||
+    request === null ||
+    (request as { readonly decision?: unknown }).decision !== 'revoke'
+  ) {
+    return invalid('This is not a revocation.');
+  }
+  const key = (request as { readonly idempotencyKey?: unknown }).idempotencyKey;
+  m4aAssertId(key, 'The idempotency key');
+  // The run, then the key: the order of every M4a write, both before the session is read and the clock after it.
+  await u.lockRun(input.runId);
+  await u.lockKey(key);
+  const run = await requireRun(u, input.runId);
+  directionOfRun(run);
+  const { actor } = await authorize(u, input.authority, 'revoke', run.id, 'recorded');
+  const write = await requestRevocation(u, { runId: run.id, request: input.request, actor });
+  if (write.replayed) {
+    // The key of this request with this content was used before: a repeat only of the same person, for this run.
+    if (write.record.runId !== run.id) {
+      throw new StateConflictError('The revocation of the key is of another run.');
+    }
+    if (write.record.requestedBy.id !== actor.id) {
+      throw new M4aRefusedError('m4a_idempotency_mismatch');
+    }
+  }
+  return write;
+}
+
+/** Whether a value is a plain object, for reading a stored answer field by field. */
+const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/**
+ * The place in the receiver order at which the winner of the send recorded, before any settlement, that the receiver
+ * admitted it, or null: only a terminal answer has an admission, and a stored answer with no readable place says
+ * nothing. A settled admission is checked by `recordRevocationEffect` itself.
+ */
+function sentAdmissionSeq(attempt: M4aAttemptRecord | null): number | null {
+  const answer = attempt?.sendResult?.answer;
+  const admission = isRecord(answer) && answer['kind'] === 'terminal' ? answer['admission'] : null;
+  const sent = isRecord(admission) ? admission['receiverSeq'] : null;
+  return typeof sent === 'number' ? sent : null;
+}
+
+/**
+ * The receiver's acknowledgement that a pending revocation took effect (see the head of this file). The seal is checked
+ * before any lock: only an acknowledgement that the composition of the executor read from the live answer of its
+ * receiver is taken, field for field. Under the lock of the run it names, the acknowledgement must answer exactly the
+ * revocation the store holds: its run, its approval, its idempotency key, and the installation of the run's request.
+ * The receiver's place and time are its own (its clock is not compared with the store's); the time of the record is the
+ * store's. A place at or before an admission that the winner of the send recorded, or that a settlement kept, is refused:
+ * the receiver cannot have admitted an operation after a revocation it had already ordered. An admitted operation is not
+ * undone: the run, its attempt and its guard do not move. A repeat of the same acknowledgement is a replay; another
+ * place is refused (`recordRevocationEffect`). The audit is the system's: no person's authority is involved.
+ */
+export async function m4aRecordRevocationAck(
+  u: M4aRunUnit,
+  given: M4aRevocationAckInput,
+): Promise<M4aWrite<M4aRevocationRecord>> {
+  const input = m4aSnapshot(given);
+  const ack = m4aUnsealRevocationAck(input.ack);
+  m4aAssertId(ack.runId, 'The run ID');
+  m4aAssertId(ack.approvalId, 'The approval ID');
+  m4aAssertId(ack.idempotencyKey, 'The idempotency key');
+  const effectiveAt = m4aInstantMs(ack.effectiveAt, 'The receiver time');
+  if (!Number.isSafeInteger(ack.receiverSeq) || ack.receiverSeq < 1) {
+    invalid('The acknowledgement names no place in the receiver order.');
+  }
+  // Which run the revocation is of: read first, then decided on under the lock of that run.
+  const found = await u.revocation(ack.approvalId);
+  if (found === null) {
+    throw new NotFoundError('No revocation of the approval was asked for.');
+  }
+  if (found.runId !== ack.runId) {
+    invalid('The acknowledgement is not of the revocation of this run.');
+  }
+  await u.lockRun(found.runId);
+  const revocation = await u.revocation(ack.approvalId);
+  if (revocation?.runId !== ack.runId) {
+    throw new StateConflictError('The revocation changed while its run was locked.');
+  }
+  const request = await requestOf(u, revocation.runId);
+  if (
+    request.approvalId !== ack.approvalId ||
+    revocation.idempotencyKey !== ack.idempotencyKey ||
+    request.targetEpoch !== ack.targetEpoch
+  ) {
+    invalid('The acknowledgement is not of this revocation request, or of its installation.');
+  }
+  if (revocation.effect === null) {
+    // Read under the lock of the run, which the winner's record of its send takes too.
+    const admitted = sentAdmissionSeq(await u.attempt(request.attemptId));
+    if (admitted !== null && ack.receiverSeq <= admitted) {
+      throw new StateConflictError(
+        'The receiver order puts this revocation before an admission the store holds.',
+      );
+    }
+  }
+  return recordRevocationEffect(u, {
+    approvalId: ack.approvalId,
+    receiverSeq: ack.receiverSeq,
+    effectiveAt,
+  });
 }

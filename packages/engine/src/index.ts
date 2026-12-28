@@ -247,6 +247,8 @@ export {
 } from './m4a/operations.js';
 // The type of a sealed observation only: its issuer is the separate entry `@swellwright/engine/m4a-observation-issuer`.
 export type { M4aSealedObservation } from './m4a/observation-seal.js';
+// The type of a sealed acknowledgement of a revocation only: its issuer is `@swellwright/engine/m4a-revocation-issuer`.
+export type { M4aSealedRevocationAck } from './m4a/revocation-seal.js';
 export {
   MemoryM4aOrchestrationStore,
   MemoryM4aStore,
@@ -270,12 +272,16 @@ export {
   m4aOneTime,
   m4aReadExecution,
   m4aRecordHeldObservation,
+  m4aRecordRevocationAck,
+  m4aRequestRevoke,
   m4aRequestRun,
   m4aReserveForExecution,
   m4aSettle,
   type M4aExecutionRead,
   type M4aExecutionReadInput,
   type M4aHeldObservationInput,
+  type M4aRevocationAckInput,
+  type M4aRevokeInput,
   type M4aAuthority,
   type M4aAuthorityOperation,
   type M4aAuthorityRefusal,

@@ -18,6 +18,7 @@ import {
   M4A_RECEIVER_CRASH_POINTS,
   M4aEmulatedCrash,
   createM4aEmulator,
+  m4aRevokerOf,
   type M4aEmulatorOptions,
   type M4aReceiverEmulator,
 } from './receiver.js';
@@ -79,6 +80,17 @@ const terminal = (answer: M4aDispatchResult | null) => {
 };
 
 const minutes = (n: number): number => n * 60_000;
+
+/** The control plane's request to revoke an approval, for the installation the emulator has unless `extra` names another. */
+const revocationOf = (
+  approvalId: string,
+  extra: { readonly targetEpoch?: number; readonly hostPin?: string } = {},
+) => ({
+  approvalId,
+  targetEpoch: M4A_EMULATOR_DEFAULTS.targetEpoch,
+  hostPin: M4A_EMULATOR_DEFAULTS.hostPin,
+  ...extra,
+});
 
 /** An emulator, a create attempt and its remove, both done. */
 async function createdAndRemoved(options: EnvelopeOptions = {}) {
@@ -403,6 +415,116 @@ describe('the M4a receiver emulator', () => {
   });
 
   describe('revocation', () => {
+    it('is reached beside the port only through the emulator’s own port, and asks the emulator itself', () => {
+      const emulator = make();
+      const other = make({ targetEpoch: M4A_EMULATOR_DEFAULTS.targetEpoch + 1 });
+      const revoker = m4aRevokerOf(emulator.port);
+      assert.ok(revoker !== null);
+      assert.ok(Object.isFrozen(revoker));
+      assert.deepEqual(Object.keys(revoker), ['revoke']);
+      assert.notEqual(m4aRevokerOf(other.port), null);
+      assert.notEqual(m4aRevokerOf(other.port), revoker);
+      // A copy of the port, a wrapper around it, the emulator itself or anything else has none.
+      for (const value of [
+        { ...emulator.port },
+        Object.create(emulator.port) as object,
+        emulator,
+        null,
+        'port',
+      ]) {
+        assert.equal(m4aRevokerOf(value), null);
+      }
+      // The steps' port has its three operations only.
+      assert.deepEqual(Object.keys(emulator.port).sort(), [
+        'dispatchCreate',
+        'dispatchRemove',
+        'mode',
+        'observe',
+      ]);
+      // It orders the revocation in the emulator's own ledger, and its answer names the approval it is about.
+      const made = envelope(emulator, 'apply', 0x10);
+      const ack = revoker.revoke(revocationOf(made.claim.id));
+      assert.deepEqual(ack, emulator.revocation(made.claim.id));
+      assert.ok(ack.state === 'effective');
+      assert.equal(ack.approvalId, made.claim.id);
+      assert.deepEqual(revoker.revoke(revocationOf(made.claim.id)), ack);
+      assert.equal(other.revocation(made.claim.id).state, 'pending');
+    });
+
+    it('orders through its own ledger operation, never through a method of the emulator that can be replaced', async () => {
+      const emulator = make();
+      const revoker = m4aRevokerOf(emulator.port);
+      assert.ok(revoker !== null);
+      const stale = emulator.revoke(id(0x998));
+      assert.ok(stale.state === 'effective');
+      // A replaced method that answers with the acknowledgement of another approval is never asked.
+      let replaced = 0;
+      emulator.revoke = () => {
+        replaced += 1;
+        return stale;
+      };
+      const made = envelope(emulator, 'apply', 0x10);
+      const ack = revoker.revoke(revocationOf(made.claim.id));
+      assert.equal(replaced, 0);
+      assert.ok(ack.state === 'effective');
+      assert.equal(ack.approvalId, made.claim.id);
+      assert.ok(ack.receiverSeq > stale.receiverSeq);
+      assert.deepEqual(emulator.revocation(made.claim.id), ack);
+      assert.deepEqual(refusal(await create(emulator, made)).checks, ['approval_revoked']);
+    });
+
+    it('refuses an installation that is not its own when it writes, a revocation that waited included', async () => {
+      const foreign = 'SHA256:ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkA';
+      for (const expected of [
+        { hostPin: foreign },
+        { targetEpoch: M4A_EMULATOR_DEFAULTS.targetEpoch + 1 },
+      ]) {
+        const emulator = make();
+        const revoker = m4aRevokerOf(emulator.port);
+        assert.ok(revoker !== null);
+        const made = envelope(emulator, 'apply', 0x10);
+        assert.deepEqual(revoker.revoke(revocationOf(made.claim.id, expected)), {
+          state: 'refused',
+        });
+        // One that waits for an admission in hand is checked when its turn comes: it writes nothing then either.
+        let during: ReturnType<typeof revoker.revoke> | null = null;
+        emulator.planDeliveries({
+          pauseAfterCheck: () => {
+            during = revoker.revoke(revocationOf(made.claim.id, expected));
+          },
+        });
+        terminal(await create(emulator, made));
+        assert.deepEqual(during, { state: 'pending' });
+        assert.equal(emulator.revocation(made.claim.id).state, 'pending');
+        assert.equal(
+          emulator.journal().some((entry) => entry.event === 'revocation_effective'),
+          false,
+        );
+        assert.equal(emulator.mutations().creates, 1);
+      }
+    });
+
+    it('meets the planned faults of the control plane’s requests, and counts every request', () => {
+      const emulator = make();
+      const revoker = m4aRevokerOf(emulator.port);
+      assert.ok(revoker !== null);
+      const made = envelope(emulator, 'apply', 0x10);
+      emulator.planRevocations('request_lost', 'transport_error', 'ack_lost');
+      assert.deepEqual(revoker.revoke(revocationOf(made.claim.id)), { state: 'pending' });
+      assert.equal(emulator.revocation(made.claim.id).state, 'pending');
+      assert.throws(() => revoker.revoke(revocationOf(made.claim.id)), /transport/u);
+      assert.equal(emulator.revocation(made.claim.id).state, 'pending');
+      // The answer is lost, and the revocation took its place in the order all the same.
+      assert.deepEqual(revoker.revoke(revocationOf(made.claim.id)), { state: 'pending' });
+      const placed = emulator.revocation(made.claim.id);
+      assert.equal(placed.state, 'effective');
+      assert.deepEqual(revoker.revoke(revocationOf(made.claim.id)), placed);
+      assert.equal(emulator.revocationsAsked(), 4);
+      // A test's own call is not the control plane's request.
+      emulator.revoke(made.claim.id);
+      assert.equal(emulator.revocationsAsked(), 4);
+    });
+
     it('refuses after a revocation that took its place in the order first', async () => {
       const emulator = make();
       const made = envelope(emulator, 'apply', 0x10);

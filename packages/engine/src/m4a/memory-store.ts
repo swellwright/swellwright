@@ -24,9 +24,13 @@ import {
   m4aOneTime,
   m4aReadExecution,
   m4aRecordHeldObservation,
+  m4aRecordRevocationAck,
+  m4aRequestRevoke,
   m4aRequestRun,
   m4aReserveForExecution,
   m4aSettle,
+  type M4aRevocationAckInput,
+  type M4aRevokeInput,
   type M4aCancelInput,
   type M4aCancelResult,
   type M4aClaimInput,
@@ -981,6 +985,29 @@ export class MemoryM4aOrchestrationStore extends MemoryM4aStore implements M4aOr
       { runId: input.claim.runId, attemptId: this.attemptOf(input.claim.runId) },
       null,
       (u) => m4aRecordHeldObservation(u, input),
+    );
+  }
+
+  requestRevoke(given: M4aRevokeInput): Promise<M4aWrite<M4aRevocationRecord>> {
+    const input = m4aSnapshot(given);
+    return this.orchestrate(
+      'requestRevoke',
+      { runId: input.runId, attemptId: this.attemptOf(input.runId) },
+      m4aAuthorityContext(input.authority),
+      (u) => m4aRequestRevoke(u, input),
+    );
+  }
+
+  recordRevocationAck(given: M4aRevocationAckInput): Promise<M4aWrite<M4aRevocationRecord>> {
+    const input = m4aSnapshot(given);
+    // The run the acknowledgement names, for the lookup after an unknown outcome: the store checks it under its lock.
+    const named: unknown = (input.ack as { readonly runId?: unknown } | null | undefined)?.runId;
+    const runId = typeof named === 'string' ? named : null;
+    return this.orchestrate(
+      'recordRevocationAck',
+      { runId, attemptId: runId === null ? null : this.attemptOf(runId) },
+      null,
+      (u) => m4aRecordRevocationAck(u, input),
     );
   }
 }
