@@ -812,11 +812,12 @@ Slice 6 (2026-12-28; read only, no API, database or executor change; execution s
 - The poll is serial: one request at a time, the snapshot and then the events after the last number seen, page by
   page, and the snapshot again even when there is no new event (an approval goes stale without one). A change of run
   starts from nothing: the request under way is stopped (both reads take an abort signal), a late answer for the run
-  before is ignored, and so is one for the same run in another session (the watch is tied to the cache the console makes
-  for each session), which starts again from the first event. Every request is bounded (10 seconds); one that hangs
+  before is ignored. The watch has no notion of a session: the API gives the client no session identity, and the console
+  keeps one cache per account, so a new sign-in of the same account does not restart it (an end of the session shows as
+  a 401, which takes the data away). Every request is bounded (10 seconds); one that hangs
   blocks neither the next poll nor a change of run. A failed poll keeps what was read and marks it out of date; 401, 403
-  and 404 take the data away by their status even when the answer is no error envelope (the two reads ask for that, the
-  shared client is unchanged for every other call); an answer for another run than the one asked for, events that do
+  and 404 take the data away by their status, read from the headers without waiting for the body (an envelope, a page,
+  nothing, or a body that never ends; the two reads ask for that, the shared client is unchanged for every other call); an answer for another run than the one asked for, events that do
   not continue the ones read, and an empty page whose `nextAfter` is not the `after` asked for are refused as invalid
   and never move the cursor.
 - A look at the screen with made-up runs is `apps/web/dev/m4a-preview.html`, served only by the development server

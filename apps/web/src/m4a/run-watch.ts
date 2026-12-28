@@ -1,12 +1,12 @@
 // The reading side of the M4a screen: one run, read by polling. It only ever calls the two read functions it is given.
 //
 // Rules (ADR 0057, Delivery PR 6):
-//   - one poll at a time, and every request of it is bounded: it gets an abort signal, it is stopped when the run or the
-//     session changes or the screen goes, and it fails after `readTimeoutMs`, so a request that hangs blocks nothing;
+//   - one poll at a time, and every request of it is bounded: it gets an abort signal, it is stopped when the run
+//     changes or the screen goes, and it fails after `readTimeoutMs`, so a request that hangs blocks nothing;
 //   - the snapshot and the events are read separately: the snapshot, then the events after the last number seen,
 //     page by page while `hasMore`; the snapshot is read again even when the events page is empty (an approval goes
 //     stale without an event);
-//   - a change of run or of session starts from nothing: the cursor, the events and the data are dropped, the poll
+//   - a change of run starts from nothing: the cursor, the events and the data are dropped, the poll
 //     under way is stopped, and an answer that arrives late for what was before is ignored;
 //   - a failure of the network, a timeout, a refusal of the server or an answer that does not fit the contract keeps
 //     what was read and marks it out of date; 401, 403 and 404 take the data away;
@@ -130,8 +130,6 @@ interface Poll {
 export class RunWatch {
   private snapshot: RunWatchSnapshot = IDLE;
   private generation = 0;
-  /** What the run was opened for (the session): another one is another watch. */
-  private identity: unknown = null;
   private active: Poll | null = null;
   private readonly readTimeoutMs: number;
   private readonly listeners = new Set<() => void>();
@@ -154,16 +152,11 @@ export class RunWatch {
   };
 
   /**
-   * Starts watching a run (or nothing, with `null`) for `identity`, the session the screen belongs to. The same run
-   * and session again change nothing. Another run, or the same run in another session, drops everything read before,
-   * stops the request under way and starts again from the first event.
+   * Starts watching a run (or nothing, with `null`). The same run again changes nothing. Another run drops everything
+   * read before, stops the request under way and starts again from the first event.
    */
-  open(runId: string | null, identity: unknown = null): void {
-    if (runId === this.snapshot.runId && identity === this.identity) {
-      return;
-    }
-    this.identity = identity;
-    if (runId === null && this.snapshot.runId === null) {
+  open(runId: string | null): void {
+    if (runId === this.snapshot.runId) {
       return;
     }
     this.generation += 1;

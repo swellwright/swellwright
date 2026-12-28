@@ -341,19 +341,22 @@ export async function send<T>(
     reportApiReachable();
     return undefined as T;
   }
+  if (refusedByStatus(response.status)) {
+    // A refusal is known from the headers: the body (an envelope, a proxy page, nothing, or one that never ends) is
+    // not waited for, only let go of.
+    reportApiReachable();
+    if (response.status === 401 && path !== '/auth/me' && path !== '/auth/logout') {
+      unauthorizedListener?.();
+    }
+    void response.body?.cancel().catch(() => undefined);
+    throw refusal(response.status);
+  }
   let json: unknown;
   try {
     json = await response.json();
   } catch (error) {
     if (signal?.aborted === true) {
       throw error;
-    }
-    if (refusedByStatus(response.status)) {
-      // A refusal is a refusal even when what came back is no JSON (a proxy page, an empty body).
-      if (response.status === 401 && path !== '/auth/me' && path !== '/auth/logout') {
-        unauthorizedListener?.();
-      }
-      throw refusal(response.status);
     }
     reportApiUnreachable();
     throw new ApiUnreachableError();
@@ -365,9 +368,6 @@ export async function send<T>(
   if (!response.ok) {
     const parsed = ApiErrorSchema.safeParse(json);
     if (!parsed.success) {
-      if (refusedByStatus(response.status)) {
-        throw refusal(response.status);
-      }
       throw new ApiUnreachableError();
     }
     const retry = Number(response.headers.get('retry-after'));

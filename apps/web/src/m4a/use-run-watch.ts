@@ -1,4 +1,3 @@
-import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState, useSyncExternalStore } from 'react';
 
 import { getM4aRun, listM4aRunEvents } from '../api.js';
@@ -32,16 +31,13 @@ export function useRunWatch(runId: string | null): {
     () => new RunWatch({ readRun: getM4aRun, readEvents: listM4aRunEvents }),
   );
   const current = useSyncExternalStore(watch.subscribe, watch.getSnapshot, watch.getSnapshot);
-  // The cache of the signed-in session: the console makes a new one for every session, so what was read for one
-  // session is never shown to the next, even when the same account signs in again.
-  const session = useQueryClient();
 
   useEffect(() => {
-    watch.open(runId, session);
+    watch.open(runId);
     return () => {
       watch.open(null);
     };
-  }, [watch, runId, session]);
+  }, [watch, runId]);
 
   const pollable =
     runId !== null &&

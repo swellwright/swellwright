@@ -187,13 +187,25 @@ describe('the texts of the M4a screen', () => {
       }
     }
     assert.match(resources.en.m4a.headline.rollbackPartial, /only partly confirmed/u);
-    assert.match(resources.en.m4a.headline.rollbackPartial, /Still open/u);
+    assert.match(resources.en.m4a.headline.rollbackPartial, /not confirmed are listed below/u);
     assert.equal(resources.en.m4a.outcome.rollback_partial, 'Rollback only partly confirmed');
     assert.match(resources.ru.m4a.headline.rollbackPartial, /лишь частично/u);
-    assert.match(resources.ru.m4a.headline.rollbackPartial, /Остаётся открытым/u);
-    // The headline points at the list of what is open: the label is the one the screen draws.
-    assert.equal(resources.en.m4a.attempt.unverified, 'Still open');
-    assert.equal(resources.ru.m4a.attempt.unverified, 'Остаётся открытым');
+    assert.match(
+      resources.ru.m4a.headline.rollbackPartial,
+      /Неподтверждённые условия перечислены ниже/u,
+    );
+    // A check can be made and fail: the headline says what is not confirmed, never that a check was not possible.
+    assert.doesNotMatch(
+      resources.en.m4a.headline.rollbackPartial,
+      /could not|couldn't|cannot|unable|not possible/iu,
+    );
+    assert.doesNotMatch(
+      resources.ru.m4a.headline.rollbackPartial,
+      /не удалось|невозможн|не могл/iu,
+    );
+    // The list the headline points at is drawn under this label.
+    assert.equal(resources.en.m4a.attempt.unverified, 'Conditions not confirmed');
+    assert.equal(resources.ru.m4a.attempt.unverified, 'Неподтверждённые условия');
     assert.match(resources.en.m4a.links.rollbackOf, /^Linked source run$/u);
     assert.match(resources.ru.m4a.links.rollbackOf, /^Связанный исходный запуск$/u);
   });

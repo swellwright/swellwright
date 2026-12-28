@@ -132,6 +132,75 @@ describe('the client of the M4a screen', () => {
     }
   }
 
+  /** An answer with the headers of `status` whose body never ends, and the note of whether it was let go of. */
+  function hungBody(status: number): { reply: () => Response; cancelled: () => boolean } {
+    let cancelled = false;
+    return {
+      reply: () =>
+        new Response(
+          new ReadableStream({
+            cancel() {
+              cancelled = true;
+            },
+          }),
+          { status },
+        ),
+      cancelled: () => cancelled,
+    };
+  }
+
+  /** Settles to what `promise` does, or to `'waiting'` when it has done neither after a moment. */
+  const outcomeOf = (promise: Promise<unknown>): Promise<unknown> =>
+    Promise.race([
+      promise.then(
+        () => 'resolved',
+        (error: unknown) => error,
+      ),
+      new Promise<string>((resolve) => {
+        setTimeout(() => {
+          resolve('waiting');
+        }, 200);
+      }),
+    ]);
+
+  for (const status of [401, 403, 404]) {
+    it(`is a refusal of status ${String(status)} from the headers, without waiting for a body that never ends`, async () => {
+      for (const call of [() => getM4aRun(runs.lost.id), () => listM4aRunEvents(runs.lost.id, 0)]) {
+        const answer = hungBody(status);
+        globalThis.fetch = () => Promise.resolve(answer.reply());
+        const outcome = await outcomeOf(call());
+        assert.ok(outcome instanceof ApiRequestError, `not waited: ${String(outcome)}`);
+        assert.equal(outcome.status, status);
+        assert.ok(answer.cancelled(), 'the body is let go of');
+      }
+    });
+
+    it(`takes the data away at once on a ${String(status)} whose body never ends, through the watch`, async () => {
+      const shown = { 401: 'unauthorized', 403: 'forbidden', 404: 'not_found' }[status];
+      let refuse = false;
+      globalThis.fetch = (input: Parameters<typeof fetch>[0]) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        return Promise.resolve(
+          refuse
+            ? hungBody(status).reply()
+            : Response.json(url.includes('/events') ? events.lost : runs.lost),
+        );
+      };
+      const watch = new RunWatch({ readRun: getM4aRun, readEvents: listM4aRunEvents });
+      watch.open(runs.lost.id);
+      await settled(watch);
+      assert.equal(watch.getSnapshot().status, 'ready');
+      refuse = true;
+      void watch.refresh();
+      await settled(watch);
+      assert.equal(watch.getSnapshot().status, shown);
+      assert.equal(watch.getSnapshot().run, null);
+      assert.deepEqual(watch.getSnapshot().events, []);
+      watch.open(null);
+    });
+  }
+
   it('still reads any other failure without an envelope as an API that is not there', async () => {
     for (const status of [500, 502, 503]) {
       globalThis.fetch = () => Promise.resolve(new Response('<html>', { status }));

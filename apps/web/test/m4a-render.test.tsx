@@ -182,7 +182,8 @@ describe('what a screen of a run claims', () => {
         <RunView events={[]} facts={describeRun(view)} onOpenRun={() => undefined} />,
       );
       assert.match(html, /The rollback is only partly confirmed/u);
-      assert.match(html, /Still open/u);
+      assert.match(html, /Conditions not confirmed/u);
+      assert.match(html, /The conditions that are not confirmed are listed below/u);
       assert.match(html, /That unrelated entries are unchanged/u);
       assert.doesNotMatch(html, /marker is gone|has been removed|Partly rolled back/u);
     }
@@ -194,6 +195,8 @@ describe('what a screen of a run claims', () => {
       />,
     );
     assert.match(open, /That the slot is empty/u);
+    assert.match(open, /That the guard is retained/u);
+    assert.match(open, /Held: the slot is blocked/u);
   });
 
   it('names the release of a lost attempt as the release of its guard, and the outcome as recorded', async () => {

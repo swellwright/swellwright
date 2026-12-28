@@ -276,43 +276,6 @@ describe('the polling of an M4a run', () => {
     assert.equal(stand.calls.length, 2, 'nothing more was asked');
   });
 
-  it('stops the request, drops the data and starts from the first event when the session changes', async () => {
-    const stand = manualPorts();
-    const watch = new RunWatch(stand.ports);
-    const first = {};
-    const second = {};
-    watch.open(RUN_A.id, first);
-    await answer(stand, RUN_A, page(1, 3));
-    assert.equal(watch.getSnapshot().cursor, 3);
-
-    // The same run, the same account, and nothing in the address changed: only the session is another.
-    watch.open(RUN_A.id, first);
-    assert.equal(stand.calls.length, 2, 'the same session changes nothing');
-    void watch.refresh();
-    await flush();
-    const underway = last(stand.runs);
-    watch.open(RUN_A.id, second);
-    assert.equal(underway.signal.aborted, true);
-    assert.equal(watch.getSnapshot().cursor, 0);
-    assert.deepEqual(watch.getSnapshot().events, []);
-    assert.equal(watch.getSnapshot().run, null);
-    assert.equal(watch.getSnapshot().status, 'loading');
-
-    underway.settle.resolve(RUN_A);
-    await flush();
-    assert.equal(watch.getSnapshot().run, null, 'the answer of the old session is not shown');
-    last(stand.runs).settle.resolve(RUN_A);
-    await flush();
-    assert.equal(stand.calls.at(-1), `events ${RUN_A.id} after=0`);
-    last(stand.pages).settle.resolve(page(1, 2));
-    await flush();
-    assert.equal(watch.getSnapshot().cursor, 2);
-    assert.deepEqual(
-      watch.getSnapshot().events.map((item) => item.seq),
-      [1, 2],
-    );
-  });
-
   it('stops a request that takes too long, keeps what was read and marks it out of date', async () => {
     const stand = manualPorts();
     const watch = new RunWatch(stand.ports, { readTimeoutMs: 25 });

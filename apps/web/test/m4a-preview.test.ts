@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { M4aEventPageSchema, M4aRunViewSchema, type M4aRunView } from '@swellwright/contracts';
+import {
+  M4A_UNVERIFIED,
+  M4aEventPageSchema,
+  M4aRunViewSchema,
+  type M4aRunView,
+} from '@swellwright/contracts';
 
 import { SCENARIOS, SCENARIO_EVENTS, scenarioEvents } from '../dev/m4a-scenarios.js';
 
@@ -101,6 +106,35 @@ describe('the made-up runs of the M4a preview', () => {
         assert.deepEqual(event.data, { state: 'effective' }, name);
       }
     }
+  });
+
+  it('follow the rule of the engine for a partial rollback: an open slot is an open guard, held', () => {
+    // `m4aPartialUnverified` and the settlement (packages/engine/src/m4a/operations.ts): when the last look does not
+    // show the slot empty, `slot_absent` and `guard_retained` are both open and the guard stays held; unrelated entries
+    // that are not shown unchanged are open too; the list is in the order of `M4A_UNVERIFIED`.
+    const partial = entries.filter(([, run]) => run.attempt?.outcome === 'rollback_partial');
+    assert.ok(partial.length >= 2, 'both the slot-empty and the slot-open cases are shown');
+    let slotOpenCases = 0;
+    for (const [name, run] of partial) {
+      const { attempt } = run;
+      assert.ok(attempt !== null, name);
+      const look = run.observations.at(-1);
+      assert.ok(look !== undefined, name);
+      const slotOpen = look.slot !== 'absent';
+      slotOpenCases += slotOpen ? 1 : 0;
+      const expected = M4A_UNVERIFIED.filter(
+        (item) =>
+          (slotOpen && (item === 'slot_absent' || item === 'guard_retained')) ||
+          (item === 'unrelated_entries_unchanged' && look.unrelatedEntries !== 'unchanged'),
+      );
+      assert.deepEqual(attempt.unverified, expected, name);
+      assert.equal(attempt.guard.state, slotOpen ? 'held' : 'released', name);
+      assert.equal(attempt.guard.releasedAt === null, slotOpen, name);
+      const resolved = log(run).events.find((event) => event.type === 'm4a.attempt.resolved');
+      assert.ok(resolved?.type === 'm4a.attempt.resolved', name);
+      assert.equal(resolved.data.guard, slotOpen ? 'held' : 'released', name);
+    }
+    assert.ok(slotOpenCases >= 1);
   });
 
   it('do not all say the same thing: the log of a run tells what happened to it', () => {

@@ -118,13 +118,21 @@ export const disabledModeRun: M4aRunView = withId(
   0x1006,
 );
 
-/** A rollback whose last look could not tell whether the slot is empty: nothing says that the marker is gone. */
+/**
+ * A rollback whose last look could not tell whether the slot is empty: nothing says that the marker is gone, and by the
+ * rule of the engine (m4aPartialUnverified) an open slot keeps its guard, so the guard is listed as open and held.
+ */
 export const rollbackPartialSlotOpenRun: M4aRunView = withId(
   {
     ...runs.rollbackPartial,
     attempt: {
       ...must(runs.rollbackPartial.attempt),
-      unverified: ['slot_absent', 'unrelated_entries_unchanged'],
+      unverified: ['slot_absent', 'unrelated_entries_unchanged', 'guard_retained'],
+      guard: {
+        state: 'held',
+        since: must(runs.rollbackPartial.attempt).guard.since,
+        releasedAt: null,
+      },
     },
     observations: runs.rollbackPartial.observations.map((look) => ({ ...look, slot: 'unknown' })),
   },
@@ -216,7 +224,8 @@ function eventsOf(run: M4aRunView): M4aEvent[] {
       type: 'm4a.attempt.resolved',
       data: {
         outcome,
-        guard: outcome === 'lost' ? 'held' : 'released',
+        guard:
+          outcome === 'lost' || attempt.unverified.includes('guard_retained') ? 'held' : 'released',
         run_state: runState,
         ...(uncertainty === null ? {} : { uncertainty }),
         ...(failure === null ? {} : { failure }),

@@ -57,7 +57,7 @@ export const m4a = {
     applySucceeded: 'Creation of the marker is confirmed by a fresh observation.',
     rollbackVerified: 'Removal of the marker is confirmed by a fresh observation.',
     rollbackPartial:
-      'The rollback is only partly confirmed. The checks listed under Still open could not be made.',
+      'The rollback is only partly confirmed. The conditions that are not confirmed are listed below.',
     failedRejected: 'The attempt failed: it was refused before it could have any effect.',
     failedAccounted: 'The attempt failed. Everything it did is accounted for.',
     cancelledBeforeSend: 'Cancelled before anything could be sent.',
@@ -338,7 +338,7 @@ export const m4a = {
     outcome: 'Outcome',
     failure: 'Kind of failure',
     uncertainty: 'What is unknown',
-    unverified: 'Still open',
+    unverified: 'Conditions not confirmed',
     guard: 'Slot guard',
     guardSince: 'Guard held since',
     guardReleasedAt: 'Guard released at',
