@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Swellwright API",
-    "version": "0.35.0",
+    "version": "0.36.0",
     "description": "Deploy and operate Remnawave fleets. Unofficial community project.",
     "license": {
       "name": "AGPL-3.0-only",
@@ -69,7 +69,7 @@
     },
     {
       "name": "runs",
-      "description": "Runs of the workflow engine. For now only the read side of the one M4a action on a disposable lab target (ADR 0057): a run and its events, read from committed records. No route starts, approves, revokes, cancels or rolls back a run yet."
+      "description": "Runs of the workflow engine. For now only the one M4a action on a disposable lab target (ADR 0057): a run and its events, read from committed records, and the commands of the owner (ask for a run or its rollback, approve, reject, revoke, resolve a lost attempt). In this build every command answers `m4a_disabled` and writes nothing; no route cancels, retries or resumes a run."
     },
     {
       "name": "dashboard",
@@ -8688,6 +8688,218 @@
         "x-sw-permission": "runs:read"
       }
     },
+    "/runs/m4a": {
+      "post": {
+        "operationId": "createM4aRun",
+        "tags": [
+          "runs"
+        ],
+        "summary": "Ask for a run of the M4a lab action",
+        "responses": {
+          "200": {
+            "description": "The run this key asked for before, as it is now.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/M4aRunView"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "The new run, waiting for its approval.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/M4aRunView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Asks for a run of `lab.marker.create.v1` on the configured disposable target. The body is only the idempotency key: the server plans the run, and the run waits for an approval (`awaiting_approval`). 201 for a new run, 200 for a repeat of the key (the run of the first request, as it is now). Only the owner may call it, with a signed-in cookie session (an API token never can), and `runs:execute` alone is not enough. The checks come in this order: the origin, the session, the permission, the owner role, the step-up where one is needed, then the body and the path against the contract; a request that fails one of them reaches no store. **In this build no execution is composed: every request that passes them answers 503 `m4a_disabled` (`details.reason: build_disabled`), writes nothing, reads no run, and says nothing about whether one exists.** What follows is what a command does where an execution is composed (the emulator of the receiver on a test stand; no host is ever contacted). The command is derived on the server from this route, the session and the validated body, never from a field of the client: the server chooses every identifier, plans the run itself and checks the session again under the locks of the run, the key and the slot, a repeat included (a live session of an active owner of the same credential epoch, and a fresh step-up where one is needed). The authority of the session is sealed for exactly that command (its body, and for a rollback the run of its path): it can stand for nothing else. A repeat of the idempotency key with the same content by the same person returns what it recorded, writes nothing and asks the receiver nothing; a key used with other content, or by another person, is 409 `m4a_idempotency_mismatch`. Every identifier of the path and the body is a UUID in its lower-case form: another spelling is 400 `validation_failed`, never folded. Errors: 400 `validation_failed` (`details.issues` names only the paths and the kinds of the problems), 400 `m4a_self_approval_unconfirmed` for an approval by the owner of their own request without `confirmSelfApproval: true` (nothing is written), 401, 403 `forbidden` or `step_up_required`, 404 for an unknown run, 409 with an M4a code (`M4aError`, its text from the catalogue and its closed details; `m4a_guard_held` names the attempt that holds the slot) or `conflict` when the run is not in a state that allows the command (a revocation of an approval not granted yet among them), 503 `m4a_disabled`, and 503 `write_unknown` when the commit is not known to have happened: nothing about a send follows from it; repeat the request with the same key, then read the run. A failure inside the server is 500 `internal_error`, and neither the answer nor the server log carries what the database said.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateM4aRunRequest"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "x-sw-permission": "runs:execute",
+        "x-sw-owner-only": true
+      }
+    },
+    "/runs/{id}/rollback": {
+      "post": {
+        "operationId": "requestM4aRollback",
+        "tags": [
+          "runs"
+        ],
+        "summary": "Ask for the rollback of an M4a run",
+        "responses": {
+          "200": {
+            "description": "The rollback run this key asked for before, as it is now.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/M4aRunView"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "The new rollback run, waiting for its approval.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/M4aRunView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Asks for a new, linked run of `lab.marker.remove.v1` that undoes the successful create attempt `sourceAttemptId` of the run in the path; it needs an approval of its own. The attempt must be the one of that run: the store checks it inside the transaction that writes the request, before anything is written, and again for a repeat; an attempt of another run, or none, is 409 `m4a_rollback_unavailable`. 201 for the new rollback run, 200 for a repeat of the key; the answer is the view of the rollback run, not of the run in the path. Only the owner may call it, with a signed-in cookie session (an API token never can), and `runs:execute` alone is not enough. The checks come in this order: the origin, the session, the permission, the owner role, the step-up where one is needed, then the body and the path against the contract; a request that fails one of them reaches no store. **In this build no execution is composed: every request that passes them answers 503 `m4a_disabled` (`details.reason: build_disabled`), writes nothing, reads no run, and says nothing about whether one exists.** What follows is what a command does where an execution is composed (the emulator of the receiver on a test stand; no host is ever contacted). The command is derived on the server from this route, the session and the validated body, never from a field of the client: the server chooses every identifier, plans the run itself and checks the session again under the locks of the run, the key and the slot, a repeat included (a live session of an active owner of the same credential epoch, and a fresh step-up where one is needed). The authority of the session is sealed for exactly that command (its body, and for a rollback the run of its path): it can stand for nothing else. A repeat of the idempotency key with the same content by the same person returns what it recorded, writes nothing and asks the receiver nothing; a key used with other content, or by another person, is 409 `m4a_idempotency_mismatch`. Every identifier of the path and the body is a UUID in its lower-case form: another spelling is 400 `validation_failed`, never folded. Errors: 400 `validation_failed` (`details.issues` names only the paths and the kinds of the problems), 400 `m4a_self_approval_unconfirmed` for an approval by the owner of their own request without `confirmSelfApproval: true` (nothing is written), 401, 403 `forbidden` or `step_up_required`, 404 for an unknown run, 409 with an M4a code (`M4aError`, its text from the catalogue and its closed details; `m4a_guard_held` names the attempt that holds the slot) or `conflict` when the run is not in a state that allows the command (a revocation of an approval not granted yet among them), 503 `m4a_disabled`, and 503 `write_unknown` when the commit is not known to have happened: nothing about a send follows from it; repeat the request with the same key, then read the run. A failure inside the server is 500 `internal_error`, and neither the answer nor the server log carries what the database said.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "string",
+              "allOf": [
+                {
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                },
+                {
+                  "pattern": "^[0-9a-f-]{36}$"
+                }
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RequestM4aRollbackRequest"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "x-sw-permission": "runs:execute",
+        "x-sw-owner-only": true
+      }
+    },
+    "/runs/{id}/decisions": {
+      "post": {
+        "operationId": "decideM4aRun",
+        "tags": [
+          "runs"
+        ],
+        "summary": "Approve, reject or revoke an M4a run, or resolve its lost attempt",
+        "responses": {
+          "200": {
+            "description": "The run after the decision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/M4aRunView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "description": "`approve` names the plan hash and the envelope hash it saw (`confirmSelfApproval` when the owner approves their own request) and moves the run on; `reject` ends it; `revoke` asks to revoke the granted approval, which stays `pending` until the receiver orders it (the answer never says it took effect on its own: the view shows what was recorded; a repeat of the same revocation replays it and is not passed to the receiver again); `resolve_no_effect` releases the guard of the run's `lost` attempt on evidence the server already holds (`evidenceId`), and the attempt stays `lost`. `approve` and `resolve_no_effect` need a fresh step-up (`x-sw-step-up-when`), `reject` and `revoke` do not. The answer is the view of the run. Only the owner may call it, with a signed-in cookie session (an API token never can), and `runs:execute` alone is not enough. The checks come in this order: the origin, the session, the permission, the owner role, the step-up where one is needed, then the body and the path against the contract; a request that fails one of them reaches no store. **In this build no execution is composed: every request that passes them answers 503 `m4a_disabled` (`details.reason: build_disabled`), writes nothing, reads no run, and says nothing about whether one exists.** What follows is what a command does where an execution is composed (the emulator of the receiver on a test stand; no host is ever contacted). The command is derived on the server from this route, the session and the validated body, never from a field of the client: the server chooses every identifier, plans the run itself and checks the session again under the locks of the run, the key and the slot, a repeat included (a live session of an active owner of the same credential epoch, and a fresh step-up where one is needed). The authority of the session is sealed for exactly that command (its body, and for a rollback the run of its path): it can stand for nothing else. A repeat of the idempotency key with the same content by the same person returns what it recorded, writes nothing and asks the receiver nothing; a key used with other content, or by another person, is 409 `m4a_idempotency_mismatch`. Every identifier of the path and the body is a UUID in its lower-case form: another spelling is 400 `validation_failed`, never folded. Errors: 400 `validation_failed` (`details.issues` names only the paths and the kinds of the problems), 400 `m4a_self_approval_unconfirmed` for an approval by the owner of their own request without `confirmSelfApproval: true` (nothing is written), 401, 403 `forbidden` or `step_up_required`, 404 for an unknown run, 409 with an M4a code (`M4aError`, its text from the catalogue and its closed details; `m4a_guard_held` names the attempt that holds the slot) or `conflict` when the run is not in a state that allows the command (a revocation of an approval not granted yet among them), 503 `m4a_disabled`, and 503 `write_unknown` when the commit is not known to have happened: nothing about a send follows from it; repeat the request with the same key, then read the run. A failure inside the server is 500 `internal_error`, and neither the answer nor the server log carries what the database said.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "string",
+              "allOf": [
+                {
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                },
+                {
+                  "pattern": "^[0-9a-f-]{36}$"
+                }
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/M4aDecisionRequest"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "x-sw-permission": "runs:execute",
+        "x-sw-owner-only": true,
+        "x-sw-step-up-when": {
+          "field": "decision",
+          "values": [
+            "approve",
+            "resolve_no_effect"
+          ]
+        }
+      }
+    },
     "/panel/api-console/operations": {
       "get": {
         "operationId": "listPanelConsoleOperations",
@@ -8885,6 +9097,20 @@
           "snapshot_other_panel",
           "snapshot_too_large",
           "snapshot_corrupt",
+          "write_unknown",
+          "m4a_disabled",
+          "m4a_disarmed",
+          "m4a_unsupported_action",
+          "m4a_approval_stale",
+          "m4a_decision_conflict",
+          "m4a_idempotency_mismatch",
+          "m4a_slot_blocked",
+          "m4a_guard_held",
+          "m4a_commit_unknown",
+          "m4a_admission_refused",
+          "m4a_rollback_unavailable",
+          "m4a_resolution_refused",
+          "m4a_self_approval_unconfirmed",
           "internal_error"
         ]
       },
@@ -26851,6 +27077,229 @@
           "hasMore"
         ],
         "additionalProperties": false
+      },
+      "CreateM4aRunRequest": {
+        "type": "object",
+        "properties": {
+          "idempotencyKey": {
+            "type": "string",
+            "allOf": [
+              {
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "pattern": "^[0-9a-f-]{36}$"
+              }
+            ],
+            "description": "Chosen by the client. A repeat with the same key and the same content returns the recorded outcome; the same key with other content is refused."
+          }
+        },
+        "required": [
+          "idempotencyKey"
+        ],
+        "additionalProperties": false,
+        "description": "Asks for a run of `lab.marker.create.v1` on the configured disposable target. There is nothing else to say: the server builds the plan."
+      },
+      "RequestM4aRollbackRequest": {
+        "type": "object",
+        "properties": {
+          "idempotencyKey": {
+            "type": "string",
+            "allOf": [
+              {
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "pattern": "^[0-9a-f-]{36}$"
+              }
+            ],
+            "description": "Chosen by the client. A repeat with the same key and the same content returns the recorded outcome; the same key with other content is refused."
+          },
+          "sourceAttemptId": {
+            "type": "string",
+            "allOf": [
+              {
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "pattern": "^[0-9a-f-]{36}$"
+              }
+            ],
+            "description": "The exact successful create attempt to undo."
+          }
+        },
+        "required": [
+          "idempotencyKey",
+          "sourceAttemptId"
+        ],
+        "additionalProperties": false,
+        "description": "Asks for a new, linked run of `lab.marker.remove.v1` that undoes one successful create attempt. It needs its own approval."
+      },
+      "M4aDecisionRequest": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "decision": {
+                "type": "string",
+                "const": "approve"
+              },
+              "idempotencyKey": {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  },
+                  {
+                    "pattern": "^[0-9a-f-]{36}$"
+                  }
+                ],
+                "description": "Chosen by the client. A repeat with the same key and the same content returns the recorded outcome; the same key with other content is refused."
+              },
+              "planHash": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "envelopeHash": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "confirmSelfApproval": {
+                "description": "Required when the person who approves is the one who asked: a deliberate choice, recorded.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "decision",
+              "idempotencyKey",
+              "planHash",
+              "envelopeHash"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "decision": {
+                "type": "string",
+                "const": "reject"
+              },
+              "idempotencyKey": {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  },
+                  {
+                    "pattern": "^[0-9a-f-]{36}$"
+                  }
+                ],
+                "description": "Chosen by the client. A repeat with the same key and the same content returns the recorded outcome; the same key with other content is refused."
+              },
+              "planHash": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            },
+            "required": [
+              "decision",
+              "idempotencyKey",
+              "planHash"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "decision": {
+                "type": "string",
+                "const": "revoke"
+              },
+              "idempotencyKey": {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  },
+                  {
+                    "pattern": "^[0-9a-f-]{36}$"
+                  }
+                ],
+                "description": "Chosen by the client. A repeat with the same key and the same content returns the recorded outcome; the same key with other content is refused."
+              },
+              "approvalId": {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  },
+                  {
+                    "pattern": "^[0-9a-f-]{36}$"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "decision",
+              "idempotencyKey",
+              "approvalId"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "decision": {
+                "type": "string",
+                "const": "resolve_no_effect"
+              },
+              "idempotencyKey": {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  },
+                  {
+                    "pattern": "^[0-9a-f-]{36}$"
+                  }
+                ],
+                "description": "Chosen by the client. A repeat with the same key and the same content returns the recorded outcome; the same key with other content is refused."
+              },
+              "attemptId": {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  },
+                  {
+                    "pattern": "^[0-9a-f-]{36}$"
+                  }
+                ],
+                "description": "The original `lost` attempt."
+              },
+              "evidenceId": {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  },
+                  {
+                    "pattern": "^[0-9a-f-]{36}$"
+                  }
+                ],
+                "description": "The evidence record the server holds for that attempt. It points at a record; it carries no claim of the client."
+              }
+            },
+            "required": [
+              "decision",
+              "idempotencyKey",
+              "attemptId",
+              "evidenceId"
+            ],
+            "additionalProperties": false
+          }
+        ],
+        "description": "A person approves a specific plan and envelope, rejects a plan, revokes an approval, or, for a `lost` attempt, resolves it as `proven_no_effect` on evidence the server holds. An approval names the hashes it saw: if either changed meanwhile the answer is `m4a_approval_stale`. Every approval and every resolution also needs a fresh step-up on the session."
       }
     },
     "securitySchemes": {

@@ -13,7 +13,10 @@ import {
   M4A_ERROR_CODES,
   M4A_ERROR_MESSAGES,
   M4A_ERROR_REASONS,
+  M4A_ERROR_STATUS,
   M4A_EVENTS_PAGE_MAX,
+  M4A_KEPT_ERROR_CODES,
+  M4A_WRITE_UNKNOWN_MESSAGE,
   M4A_FIXTURES,
   M4A_MODES,
   M4A_RUN_STATES,
@@ -26,6 +29,7 @@ import {
   M4aEventPageSchema,
   M4aEventSchema,
   M4aEventsQuerySchema,
+  M4aKeptErrorCodeSchema,
   M4aObservationViewSchema,
   M4aPlanSchema,
   M4aReceiverRefusalSchema,
@@ -2006,6 +2010,43 @@ describe('M4a errors', () => {
     refused(M4aErrorSchema, changed(stale, [['error', 'code'], 'm4a_unknown']), 'error.code');
     refused(M4aErrorSchema, changed(stale, [['error', 'details', 'path'], '/x']), 'error.details');
   });
+
+  it('take the request IDs the server keeps from a request, a dot included', () => {
+    // The request context keeps an incoming `x-request-id` of `[A-Za-z0-9._-]{1,64}` (apps/api `http.ts`).
+    for (const requestId of ['trace.0193f5a0', 'a', 'x'.repeat(64), 'A-b_c.9']) {
+      accepted(M4aErrorSchema, changed(errors.slotBlocked, [['error', 'requestId'], requestId]));
+    }
+    for (const requestId of ['', 'x'.repeat(65), 'a/b', 'a b', 'a:b']) {
+      refused(
+        M4aErrorSchema,
+        changed(errors.slotBlocked, [['error', 'requestId'], requestId]),
+        'error.requestId',
+      );
+    }
+  });
+
+  it('have one HTTP status each: 400, 409 or 503', () => {
+    assert.deepEqual(Object.keys(M4A_ERROR_STATUS).sort(), [...M4A_ERROR_CODES].sort());
+    assert.deepEqual(
+      M4A_ERROR_CODES.filter((code) => M4A_ERROR_STATUS[code] === 503),
+      ['m4a_disabled', 'm4a_disarmed', 'm4a_commit_unknown'],
+    );
+    assert.deepEqual(
+      M4A_ERROR_CODES.filter((code) => M4A_ERROR_STATUS[code] === 400),
+      ['m4a_unsupported_action', 'm4a_self_approval_unconfirmed'],
+    );
+    // An unconfirmed self-approval names the field the owner must send. It is refused before anything is written, so
+    // it is no code of a kept refusal: those are exactly the list the database checks.
+    assert.match(M4A_ERROR_MESSAGES.m4a_self_approval_unconfirmed, /confirmSelfApproval/u);
+    assert.deepEqual(
+      M4A_ERROR_CODES.filter((code) => !(M4A_KEPT_ERROR_CODES as readonly string[]).includes(code)),
+      ['m4a_self_approval_unconfirmed'],
+    );
+    assert.equal(M4aKeptErrorCodeSchema.safeParse('m4a_self_approval_unconfirmed').success, false);
+    // The text of an unknown commit of a command says nothing of a send: that is the reservation's code.
+    assert.ok(!/sent/iu.test(M4A_WRITE_UNKNOWN_MESSAGE));
+    assert.match(M4A_ERROR_MESSAGES.m4a_commit_unknown, /Nothing was sent/u);
+  });
 });
 
 describe('M4a and the registry', () => {
@@ -2014,7 +2055,7 @@ describe('M4a and the registry', () => {
     assert.equal(new Set(M4A_RUN_STATES).size, 13);
   });
 
-  it('registers exactly the two read routes (PR 5a) and no error code; the API document names M4a only there and among the audit actions', () => {
+  it('registers exactly the two reads (PR 5a) and the three commands (PR 5b), and the codes of M4a among the error codes; the API document names M4a only there and among the audit actions', () => {
     const own = routes.filter(
       (route) =>
         /m4a|marker/iu.test(`${route.operationId} ${route.path}`) ||
@@ -2022,43 +2063,77 @@ describe('M4a and the registry', () => {
     );
     assert.deepEqual(
       own.map((route) => `${route.method} ${route.path} ${route.operationId}`),
-      ['get /runs/{id} getM4aRun', 'get /runs/{id}/events listM4aRunEvents'],
+      [
+        'get /runs/{id} getM4aRun',
+        'get /runs/{id}/events listM4aRunEvents',
+        'post /runs/m4a createM4aRun',
+        'post /runs/{id}/rollback requestM4aRollback',
+        'post /runs/{id}/decisions decideM4aRun',
+      ],
     );
-    // A run is read by whoever may read runs, a session or a token that carries the grant; neither asks for a code.
+    // A run is read by whoever may read runs, a session or a token that carries the grant; neither asks for a code. A
+    // command is the owner's, with a cookie session; only an approval and a resolution ask for a fresh code.
     const shapes = own.map((route) => {
       const def = route as {
         readonly auth: string;
         readonly permission?: string;
         readonly stepUp?: unknown;
+        readonly ownerOnly?: unknown;
+        readonly stepUpWhen?: unknown;
+        readonly request?: { readonly body?: unknown };
         readonly responses: Readonly<Record<string, { readonly schema?: unknown }>>;
       };
       return {
         auth: def.auth,
         permission: def.permission,
         stepUp: 'stepUp' in def,
+        ownerOnly: def.ownerOnly === true,
+        stepUpWhen: def.stepUpWhen ?? null,
+        body: def.request?.body ?? null,
         statuses: Object.keys(def.responses),
-        schema: def.responses['200']?.schema,
+        schemas: Object.values(def.responses).map((response) => response.schema),
       };
     });
+    const read = { auth: 'any', permission: 'runs:read', stepUp: false, ownerOnly: false };
+    const command = { auth: 'session', permission: 'runs:execute', stepUp: false, ownerOnly: true };
     assert.deepEqual(
-      shapes.map(({ auth, permission, stepUp, statuses }) => ({
+      shapes.map(({ auth, permission, stepUp, ownerOnly, stepUpWhen, body, statuses }) => ({
         auth,
         permission,
         stepUp,
+        ownerOnly,
+        stepUpWhen,
+        body,
         statuses,
       })),
-      [0, 1].map(() => ({
-        auth: 'any',
-        permission: 'runs:read',
-        stepUp: false,
-        statuses: ['200'],
-      })),
+      [
+        { ...read, stepUpWhen: null, body: null, statuses: ['200'] },
+        { ...read, stepUpWhen: null, body: null, statuses: ['200'] },
+        { ...command, stepUpWhen: null, body: CreateM4aRunRequestSchema, statuses: ['200', '201'] },
+        {
+          ...command,
+          stepUpWhen: null,
+          body: RequestM4aRollbackRequestSchema,
+          statuses: ['200', '201'],
+        },
+        {
+          ...command,
+          stepUpWhen: { field: 'decision', values: ['approve', 'resolve_no_effect'] },
+          body: M4aDecisionRequestSchema,
+          statuses: ['200'],
+        },
+      ],
     );
-    assert.equal(shapes[0]?.schema, M4aRunViewSchema);
-    assert.equal(shapes[1]?.schema, M4aEventPageSchema);
-    for (const code of M4A_ERROR_CODES) {
-      assert.ok(!(ERROR_CODES as readonly string[]).includes(code), code);
+    assert.deepEqual(shapes[0]?.schemas, [M4aRunViewSchema]);
+    assert.deepEqual(shapes[1]?.schemas, [M4aEventPageSchema]);
+    for (const shape of shapes.slice(2)) {
+      assert.ok(shape.schemas.every((schema) => schema === M4aRunViewSchema));
     }
+    // Every code of M4a is an error code of the API, once; a write whose commit is unknown has its own, general code.
+    for (const code of M4A_ERROR_CODES) {
+      assert.equal(ERROR_CODES.filter((known) => known === code).length, 1, code);
+    }
+    assert.ok((ERROR_CODES as readonly string[]).includes('write_unknown'));
     // The executor writes the first M4a records of the product (slice 4b.2): their audit actions are in the catalogue.
     const actions = AUDIT_ACTIONS.filter((action) => action.startsWith('m4a.'));
     assert.deepEqual([...actions].sort(), [
@@ -2081,15 +2156,20 @@ describe('M4a and the registry', () => {
       type: 'string',
       enum: [...AUDIT_ACTIONS],
     });
-    // Anywhere else than the two routes, their schemas and their tag, the document does not mention M4a.
+    assert.deepEqual(openApi.components.schemas['ErrorCode'], {
+      type: 'string',
+      enum: [...ERROR_CODES],
+    });
+    // Anywhere else than the five routes, their schemas, the error codes and their tag, the document does not mention M4a.
     const others = Object.fromEntries(
       Object.entries(openApi.components.schemas).filter(
-        ([name]) => name !== 'AuditAction' && !name.startsWith('M4a'),
+        ([name]) => !['AuditAction', 'ErrorCode'].includes(name) && !name.includes('M4a'),
       ),
     );
+    const M4A_PATHS = ['/runs/{id}', '/runs/{id}/events', '/runs/m4a', '/runs/{id}/rollback'];
     const paths = Object.fromEntries(
       Object.entries(openApi.paths).filter(
-        ([path]) => path !== '/runs/{id}' && path !== '/runs/{id}/events',
+        ([path]) => !M4A_PATHS.includes(path) && path !== '/runs/{id}/decisions',
       ),
     );
     const rest = JSON.stringify({
@@ -2098,7 +2178,20 @@ describe('M4a and the registry', () => {
       tags: openApi.tags.filter((tag) => tag.name !== 'runs'),
       components: { ...openApi.components, schemas: others },
     });
-    assert.ok(!/m4a/iu.test(rest), 'the API document names M4a only where its read routes are');
+    assert.ok(!/m4a/iu.test(rest), 'the API document names M4a only where its routes are');
+    // The commands are marked for a reader and a generated client: the owner only, and the step-up of two decisions.
+    const commands = openApi.paths as Record<string, Record<string, Record<string, unknown>>>;
+    for (const path of ['/runs/m4a', '/runs/{id}/rollback', '/runs/{id}/decisions']) {
+      const op = commands[path]?.['post'];
+      assert.equal(op?.['x-sw-owner-only'], true, path);
+      assert.equal(op['x-sw-permission'], 'runs:execute', path);
+      assert.equal(op['x-sw-step-up'], undefined, path);
+    }
+    assert.deepEqual(commands['/runs/{id}/decisions']?.['post']?.['x-sw-step-up-when'], {
+      field: 'decision',
+      values: ['approve', 'resolve_no_effect'],
+    });
+    assert.equal(commands['/runs/m4a']?.['post']?.['x-sw-step-up-when'], undefined);
     // What the two routes reach is the contract's own: the run view and the page of events, by reference.
     assert.ok('M4aRunView' in openApi.components.schemas);
     assert.ok('M4aEventPage' in openApi.components.schemas);

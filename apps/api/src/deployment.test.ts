@@ -134,16 +134,26 @@ describe('the container image', () => {
     const removed = (file: string): boolean => patterns.some((pattern) => pattern.test(file));
     // The record-only writers exist, and every file the compiler makes of them is removed with the tests.
     assert.ok(existsSync(join(root, 'apps/api/src/m4a/m4a-records.test.support.ts')));
+    // So does the composition of the commands for a test (PR 5b): the image has only the disabled port.
+    assert.ok(existsSync(join(root, 'apps/api/src/m4a/m4a-commands.test.support.ts')));
     for (const file of [
       'm4a-records.test.support.js',
       'm4a-records.test.support.d.ts',
       'm4a-records.test.support.js.map',
+      'm4a-commands.test.support.js',
+      'm4a-commands.test.support.d.ts',
+      'm4a-commands.test.support.js.map',
       'prisma-m4a-store.test.js',
     ]) {
       assert.equal(removed(file), true, `${file} is not in the image`);
     }
     // What the server runs stays.
-    for (const file of ['prisma-m4a-store.js', 'prisma-m4a-orchestration.js', 'm4a-authority.js']) {
+    for (const file of [
+      'prisma-m4a-store.js',
+      'prisma-m4a-orchestration.js',
+      'm4a-http-commands.js',
+      'm4a-command.controller.js',
+    ]) {
       assert.equal(removed(file), false, `${file} is in the image`);
     }
     // The server's code comes from that stage, after the removal.

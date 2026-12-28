@@ -2,7 +2,7 @@
 
 Pre-alpha, not a production release. Phases 1–3 are largely built, phase 4 has its engine
 core and protective slices but no workflow a person can start, and phases 5–10 have not
-begun. Status as of 2026-12-26, `main` at `c3657fb`. API description version: 0.35.0.
+begun. Status as of 2026-12-26, `main` at `c3657fb`. API description version: 0.36.0.
 Current code, contracts and accepted ADRs establish what is implemented; the design
 documents describe the target.
 
@@ -103,10 +103,16 @@ session or token with `runs:read`; they ask no receiver and write nothing. An ap
 time ran out shows as stale until the receiver's record of an admission is proven (a claimed
 send alone is not one), and a database failure is logged as a fixed error with only its class
 and Prisma code. A migration (`20261228120000_m4a_read_indexes`) adds two plain indexes for
-these reads and nothing else. No route starts,
-approves, revokes, cancels or rolls back a run, and there is no screen or real receiver; no
-action has been run and no host was contacted: the emulator proves nothing about a server, its
-clock or a restore.
+these reads and nothing else. Three command routes exist (PR 5b, OpenAPI 0.36.0):
+`POST /runs/m4a`, `POST /runs/{id}/rollback` and `POST /runs/{id}/decisions` (approve, reject,
+revoke, resolve a lost attempt), for the owner only, with a cookie session, `runs:execute` and a
+fresh step-up for an approval or a resolution. **In every build they answer 503 `m4a_disabled`
+after those checks and write or read nothing**: only tests compose a port that carries the
+commands out, against the emulator. The authority of a command is bound to the one HTTP request
+and its route, and a rollback is checked inside its transaction against the run of its path. No
+route cancels, retries or resumes a run, and there is no screen or real receiver; no action has
+been run and no host was contacted: the emulator proves nothing about a server, its clock or a
+restore.
 
 The M4 rollback criterion ("restores the pre-run snapshot") is read as
 [ADR 0054](../adr/0054-m4-policy-admission-and-recovery.md) defines it: restore only the

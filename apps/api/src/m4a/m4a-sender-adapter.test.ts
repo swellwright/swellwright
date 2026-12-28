@@ -11,6 +11,7 @@ import {
   FenceLostError,
   InvalidDataError,
   M4aCommitUnknownError,
+  M4aRefusedError,
   MemoryEngineDatabase,
   MemoryM4aOrchestrationStore,
   MemoryRunStore,
@@ -20,7 +21,13 @@ import {
   type M4aStoreHooks,
   type NewM4aOutcome,
 } from '@swellwright/engine';
-import { m4aAuthorityFor, m4aIds, m4aRunIdsOf, m4aSessionRow } from '@swellwright/engine/testing';
+import {
+  m4aAuthorityFor,
+  m4aCommandBound,
+  m4aIds,
+  m4aRunIdsOf,
+  m4aSessionRow,
+} from '@swellwright/engine/testing';
 import {
   DISABLED_M4A_RECEIVER,
   M4A_STEP_KEYS,
@@ -137,9 +144,9 @@ function stand(options: { readonly read?: ReadPatch } = {}) {
       return value;
     },
   };
-  const store = new MemoryM4aOrchestrationStore(database, m4aRunPlanner(CONFIG, evidence), {
-    hooks,
-  });
+  const store = m4aCommandBound(
+    new MemoryM4aOrchestrationStore(database, m4aRunPlanner(CONFIG, evidence), { hooks }),
+  );
   const runs = new MemoryRunStore(database);
   database.sessions.set(OWNER_SESSION, m4aSessionRow(OWNER_SESSION, OWNER));
   database.sessions.set(REQUESTER_SESSION, m4aSessionRow(REQUESTER_SESSION, REQUESTER));
@@ -170,13 +177,16 @@ function stand(options: { readonly read?: ReadPatch } = {}) {
 type Stand = ReturnType<typeof stand>;
 
 /**
- * The n-th apply (or the rollback of the attempt `rollbackOf`), requested, approved by another owner (or by its own,
- * confirmed), claimed with its locks, reserved.
+ * The n-th apply (or the rollback of the attempt of the run `rollbackOf`, asked for through that run), requested,
+ * approved by another owner (or by its own, confirmed), claimed with its locks, reserved.
  */
 async function reservedRun(
   t: Stand,
   n: number,
-  options: { readonly self?: boolean; readonly rollbackOf?: string } = {},
+  options: {
+    readonly self?: boolean;
+    readonly rollbackOf?: { readonly run: string; readonly attempt: string };
+  } = {},
 ) {
   const ids = m4aIds(n);
   const [session, requester] =
@@ -185,7 +195,8 @@ async function reservedRun(
     request:
       options.rollbackOf === undefined
         ? { idempotencyKey: ids.key }
-        : { idempotencyKey: ids.key, sourceAttemptId: options.rollbackOf },
+        : { idempotencyKey: ids.key, sourceAttemptId: options.rollbackOf.attempt },
+    ...(options.rollbackOf === undefined ? {} : { sourceRunId: options.rollbackOf.run }),
     ids: m4aRunIdsOf(n),
     authority: m4aAuthorityFor('request', ids.key, session, requester),
   });
@@ -518,7 +529,7 @@ describe('the facts an M4a step sends on', () => {
         },
         authority: m4aAuthorityFor('approve', ids.run, OWNER_SESSION, OWNER),
       }),
-      InvalidDataError,
+      (error) => error instanceof M4aRefusedError && error.code === 'm4a_self_approval_unconfirmed',
     );
     assert.equal(await refused.store.getDecision(ids.run), null);
     // With it, the approval is a confirmed self-approval, and the step sends on it.
@@ -1314,7 +1325,7 @@ describe('the trusted source of an M4a observation', () => {
         },
         takenAt: t.clock(),
       };
-      const { plan, claim, ids } = await reservedRun(t, 43, { rollbackOf: apply.ids.attempt });
+      const { plan, claim, ids } = await reservedRun(t, 43, { rollbackOf: apply.ids });
       const scope = scopeOf(t, claim, plan);
       const removed = await create(scope);
       assert.deepEqual([removed.dispatch, removed.result.kind], ['sent', 'terminal'], order);

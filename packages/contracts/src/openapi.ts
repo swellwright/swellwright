@@ -319,6 +319,7 @@ import {
   FleetHealthStateSchema,
 } from './dashboard.js';
 import {
+  CreateM4aRunRequestSchema,
   M4aActionSchema,
   M4aActorSchema,
   M4aAdmissionSchema,
@@ -327,6 +328,7 @@ import {
   M4aAttemptPhaseSchema,
   M4aAttemptViewSchema,
   M4aBindingSchema,
+  M4aDecisionRequestSchema,
   M4aDirectionSchema,
   M4aEventPageSchema,
   M4aEventSchema,
@@ -346,6 +348,7 @@ import {
   M4aUncertaintySchema,
   M4aUnverifiedSchema,
   M4aVerificationSchema,
+  RequestM4aRollbackRequestSchema,
 } from './m4a.js';
 import { SessionListSchema, SessionSummarySchema, SessionsRevokedSchema } from './sessions.js';
 import {
@@ -364,7 +367,7 @@ import {
 } from './system.js';
 
 /** Version of the API description. Bump it with every contract change (oasdiff checks the rules). */
-export const OPENAPI_INFO_VERSION = '0.35.0';
+export const OPENAPI_INFO_VERSION = '0.36.0';
 
 /** Named schemas that appear under `components.schemas`. Every response schema must be listed here. */
 const COMPONENT_SCHEMAS: readonly z.ZodType[] = [
@@ -696,6 +699,9 @@ const COMPONENT_SCHEMAS: readonly z.ZodType[] = [
   M4aRunViewSchema,
   M4aEventSchema,
   M4aEventPageSchema,
+  CreateM4aRunRequestSchema,
+  RequestM4aRollbackRequestSchema,
+  M4aDecisionRequestSchema,
 ];
 
 type Json = Record<string, unknown>;
@@ -947,6 +953,17 @@ function operation(route: RouteDef): Json {
     // with the error code `step_up_required`.
     op['x-sw-step-up'] = true;
   }
+  if (route.ownerOnly) {
+    // Not part of OpenAPI: only the owner role may call it, whatever other role holds the permission.
+    op['x-sw-owner-only'] = true;
+  }
+  if (route.stepUpWhen) {
+    // Not part of OpenAPI: a fresh step-up is needed when the body's `field` has one of `values`.
+    op['x-sw-step-up-when'] = {
+      field: route.stepUpWhen.field,
+      values: [...route.stepUpWhen.values],
+    };
+  }
   return op;
 }
 
@@ -1003,7 +1020,7 @@ export function buildOpenApi(): Json {
       {
         name: 'runs',
         description:
-          'Runs of the workflow engine. For now only the read side of the one M4a action on a disposable lab target (ADR 0057): a run and its events, read from committed records. No route starts, approves, revokes, cancels or rolls back a run yet.',
+          'Runs of the workflow engine. For now only the one M4a action on a disposable lab target (ADR 0057): a run and its events, read from committed records, and the commands of the owner (ask for a run or its rollback, approve, reject, revoke, resolve a lost attempt). In this build every command answers `m4a_disabled` and writes nothing; no route cancels, retries or resumes a run.',
       },
       {
         name: 'dashboard',

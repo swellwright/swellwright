@@ -59,18 +59,18 @@ import {
   M4A_ERROR_MESSAGES,
   M4A_EVIDENCE_MAX_AGE_SECONDS,
   M4A_OUTCOMES_FOR_DIRECTION,
-  M4aErrorCodeSchema,
+  M4aKeptErrorCodeSchema,
   type CreateM4aRunRequest,
   type M4aDecisionRequest,
   type M4aDirection,
-  type M4aErrorCode,
+  type M4aKeptErrorCode,
   type M4aOutcome,
   type M4aPlan,
   type M4aStaleReason,
   type RequestM4aRollbackRequest,
 } from '@swellwright/contracts';
 
-import { canonicalJson, planHash, runLocksOf, type RunPlan } from '../plan.js';
+import { canonicalJson, planHash, runLocksOf, sha256Hex, type RunPlan } from '../plan.js';
 import { InvalidTransitionError } from '../machine.js';
 import { transition as runTransition, type RunEvent, type RunState } from '../run-state.js';
 import { remoteId } from '../step.js';
@@ -155,15 +155,40 @@ export interface M4aAuthorityGrant {
   /** What it is asked of: the run of a decision or a cancel, the idempotency key of a request. */
   readonly subject: string;
   readonly context: M4aRequestContext | null;
+  /**
+   * The exact command the authority is for, as the API validated it (PR 5b): a request for a run, a rollback, a
+   * decision, a revocation or a resolution. Its digest is sealed; the store's write of that command takes the authority
+   * only for a command of its own input with the same digest. Absent for what is not a command of a person's request
+   * (a cancel, an owner's read of a lost attempt, the gathering of evidence of no effect).
+   */
+  readonly command?: M4aAuthorityCommand | null;
+}
+
+/** A command of a person, as the API validated it: its request body, and for a rollback the run of its path. */
+export interface M4aAuthorityCommand {
+  readonly request: unknown;
+  readonly sourceRunId?: string;
 }
 
 /**
- * The authority of a person's request (slice 4a has no route yet): a grant that the API made from the session it
- * authenticated, sealed by `m4aIssueAuthority` so that no object built elsewhere passes for one. It is trusted for nothing
- * on its own: the transaction checks the seal, reads the session again after its locks, and refuses anything else than
- * the operation and the subject the authority names.
+ * The authority of a person's request: a grant that the API made from the session it authenticated, sealed by
+ * `m4aIssueAuthority` so that no object built elsewhere passes for one. It is trusted for nothing on its own: the
+ * transaction checks the seal, reads the session again after its locks, and refuses anything else than the operation,
+ * the subject and (for the write of a command) the exact command the authority names.
+ *
+ * A copy keeps the seal, and nothing makes an authority single-use (ADR 0057, Delivery PR 5b): bound to one exact
+ * command, a copy can only ask for that same command again, which is idempotent by its key and checked again under the
+ * locks of the store, the session included.
  */
-export interface M4aAuthority extends M4aAuthorityGrant {
+export interface M4aAuthority {
+  readonly sessionId: string;
+  readonly userId: string;
+  readonly sessionEpoch: string;
+  readonly operation: M4aAuthorityOperation;
+  readonly subject: string;
+  readonly context: M4aRequestContext | null;
+  /** The digest of the command the authority is for (`m4aCommandDigest`), or null when it is for none. */
+  readonly commandDigest: string | null;
   /** The seal of the issuer over every other field; a copy of the object keeps it. */
   readonly seal: string;
 }
@@ -234,23 +259,47 @@ export function m4aAuthorityContext(authority: unknown): M4aRequestContext | nul
  */
 const SEAL_KEY = randomBytes(32);
 
-const sealOf = (grant: M4aAuthorityGrant): string =>
+const sealOf = (fields: Omit<M4aAuthority, 'seal'>): string =>
   createHmac('sha256', SEAL_KEY)
     .update(
       canonicalJson({
-        sessionId: grant.sessionId,
-        userId: grant.userId,
-        sessionEpoch: grant.sessionEpoch,
-        operation: grant.operation,
-        subject: grant.subject,
-        context: grant.context,
+        sessionId: fields.sessionId,
+        userId: fields.userId,
+        sessionEpoch: fields.sessionEpoch,
+        operation: fields.operation,
+        subject: fields.subject,
+        context: fields.context,
+        commandDigest: fields.commandDigest,
       }),
     )
     .digest('hex');
 
 /**
+ * The digest of a person's command (PR 5b): its operation, its subject, the run of the path of a rollback and its request
+ * body as the API validated it, in canonical JSON. What the issuer seals and what each write of a command recomputes from
+ * its own input. The kind of command is part of it without a field of its own: the operation names a request, an
+ * approval, a rejection, a revocation or a resolution, and of the requests only a rollback has a run of its path
+ * (`sourceRunId`, null for a new run) and a `sourceAttemptId` in its body.
+ */
+export function m4aCommandDigest(
+  operation: M4aAuthorityOperation,
+  subject: string,
+  command: M4aAuthorityCommand,
+): string {
+  return `v1:${sha256Hex(
+    canonicalJson({
+      operation,
+      subject,
+      sourceRunId: command.sourceRunId ?? null,
+      request: command.request,
+    }),
+  )}`;
+}
+
+/**
  * Seals what the API verified of a person's request into the authority the transactions take. The API calls it only
- * from the session it authenticated (`apps/api/src/m4a/m4a-authority.ts`); the transaction still checks the session row
+ * from the session it authenticated, for the one command of the one request that carries it
+ * (`apps/api/src/m4a/m4a-http-commands.ts`); the transaction still checks the session row
  * itself, inside its locks. Malformed grants are refused (`InvalidDataError`).
  */
 export function m4aIssueAuthority(given: M4aAuthorityGrant): M4aAuthority {
@@ -270,15 +319,32 @@ export function m4aIssueAuthority(given: M4aAuthorityGrant): M4aAuthority {
     invalid('The authority names no subject.');
   }
   const context = m4aAuthorityContext(grant);
-  const fields: M4aAuthorityGrant = {
+  let commandDigest: string | null = null;
+  if (grant.command !== undefined && grant.command !== null) {
+    try {
+      commandDigest = m4aCommandDigest(grant.operation, grant.subject, grant.command);
+    } catch {
+      invalid('The command of the authority is not a value of the contract.');
+    }
+  }
+  const fields: Omit<M4aAuthority, 'seal'> = {
     sessionId: grant.sessionId,
     userId: grant.userId,
     sessionEpoch: grant.sessionEpoch,
     operation: grant.operation,
     subject: grant.subject,
     context,
+    commandDigest,
   };
   return Object.freeze({ ...fields, seal: sealOf(fields) });
+}
+
+/**
+ * Whether a value is an authority with the seal of this process over exactly its fields. For the tests of the engine
+ * (`@swellwright/engine/testing`); not in the public index.
+ */
+export function m4aAuthoritySealed(authority: unknown): boolean {
+  return typeof authority === 'object' && authority !== null && sealed(authority as M4aAuthority);
 }
 
 /** Whether the authority carries the seal of this process over exactly its fields. */
@@ -286,7 +352,13 @@ function sealed(authority: M4aAuthority): boolean {
   if (typeof authority.seal !== 'string' || !/^[0-9a-f]{64}$/.test(authority.seal)) {
     return false;
   }
-  const expected = Buffer.from(sealOf(authority), 'hex');
+  let expected: Buffer;
+  try {
+    expected = Buffer.from(sealOf(authority), 'hex');
+  } catch {
+    // A field that is not a value of JSON was never sealed.
+    return false;
+  }
   return timingSafeEqual(expected, Buffer.from(authority.seal, 'hex'));
 }
 
@@ -451,6 +523,12 @@ export interface M4aInstallationHold {
 /** A person's request for a run: the client's request, the identifiers the server chose, and the person's authority. */
 export interface M4aRunRequestInput {
   readonly request: CreateM4aRunRequest | RequestM4aRollbackRequest;
+  /**
+   * For a rollback, and only for one: the run the person asked to roll back (the run of `POST /runs/{id}/rollback`).
+   * The transaction checks, under its locks and before any replay or write, that the attempt the request undoes is the
+   * one this run asked for; otherwise it writes nothing (`m4a_rollback_unavailable`).
+   */
+  readonly sourceRunId?: string;
   readonly ids: M4aRunIds;
   /** Of the operation `request`, for the idempotency key of the request. */
   readonly authority: M4aAuthority;
@@ -516,7 +594,7 @@ export interface M4aSettleInput {
    */
   readonly failedStep?: {
     readonly index: number;
-    readonly code: M4aErrorCode;
+    readonly code: M4aKeptErrorCode;
   };
   /**
    * The send token the winning claim of the send was given (`claimDispatch`). On the fence of that claim every outcome,
@@ -820,8 +898,47 @@ async function requestOf(u: M4aRunUnit, runId: string): Promise<M4aRequestRecord
 }
 
 /**
- * The authority of a person, checked inside the transaction: it names this operation and this subject, its session is
- * live (finished sign-in, not expired, not revoked, of an active user of the same credential epoch), the user is the
+ * What an authority was made for, judged without reading anything: it is one the issuer sealed, it names this operation
+ * and this subject, and it carries the digest of exactly this command, or of none where there is no command.
+ */
+function assertPurpose(
+  authority: M4aAuthority,
+  operation: M4aAuthorityOperation,
+  subject: string,
+  command: M4aAuthorityCommand | null,
+): void {
+  // Checked as a value at run time: a caller outside the type system may pass anything.
+  const given: unknown = authority;
+  if (typeof given !== 'object' || given === null || !sealed(authority)) {
+    throw new M4aAuthorityError('authority_unverified');
+  }
+  if (authority.operation !== operation || authority.subject !== subject) {
+    throw new M4aAuthorityError('authority_mismatch');
+  }
+  if (command !== null) {
+    // The write of a command takes only an authority for exactly the command of its own input (PR 5b): the key, the
+    // hashes, the confirmation, the attempt and evidence it names, the run of a rollback.
+    let digest: string | null;
+    try {
+      digest = m4aCommandDigest(operation, subject, command);
+    } catch {
+      // An input that is not a value of JSON is no command any authority was sealed for.
+      digest = null;
+    }
+    if (digest === null || authority.commandDigest !== digest) {
+      throw new M4aAuthorityError('authority_mismatch');
+    }
+  } else if (authority.commandDigest !== null) {
+    // What is not a person's command (a cancel, the owner's read of a lost attempt, the gathering of evidence of no
+    // effect) takes only an authority for no command (ADR 0057): the authority a POST sealed for its command, a
+    // resolution's included, stands for that command alone and never asks a receiver or records a look.
+    throw new M4aAuthorityError('authority_mismatch');
+  }
+}
+
+/**
+ * The authority of a person, checked inside the transaction: it was made for this write (`assertPurpose`), its session
+ * is live (finished sign-in, not expired, not revoked, of an active user of the same credential epoch), the user is the
  * owner now, and, where `stepUp` says so, a step-up of the session is still fresh. The session is read under its lock
  * first and the store's clock after it, so a wait for a revocation or a role change never leaves an older time behind:
  * that reading is the time of the whole transaction (`now`). The actor of the records is the session's user, never a
@@ -833,15 +950,9 @@ async function authorize(
   operation: M4aAuthorityOperation,
   subject: string,
   stepUp: 'required' | 'recorded',
+  command: M4aAuthorityCommand | null,
 ): Promise<{ readonly actor: M4aActorRef; readonly stepUp: boolean; readonly now: number }> {
-  // Checked as a value at run time: a caller outside the type system may pass anything.
-  const given: unknown = authority;
-  if (typeof given !== 'object' || given === null || !sealed(authority)) {
-    throw new M4aAuthorityError('authority_unverified');
-  }
-  if (authority.operation !== operation || authority.subject !== subject) {
-    throw new M4aAuthorityError('authority_mismatch');
-  }
+  assertPurpose(authority, operation, subject, command);
   const row = await u.session(authority.sessionId);
   const now = clock(u);
   if (
@@ -1128,6 +1239,13 @@ export async function m4aRequestRun(
   const input = m4aSnapshot(given);
   const clientRequest = m4aClientRequest(input.request);
   checkIds(input.ids);
+  // Checked as a value: a caller outside the type system may pass anything.
+  const sourceRunId: unknown = input.sourceRunId;
+  if ('sourceAttemptId' in clientRequest) {
+    m4aAssertId(sourceRunId, 'The run the rollback undoes');
+  } else if (sourceRunId !== undefined) {
+    invalid('A request for a new run names no run to undo.');
+  }
   const key = clientRequest.idempotencyKey;
   const target = m4aSnapshot(await planner.slotOf(clientRequest));
   // Run, key, slot: the order of every M4a write, all of them before the session is read and the clock after it. Nobody
@@ -1135,7 +1253,18 @@ export async function m4aRequestRun(
   await u.lockRunId(input.ids.runId);
   await u.lockKey(key);
   await u.lockSlot(target.targetEpoch, target.slot);
-  const { actor, now } = await authorize(u, input.authority, 'request', key, 'recorded');
+  const { actor, now } = await authorize(u, input.authority, 'request', key, 'recorded', {
+    request: input.request,
+    ...(typeof sourceRunId === 'string' ? { sourceRunId } : {}),
+  });
+  if ('sourceAttemptId' in clientRequest) {
+    // The attempt a rollback undoes is the one of the run it was asked for, before a replay and before any write: a
+    // request for one run never undoes the attempt of another. A request record never changes its run.
+    const of = await u.requestByAttempt(clientRequest.sourceAttemptId);
+    if (of === null || of.runId !== sourceRunId) {
+      throw new M4aRefusedError('m4a_rollback_unavailable', { reason: 'source_not_succeeded' });
+    }
+  }
   const replay = await m4aRequestReplay(u, clientRequest);
   if (replay !== null) {
     // A repeat is the same person's: another one's request with the same key is another request, refused.
@@ -1236,6 +1365,7 @@ export async function m4aDecide(u: M4aRunUnit, given: M4aDecideInput): Promise<M
     approve ? 'approve' : 'reject',
     run.id,
     approve ? 'required' : 'recorded',
+    { request: input.request },
   );
   const now = authority.now;
   const decisionInput = {
@@ -1620,9 +1750,10 @@ export async function m4aSettle(u: M4aRunUnit, given: M4aSettleInput): Promise<M
   if (input.sendToken !== undefined && input.sendToken !== null) {
     m4aAssertId(input.sendToken, 'The send token');
   }
-  let failedCode: M4aErrorCode | null = null;
+  let failedCode: M4aKeptErrorCode | null = null;
   if (input.failedStep !== undefined) {
-    const parsed = M4aErrorCodeSchema.safeParse(input.failedStep.code);
+    // Only a code a refusal is kept with, as the step of the run store takes (`m4aStepFailure`).
+    const parsed = M4aKeptErrorCodeSchema.safeParse(input.failedStep.code);
     if (!parsed.success || !Number.isSafeInteger(input.failedStep.index)) {
       return invalid('A failed step is named by its index and a code of the contract.');
     }
@@ -1705,7 +1836,7 @@ export async function m4aCancel(u: M4aRunUnit, given: M4aCancelInput): Promise<M
   const input = m4aSnapshot(given);
   m4aAssertId(input.runId, 'The run ID');
   const { run, request, direction } = await lockAll(u, input.runId);
-  const { actor, now } = await authorize(u, input.authority, 'cancel', run.id, 'recorded');
+  const { actor, now } = await authorize(u, input.authority, 'cancel', run.id, 'recorded', null);
   if (ENDED.has(run.state) || run.state === 'planned') {
     throw new StateConflictError('The run has ended: there is nothing to cancel.');
   }
@@ -1792,7 +1923,9 @@ export async function m4aRequestRevoke(
   await u.lockKey(key);
   const run = await requireRun(u, input.runId);
   directionOfRun(run);
-  const { actor } = await authorize(u, input.authority, 'revoke', run.id, 'recorded');
+  const { actor } = await authorize(u, input.authority, 'revoke', run.id, 'recorded', {
+    request: input.request,
+  });
   const write = await requestRevocation(u, { runId: run.id, request: input.request, actor });
   if (write.replayed) {
     // The key of this request with this content was used before: a repeat only of the same person, for this run.
@@ -2009,7 +2142,7 @@ export async function m4aRecordNoEffectEvidence(
   // The installation is held before the session and the clock are read; the person is checked first all the same:
   // nothing about the run, its attempt or its installation is answered to anyone else.
   const held = await u.installation();
-  const { now } = await authorize(u, input.authority, 'resolve', run.id, 'recorded');
+  const { now } = await authorize(u, input.authority, 'resolve', run.id, 'recorded', null);
   const existing = await u.evidence(evidenceId);
   if (existing !== null) {
     const seen = await u.observation(existing.observationId);
@@ -2113,12 +2246,15 @@ export async function m4aRecordNoEffectEvidence(
 export async function m4aReadLost(u: M4aRunUnit, given: M4aLostReadInput): Promise<M4aLostRead> {
   const input = m4aSnapshot(given);
   m4aAssertId(input.runId, 'The run ID');
+  // Before anything is read: an authority made for something else hears nothing about the run, not even that it is
+  // missing.
+  assertPurpose(input.authority, 'resolve', input.runId, null);
   await u.lockRun(input.runId);
   const request = await requestOf(u, input.runId);
   await u.lockSlot(request.targetEpoch, request.slot);
   const run = await requireRun(u, input.runId);
   directionOfRun(run);
-  await authorize(u, input.authority, 'resolve', run.id, 'recorded');
+  await authorize(u, input.authority, 'resolve', run.id, 'recorded', null);
   const attempt = await lostAttemptOf(u, run, request, request.attemptId);
   return { request, attempt };
 }
@@ -2172,7 +2308,16 @@ export async function m4aResolve(
   directionOfRun(run);
   // The installation is held before the session (its step-up) and the clock are read, for a replay too.
   const held = await u.installation();
-  const { actor, stepUp, now } = await authorize(u, input.authority, 'resolve', run.id, 'required');
+  const { actor, stepUp, now } = await authorize(
+    u,
+    input.authority,
+    'resolve',
+    run.id,
+    'required',
+    {
+      request: input.request,
+    },
+  );
   const installation = boundHeld(held, request);
   if ((await u.keyOwner(key)) === null) {
     const attempt = await lostAttemptOf(u, run, request, attemptId);

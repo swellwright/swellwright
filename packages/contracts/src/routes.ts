@@ -100,10 +100,14 @@ import {
 import { AttentionFeedSchema, FleetHealthQuerySchema, FleetHealthSchema } from './dashboard.js';
 import { ApiErrorSchema } from './errors.js';
 import {
+  CreateM4aRunRequestSchema,
+  M4aDecisionRequestSchema,
   M4aEventPageSchema,
   M4aEventsQuerySchema,
+  M4aCommandRunIdParamsSchema,
   M4aRunIdParamsSchema,
   M4aRunViewSchema,
+  RequestM4aRollbackRequestSchema,
 } from './m4a.js';
 import {
   ConnectPanelRequestSchema,
@@ -279,6 +283,22 @@ export interface RouteDef {
    * code `step_up_required`. Required for routes that hold a permission in `STEP_UP_PERMISSIONS`.
    */
   readonly stepUp?: true;
+  /**
+   * Only the owner may call it (ADR 0057), whatever the permission allows another role: checked after `permission`,
+   * against the role of the user as this request read it, and refused with 403 `forbidden`. For a signed-in cookie
+   * session only.
+   */
+  readonly ownerOnly?: true;
+  /**
+   * A fresh second factor is needed, as with `stepUp`, only when the discriminator `field` of the body has one of
+   * `values` (403 `step_up_required` otherwise); any other body needs none here and is then checked against the
+   * contract. Checked after the permission and the role, before the body is validated. For a signed-in cookie session
+   * only, and never together with `stepUp`.
+   */
+  readonly stepUpWhen?: {
+    readonly field: string;
+    readonly values: readonly [string, ...string[]];
+  };
   readonly request?: {
     readonly params?: z.ZodObject<Record<string, z.ZodType>>;
     readonly query?: z.ZodObject<Record<string, z.ZodType>>;
@@ -2325,6 +2345,69 @@ export const listM4aRunEventsRoute = defineRoute({
   responses: { 200: { description: 'One page of events.', schema: M4aEventPageSchema } },
 });
 
+// ---- The runs of M4a, commands (ADR 0057, Delivery PR 5b) ----
+
+const M4A_COMMAND_NOTES =
+  'Only the owner may call it, with a signed-in cookie session (an API token never can), and `runs:execute` alone is not enough. The checks come in this order: the origin, the session, the permission, the owner role, the step-up where one is needed, then the body and the path against the contract; a request that fails one of them reaches no store. **In this build no execution is composed: every request that passes them answers 503 `m4a_disabled` (`details.reason: build_disabled`), writes nothing, reads no run, and says nothing about whether one exists.** What follows is what a command does where an execution is composed (the emulator of the receiver on a test stand; no host is ever contacted). The command is derived on the server from this route, the session and the validated body, never from a field of the client: the server chooses every identifier, plans the run itself and checks the session again under the locks of the run, the key and the slot, a repeat included (a live session of an active owner of the same credential epoch, and a fresh step-up where one is needed). The authority of the session is sealed for exactly that command (its body, and for a rollback the run of its path): it can stand for nothing else. A repeat of the idempotency key with the same content by the same person returns what it recorded, writes nothing and asks the receiver nothing; a key used with other content, or by another person, is 409 `m4a_idempotency_mismatch`. Every identifier of the path and the body is a UUID in its lower-case form: another spelling is 400 `validation_failed`, never folded. Errors: 400 `validation_failed` (`details.issues` names only the paths and the kinds of the problems), 400 `m4a_self_approval_unconfirmed` for an approval by the owner of their own request without `confirmSelfApproval: true` (nothing is written), 401, 403 `forbidden` or `step_up_required`, 404 for an unknown run, 409 with an M4a code (`M4aError`, its text from the catalogue and its closed details; `m4a_guard_held` names the attempt that holds the slot) or `conflict` when the run is not in a state that allows the command (a revocation of an approval not granted yet among them), 503 `m4a_disabled`, and 503 `write_unknown` when the commit is not known to have happened: nothing about a send follows from it; repeat the request with the same key, then read the run. A failure inside the server is 500 `internal_error`, and neither the answer nor the server log carries what the database said.';
+
+export const createM4aRunRoute = defineRoute({
+  operationId: 'createM4aRun',
+  method: 'post',
+  path: '/runs/m4a',
+  tags: ['runs'],
+  summary: 'Ask for a run of the M4a lab action',
+  description: `Asks for a run of \`lab.marker.create.v1\` on the configured disposable target. The body is only the idempotency key: the server plans the run, and the run waits for an approval (\`awaiting_approval\`). 201 for a new run, 200 for a repeat of the key (the run of the first request, as it is now). ${M4A_COMMAND_NOTES}`,
+  auth: 'session',
+  permission: 'runs:execute',
+  ownerOnly: true,
+  request: { body: CreateM4aRunRequestSchema },
+  responses: {
+    200: {
+      description: 'The run this key asked for before, as it is now.',
+      schema: M4aRunViewSchema,
+    },
+    201: { description: 'The new run, waiting for its approval.', schema: M4aRunViewSchema },
+  },
+});
+
+export const requestM4aRollbackRoute = defineRoute({
+  operationId: 'requestM4aRollback',
+  method: 'post',
+  path: '/runs/{id}/rollback',
+  tags: ['runs'],
+  summary: 'Ask for the rollback of an M4a run',
+  description: `Asks for a new, linked run of \`lab.marker.remove.v1\` that undoes the successful create attempt \`sourceAttemptId\` of the run in the path; it needs an approval of its own. The attempt must be the one of that run: the store checks it inside the transaction that writes the request, before anything is written, and again for a repeat; an attempt of another run, or none, is 409 \`m4a_rollback_unavailable\`. 201 for the new rollback run, 200 for a repeat of the key; the answer is the view of the rollback run, not of the run in the path. ${M4A_COMMAND_NOTES}`,
+  auth: 'session',
+  permission: 'runs:execute',
+  ownerOnly: true,
+  request: { params: M4aCommandRunIdParamsSchema, body: RequestM4aRollbackRequestSchema },
+  responses: {
+    200: {
+      description: 'The rollback run this key asked for before, as it is now.',
+      schema: M4aRunViewSchema,
+    },
+    201: {
+      description: 'The new rollback run, waiting for its approval.',
+      schema: M4aRunViewSchema,
+    },
+  },
+});
+
+export const decideM4aRunRoute = defineRoute({
+  operationId: 'decideM4aRun',
+  method: 'post',
+  path: '/runs/{id}/decisions',
+  tags: ['runs'],
+  summary: 'Approve, reject or revoke an M4a run, or resolve its lost attempt',
+  description: `\`approve\` names the plan hash and the envelope hash it saw (\`confirmSelfApproval\` when the owner approves their own request) and moves the run on; \`reject\` ends it; \`revoke\` asks to revoke the granted approval, which stays \`pending\` until the receiver orders it (the answer never says it took effect on its own: the view shows what was recorded; a repeat of the same revocation replays it and is not passed to the receiver again); \`resolve_no_effect\` releases the guard of the run's \`lost\` attempt on evidence the server already holds (\`evidenceId\`), and the attempt stays \`lost\`. \`approve\` and \`resolve_no_effect\` need a fresh step-up (\`x-sw-step-up-when\`), \`reject\` and \`revoke\` do not. The answer is the view of the run. ${M4A_COMMAND_NOTES}`,
+  auth: 'session',
+  permission: 'runs:execute',
+  ownerOnly: true,
+  stepUpWhen: { field: 'decision', values: ['approve', 'resolve_no_effect'] },
+  request: { params: M4aCommandRunIdParamsSchema, body: M4aDecisionRequestSchema },
+  responses: { 200: { description: 'The run after the decision.', schema: M4aRunViewSchema } },
+});
+
 /** Routes any signed-in user may call without a permission. Everything else under `session` names one. */
 export const ROUTES_OPEN_TO_ANY_SESSION: readonly string[] = [
   'getMe',
@@ -2744,6 +2827,9 @@ export const routes = [
   getDashboardFleetRoute,
   getM4aRunRoute,
   listM4aRunEventsRoute,
+  createM4aRunRoute,
+  requestM4aRollbackRoute,
+  decideM4aRunRoute,
   listPanelConsoleOperationsRoute,
   getPanelConsoleOperationRoute,
   sendPanelConsoleRequestRoute,

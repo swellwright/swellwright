@@ -28,6 +28,7 @@ import {
   type M4aDecisionRequest,
   type M4aDirection,
   type M4aErrorCode,
+  type M4aKeptErrorCode,
   type M4aErrorDetails,
   type M4aErrorReason,
   type M4aFailureKind,
@@ -451,7 +452,8 @@ export interface NewM4aEvidence {
  */
 export interface M4aReceiverRefusal {
   readonly cause: (typeof M4A_RECEIVER_REFUSAL_CAUSES)[number];
-  readonly code: M4aErrorCode;
+  /** One of the codes a kept refusal may carry, as the database checks it. */
+  readonly code: M4aKeptErrorCode;
   readonly reason: M4aErrorReason | null;
   readonly staleReasons: readonly M4aStaleReason[];
   readonly checks: readonly (typeof M4A_POLICY_CHECKS)[number][];

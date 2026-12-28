@@ -28,6 +28,7 @@ import { m4aIssueRevocationAck } from '../m4a/revocation-seal.js';
 import {
   M4A_LOST_WAITING,
   M4aAuthorityError,
+  m4aAuthoritySealed,
   m4aIssueAuthority,
   type M4aAuthority,
   type M4aAuthorityOperation,
@@ -328,7 +329,73 @@ export function m4aTestPlanner(): M4aTestPlanner {
   return planner;
 }
 
+/** The writes of a person's command: each takes an authority only for exactly the command of its input (PR 5b). */
+const COMMAND_WRITES: ReadonlySet<PropertyKey> = new Set([
+  'requestRun',
+  'decide',
+  'requestRevoke',
+  'resolve',
+]);
+
+/**
+ * The store as the API's boundary of the commands drives it: a sealed authority for no command (`m4aAuthorityFor`) is
+ * issued again, with the same session, operation, subject and context, for exactly the command a write is given, as the
+ * boundary issues one for the command it derived. Anything else (an authority bound already, an unsealed or altered one,
+ * a value that is no authority) is passed on as it is, so every refusal of the authority is still the store's own. The
+ * store itself (`raw`) takes only an authority bound to its input.
+ */
+/** The stores `m4aCommandBound` made: the shared contract refuses to be given one (it binds the store itself). */
+const COMMAND_BOUND = new WeakSet<object>();
+
+export function m4aCommandBound<S extends object>(store: S): S {
+  const bind = (given: unknown): unknown => {
+    if (typeof given !== 'object' || given === null) {
+      return given;
+    }
+    const input = given as {
+      readonly authority?: unknown;
+      readonly request?: unknown;
+      readonly sourceRunId?: unknown;
+    };
+    const authority = input.authority as M4aAuthority | undefined;
+    if (authority?.commandDigest !== null || !m4aAuthoritySealed(authority)) {
+      return given;
+    }
+    return {
+      ...input,
+      authority: m4aIssueAuthority({
+        sessionId: authority.sessionId,
+        userId: authority.userId,
+        sessionEpoch: authority.sessionEpoch,
+        operation: authority.operation,
+        subject: authority.subject,
+        context: authority.context,
+        command: {
+          request: input.request,
+          ...(typeof input.sourceRunId === 'string' ? { sourceRunId: input.sourceRunId } : {}),
+        },
+      }),
+    };
+  };
+  const bound = new Proxy(store, {
+    get(target, property) {
+      const value: unknown = Reflect.get(target, property, target);
+      if (typeof value !== 'function') {
+        return value;
+      }
+      const method = value as (...args: unknown[]) => unknown;
+      return COMMAND_WRITES.has(property)
+        ? (input: unknown, ...rest: unknown[]) => method.call(target, bind(input), ...rest)
+        : (...args: unknown[]) => method.apply(target, args);
+    },
+  });
+  COMMAND_BOUND.add(bound);
+  return bound;
+}
+
 interface Suite extends M4aOrchestrationUnderTest {
+  /** The store itself, without `m4aCommandBound`: what a test of the binding of a command calls. */
+  readonly raw: M4aOrchestrationStore;
   readonly clock: FakeClock;
   readonly planner: M4aTestPlanner;
   /** The controlled installation the store holds through its transactions (none with `installation: 'none'`). */
@@ -354,9 +421,21 @@ async function withSuite(
     ...(given === 'none' ? {} : { installation }),
   });
   try {
+    // The store itself: one bound already would bind the authorities of the tests of the binding (`raw`) as well.
+    assert.ok(
+      !COMMAND_BOUND.has(t.store),
+      'the contract is given the store itself, not one bound by m4aCommandBound',
+    );
     await t.sessions.put(m4aSessionRow(OWNER_SESSION, OWNER));
     await t.sessions.put(m4aSessionRow(REQUESTER_SESSION, REQUESTER));
-    await body({ ...t, clock, planner, installation });
+    await body({
+      ...t,
+      store: m4aCommandBound(t.store),
+      raw: t.store,
+      clock,
+      planner,
+      installation,
+    });
   } finally {
     await t.close?.();
   }
@@ -413,19 +492,29 @@ function clientRequest(
     : { idempotencyKey: key, sourceAttemptId: source };
 }
 
-/** The requester asks for the n-th run at `at`: the intent and the server's identifiers, nothing planned by the caller. */
+/** The run a rollback is asked for (the run of its path) and the attempt of it the rollback undoes. */
+interface M4aRollbackSource {
+  readonly run: string;
+  readonly attempt: string;
+}
+
+/**
+ * The requester asks for the n-th run at `at`: the intent and the server's identifiers, nothing planned by the caller. A
+ * rollback names the run it is asked for, as the route's path does, and the attempt of that run it undoes.
+ */
 async function requested(
   t: Suite,
   n: number,
   direction: M4aDirection = 'apply',
-  source: string | null = null,
+  source: M4aRollbackSource | null = null,
   at = T0,
 ) {
   const ids = m4aIds(n);
-  const { runPlan, plan } = m4aBoundPlan(n, direction, source);
+  const { runPlan, plan } = m4aBoundPlan(n, direction, source?.attempt ?? null);
   t.clock.time = at;
   const write = await t.store.requestRun({
-    request: clientRequest(n, source),
+    request: clientRequest(n, source?.attempt ?? null),
+    ...(source === null ? {} : { sourceRunId: source.run }),
     ids: m4aRunIdsOf(n),
     authority: m4aAuthorityFor('request', ids.key, REQUESTER_SESSION, REQUESTER),
   });
@@ -450,7 +539,7 @@ async function approved(
   t: Suite,
   n: number,
   direction: M4aDirection = 'apply',
-  source: string | null = null,
+  source: M4aRollbackSource | null = null,
 ) {
   const r = await requested(t, n, direction, source);
   t.clock.time = T0 + 2 * MIN;
@@ -616,6 +705,165 @@ export function runM4aOrchestrationContract(
   const skip = options.skip ?? false;
 
   describe(`the M4a orchestration (${label})`, { skip }, () => {
+    it('takes the authority of a command only for exactly that command: a mixed or unbound one writes nothing', async () => {
+      await withSuite(make, {}, async (t) => {
+        const n = 0xd0;
+        const ids = m4aIds(n);
+        const other = m4aIds(n + 1);
+        const boundTo = (
+          operation: M4aAuthorityOperation,
+          subject: string,
+          request: unknown,
+          extra: { readonly sourceRunId?: string; readonly as?: 'requester' } = {},
+        ): M4aAuthority =>
+          m4aIssueAuthority({
+            sessionId: extra.as === 'requester' ? REQUESTER_SESSION : OWNER_SESSION,
+            userId: extra.as === 'requester' ? REQUESTER.id : OWNER.id,
+            sessionEpoch: '1',
+            operation,
+            subject,
+            context: CONTEXT,
+            command: {
+              request,
+              ...(extra.sourceRunId === undefined ? {} : { sourceRunId: extra.sourceRunId }),
+            },
+          });
+        const nothingWritten = async (write: () => Promise<unknown>, runId: string | null) => {
+          const audit = await actions(t);
+          const events = runId === null ? [] : await eventTypes(t, runId);
+          await assert.rejects(write(), authorityRefused('authority_mismatch'));
+          assert.deepEqual(await actions(t), audit);
+          if (runId !== null) {
+            assert.deepEqual(await eventTypes(t, runId), events);
+          }
+        };
+
+        // A request for a run: an authority for no command, for the rollback of another run with the same key, and for
+        // this request through another run.
+        const ask = { request: { idempotencyKey: ids.key }, ids: m4aRunIdsOf(n) };
+        for (const authority of [
+          m4aAuthorityFor('request', ids.key, REQUESTER_SESSION, REQUESTER),
+          boundTo(
+            'request',
+            ids.key,
+            { idempotencyKey: ids.key, sourceAttemptId: other.attempt },
+            { sourceRunId: other.run, as: 'requester' },
+          ),
+        ]) {
+          await nothingWritten(() => t.raw.requestRun({ ...ask, authority }), null);
+        }
+        assert.equal(await t.runs.getRun(ids.run), null);
+        // A rollback: the authority of the same body for the run of another path is not this rollback's, and one
+        // for the rollback is not a request for a new run.
+        const undo = { idempotencyKey: other.key, sourceAttemptId: ids.attempt };
+        await nothingWritten(
+          () =>
+            t.raw.requestRun({
+              request: undo,
+              sourceRunId: ids.run,
+              ids: m4aRunIdsOf(n + 2),
+              authority: boundTo('request', other.key, undo, {
+                sourceRunId: other.run,
+                as: 'requester',
+              }),
+            }),
+          null,
+        );
+        await nothingWritten(
+          () =>
+            t.raw.requestRun({
+              request: { idempotencyKey: other.key },
+              ids: m4aRunIdsOf(n + 2),
+              authority: boundTo('request', other.key, undo, {
+                sourceRunId: ids.run,
+                as: 'requester',
+              }),
+            }),
+          null,
+        );
+        const asked = await t.raw.requestRun({
+          ...ask,
+          authority: boundTo('request', ids.key, ask.request, { as: 'requester' }),
+        });
+        assert.equal(asked.replayed, false);
+
+        // A decision: the authority of another decision of the same run (another key, a confirmation it did not
+        // give, a rejection), and one for no command.
+        const plan = asked.request.plan;
+        t.clock.time = T0 + 2 * MIN;
+        const approve = approval(n, plan.planHash, plan.binding.envelopeHash);
+        for (const authority of [
+          m4aAuthorityFor('approve', ids.run),
+          boundTo('approve', ids.run, { ...approve, idempotencyKey: other.decisionKey }),
+          boundTo('approve', ids.run, { ...approve, confirmSelfApproval: true }),
+          boundTo('approve', ids.run, { ...approve, envelopeHash: plan.planHash }),
+        ]) {
+          await nothingWritten(
+            () => t.raw.decide({ runId: ids.run, request: approve, authority }),
+            ids.run,
+          );
+        }
+        await t.raw.decide({
+          runId: ids.run,
+          request: approve,
+          authority: boundTo('approve', ids.run, approve),
+        });
+
+        // A revocation and a resolution: the authority of another key, and one for no command.
+        const revoke = {
+          decision: 'revoke' as const,
+          idempotencyKey: m4aTestId(n * 0x100 + 0xd1),
+          approvalId: ids.approval,
+        };
+        for (const authority of [
+          m4aAuthorityFor('revoke', ids.run),
+          boundTo('revoke', ids.run, { ...revoke, idempotencyKey: m4aTestId(n * 0x100 + 0xd2) }),
+        ]) {
+          await nothingWritten(
+            () => t.raw.requestRevoke({ runId: ids.run, request: revoke, authority }),
+            ids.run,
+          );
+        }
+        const resolve = {
+          decision: 'resolve_no_effect' as const,
+          idempotencyKey: m4aTestId(n * 0x100 + 0xd3),
+          attemptId: ids.attempt,
+          evidenceId: m4aTestId(n * 0x100 + 0xd4),
+        };
+        for (const authority of [
+          m4aAuthorityFor('resolve', ids.run),
+          boundTo('resolve', ids.run, { ...resolve, evidenceId: m4aTestId(n * 0x100 + 0xd5) }),
+        ]) {
+          await nothingWritten(
+            () => t.raw.resolve({ runId: ids.run, request: resolve, authority }),
+            ids.run,
+          );
+        }
+        // What is no person's command takes no authority of a command: a cancel, and the owner's read of a lost attempt
+        // (the first step of gathering evidence), each refused before anything is read or written.
+        const cancelling = boundTo('cancel', ids.run, { request: 'cancel' });
+        await nothingWritten(
+          () => t.raw.cancel({ runId: ids.run, authority: cancelling }),
+          ids.run,
+        );
+        await nothingWritten(
+          () =>
+            t.raw.readLost({
+              runId: ids.run,
+              authority: boundTo('resolve', ids.run, resolve),
+            }),
+          ids.run,
+        );
+        // The authority of exactly this revocation is taken.
+        const revoked = await t.raw.requestRevoke({
+          runId: ids.run,
+          request: revoke,
+          authority: boundTo('revoke', ids.run, revoke),
+        });
+        assert.equal(revoked.replayed, false);
+      });
+    });
+
     it('creates the run, its steps, its request and its audit together, and replays a key', async () => {
       await withSuite(make, {}, async (t) => {
         const { ids, runPlan, write } = await requested(t, 1);
@@ -637,10 +885,12 @@ export function runM4aOrchestrationContract(
         assert.equal(replay.run.id, ids.run);
         assert.equal(await t.runs.getRun(m4aRunIdsOf(0x99).runId), null);
         assert.deepEqual(await actions(t), ['m4a.run.requested']);
-        // The key with other content (a rollback) is refused.
+        // The key with other content (a rollback of the attempt of that very run, so that it passes the check of its
+        // source and reaches the key) is refused.
         await assert.rejects(
           t.store.requestRun({
-            request: { idempotencyKey: ids.key, sourceAttemptId: m4aTestId(77) },
+            request: { idempotencyKey: ids.key, sourceAttemptId: ids.attempt },
+            sourceRunId: ids.run,
             ids: m4aRunIdsOf(2),
             authority: m4aAuthorityFor('request', ids.key, REQUESTER_SESSION, REQUESTER),
           }),
@@ -1058,7 +1308,13 @@ export function runM4aOrchestrationContract(
         });
         assert.equal(deferred.state, 'pending');
         await t.runs.beginStep(claim, 0, { now: T0 + 9 * HOUR });
-        for (const code of ['test_failure', 'M4A_DISABLED', 'receiver printed: /etc/secret']) {
+        // A code only a command answers with (before anything is written) is no failure of a step either.
+        for (const code of [
+          'test_failure',
+          'M4A_DISABLED',
+          'receiver printed: /etc/secret',
+          'm4a_self_approval_unconfirmed',
+        ]) {
           await assert.rejects(
             t.runs.failStep(claim, 0, { now: T0, code, message: 'a test failure' }),
             InvalidDataError,
@@ -1315,6 +1571,20 @@ export function runM4aOrchestrationContract(
           }),
           InvalidDataError,
         );
+        // A code of the contract that only a command answers with, before anything is written, fails no step.
+        const events = await eventTypes(t, ids.run);
+        await assert.rejects(
+          t.store.settle({
+            claim,
+            outcome: lostOutcome(26),
+            failedStep: { index: 0, code: 'm4a_self_approval_unconfirmed' as never },
+            sendToken,
+          }),
+          InvalidDataError,
+        );
+        assert.deepEqual(await eventTypes(t, ids.run), events);
+        assert.equal((await t.runs.getSteps(ids.run))[0]?.state, 'running');
+        assert.equal((await t.store.getAttempt(ids.attempt))?.outcome?.outcome ?? null, null);
         const lost = await t.store.settle({
           claim,
           outcome: lostOutcome(26),
@@ -1473,7 +1743,7 @@ export function runM4aOrchestrationContract(
       await withSuite(make, {}, async (t) => {
         // A rollback of an attempt that does not exist is refused, writing nothing.
         await assert.rejects(
-          requested(t, 18, 'rollback', m4aTestId(0x7777)),
+          requested(t, 18, 'rollback', { run: m4aIds(17).run, attempt: m4aTestId(0x7777) }),
           refusedWith('m4a_rollback_unavailable'),
         );
         assert.equal(await t.runs.getRun(m4aIds(18).run), null);
@@ -1483,7 +1753,7 @@ export function runM4aOrchestrationContract(
         await recorded(t, 19, claim, sendToken, terminal as unknown as JsonValue);
         t.clock.time = T0 + 5 * MIN;
         await t.store.settle({ claim, outcome: succeeded, sendToken });
-        const r = await requested(t, 20, 'rollback', source.attempt, T0 + 5 * MIN + 1);
+        const r = await requested(t, 20, 'rollback', source, T0 + 5 * MIN + 1);
         t.clock.time = T0 + 6 * MIN;
         const decided = await t.store.decide({
           runId: r.ids.run,
@@ -1508,6 +1778,66 @@ export function runM4aOrchestrationContract(
         assert.equal(cancelled.kind, 'cancelled');
         assert.equal(cancelled.run.state, 'cancelled');
         assert.equal(await t.store.getAttempt(r.ids.attempt), null);
+      });
+    });
+
+    it('undoes only the attempt of the run the rollback is asked for, on its first request and on a repeat', async () => {
+      await withSuite(make, {}, async (t) => {
+        // The source: a verified apply (run 0xa0); another run of the same person, still waiting (0xa1).
+        const { ids: source, claim, sendToken } = await sent(t, 0xa0);
+        const { terminal, succeeded } = await checkpointed(t, 0xa0, claim);
+        await recorded(t, 0xa0, claim, sendToken, terminal as unknown as JsonValue);
+        t.clock.time = T0 + 5 * MIN;
+        await t.store.settle({ claim, outcome: succeeded, sendToken });
+        const other = await requested(t, 0xa1, 'apply', null, T0 + 5 * MIN);
+        const n = 0xa2;
+        const key = m4aIds(n).key;
+        const ask = (sourceRunId: unknown): Promise<unknown> =>
+          t.store.requestRun({
+            request: { idempotencyKey: key, sourceAttemptId: source.attempt },
+            sourceRunId: sourceRunId as string,
+            ids: m4aRunIdsOf(n),
+            authority: m4aAuthorityFor('request', key, REQUESTER_SESSION, REQUESTER),
+          });
+        t.clock.time = T0 + 5 * MIN + 1;
+        const audit = await actions(t);
+        const planned = t.planner.planned();
+        // The attempt of one run, asked for through another run (an existing one, or one that does not exist): refused
+        // under the locks of the transaction, and nothing is planned or written.
+        for (const runId of [other.ids.run, m4aTestId(0x7778)]) {
+          await assert.rejects(ask(runId), (error: unknown) => {
+            assert.ok(error instanceof M4aRefusedError, String(error));
+            assert.equal(error.code, 'm4a_rollback_unavailable');
+            assert.deepEqual(error.details, { reason: 'source_not_succeeded' });
+            return true;
+          });
+        }
+        // No run at all, or not an ID: refused before anything is read.
+        await assert.rejects(ask(undefined), InvalidDataError);
+        await assert.rejects(ask('not-a-run'), InvalidDataError);
+        // A new run names no run to undo.
+        await assert.rejects(
+          t.store.requestRun({
+            request: { idempotencyKey: m4aIds(0xa3).key },
+            sourceRunId: source.run,
+            ids: m4aRunIdsOf(0xa3),
+            authority: m4aAuthorityFor('request', m4aIds(0xa3).key, REQUESTER_SESSION, REQUESTER),
+          }),
+          InvalidDataError,
+        );
+        assert.equal(t.planner.planned(), planned);
+        assert.equal(await t.runs.getRun(m4aIds(n).run), null);
+        assert.equal(await t.store.findRequest(key), null);
+        assert.deepEqual(await actions(t), audit);
+        // Through its own run it is the rollback; a repeat through another run is refused too, and replays nothing.
+        const first = (await ask(source.run)) as { readonly replayed: boolean };
+        assert.equal(first.replayed, false);
+        const recordedAudit = await actions(t);
+        await assert.rejects(ask(other.ids.run), refusedWith('m4a_rollback_unavailable'));
+        assert.deepEqual(await actions(t), recordedAudit);
+        const again = (await ask(source.run)) as { readonly replayed: boolean };
+        assert.equal(again.replayed, true);
+        assert.deepEqual(await actions(t), recordedAudit);
       });
     });
 
@@ -1678,7 +2008,7 @@ export function runM4aOrchestrationContract(
           t.clock.time = T0 + 5 * MIN;
           await t.store.settle({ claim, outcome: succeeded, sendToken });
           // The rollback of that create is another run on the same physical slot: its holder reads the look of the create.
-          const r = await requested(t, 45, 'rollback', source.attempt, T0 + 5 * MIN + 1);
+          const r = await requested(t, 45, 'rollback', source, T0 + 5 * MIN + 1);
           t.clock.time = T0 + 6 * MIN;
           await t.store.decide({
             runId: r.ids.run,
@@ -1705,7 +2035,7 @@ export function runM4aOrchestrationContract(
           t.clock.time = T0 + 5 * MIN;
           await t.store.settle({ claim, outcome: succeeded, sendToken });
           // Its rollback, reserved, sent and answered terminal, both steps checkpointed.
-          const r = await requested(t, 48, 'rollback', source.attempt, T0 + 5 * MIN + 1);
+          const r = await requested(t, 48, 'rollback', source, T0 + 5 * MIN + 1);
           t.clock.time = T0 + 6 * MIN;
           await t.store.decide({
             runId: r.ids.run,
@@ -1989,11 +2319,12 @@ export function runM4aOrchestrationContract(
         assert.deepEqual(await actions(t), audit);
         assert.deepEqual(await eventTypes(t, ids.run), events);
         assert.equal(await t.store.getRevocation(ids.approval), null);
-        // A run that was never approved, and one that was rejected, have no approval to revoke.
+        // A run that was never approved, and one that was rejected, have no approval to revoke: the first is in a state
+        // that cannot be revoked (409 `conflict` over HTTP), not a run without that approval.
         const w = 0x65;
         const waiting = await requested(t, w);
         t.clock.time = T0 + 3 * MIN;
-        await assert.rejects(revoke(t, w), (error) => error instanceof NotFoundError);
+        await assert.rejects(revoke(t, w), (error) => error instanceof StateConflictError);
         await t.store.decide({
           runId: waiting.ids.run,
           request: {
@@ -2456,6 +2787,14 @@ export function runM4aOrchestrationContract(
             );
           }
           await t.sessions.put(m4aSessionRow(REQUESTER_SESSION, REQUESTER));
+          // An authority for something else is refused before the run is read, a run that does not exist included.
+          await assert.rejects(
+            t.store.readLost({
+              runId: m4aIds(n + 1).run,
+              authority: m4aAuthorityFor('revoke', m4aIds(n + 1).run),
+            }),
+            authorityRefused('authority_mismatch'),
+          );
           // No audit; the run's events are those of the looks only.
           assert.deepEqual(await actions(t), audit);
           assert.deepEqual(await eventTypes(t, ids.run), [
@@ -2851,7 +3190,7 @@ async function lostRollback(t: Suite, s: number, n: number) {
   await recorded(t, s, claim, sendToken, terminal as unknown as JsonValue);
   t.clock.time = T0 + 5 * MIN;
   await t.store.settle({ claim, outcome: succeeded, sendToken });
-  const r = await requested(t, n, 'rollback', source.attempt, T0 + 5 * MIN + 1);
+  const r = await requested(t, n, 'rollback', source, T0 + 5 * MIN + 1);
   t.clock.time = T0 + 6 * MIN;
   await t.store.decide({
     runId: r.ids.run,

@@ -26,6 +26,7 @@ import {
 import type { AuditEvent as AuditRow, Database, PrismaClient } from '@swellwright/db';
 
 import { type RequestMeta, requireDatabase } from '../auth/context.js';
+import { errorKind } from '../common/error-kind.js';
 import { type AppConfig } from '../config.js';
 import { CONFIG, DATABASE } from '../tokens.js';
 import {
@@ -136,9 +137,8 @@ export class AuditService {
     try {
       await this.record(input);
     } catch (error) {
-      this.logger.error(
-        `could not record ${input.action}: ${error instanceof Error ? error.message : 'unknown error'}`,
-      );
+      // Only the class of the error and its Prisma code: a driver's message can name hosts, statements or stored values.
+      this.logger.error(`could not record ${input.action} (${errorKind(error)})`);
     }
   }
 

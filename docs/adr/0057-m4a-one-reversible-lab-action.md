@@ -235,8 +235,8 @@ unchanged history and a retained guard whenever the outcome is unknown.
 
 ## Delivery
 
-In order of dependency. Slices 1 to 4 exist (2 to 4 are not wired into the product), and of slice 5 the two reads
-(PR 5a, below); the others are planned.
+In order of dependency. Slices 1 to 4 exist (2 to 4 are not wired into the product), and slice 5: the two reads
+(PR 5a) and the three commands (PR 5b), which answer `m4a_disabled` in the product (below); the others are planned.
 
 | Slice | Work | Depends on |
 | --- | --- | --- |
@@ -372,7 +372,7 @@ Obligations that the second review of slice 4a added (2026-12-27):
   (`M4aDispatchAnswerSchema`), field for field, or `null`.
 - The issuer of a person's authority is not in the public index of the engine. The API issues one only for a context
   object its authentication guard produced, with the values the guard saw. **PR 5** binds an authority to the one HTTP
-  request and route that carries it.
+  request and route that carries it (done in PR 5b, below: `m4a-http-commands.ts`).
 - The orchestration over PostgreSQL has one product entry, `createPrismaM4aOrchestration`, with the server's planner and
   the strict auditor; its class has a protected constructor. Whatever the auditor, the records accept an audit number
   only for the event that was just appended for the fact's object, under the chain's lock: a number that wrote nothing
@@ -641,7 +641,7 @@ Slice 4c.2 (2026-12-28; emulator only, no route, no UI, no migration, execution 
 The reads of slice 5 (PR 5a, 2026-12-28):
 
 - `GET /runs/{id}` and `GET /runs/{id}/events` are registered (OpenAPI 0.35.0), for any session or token that holds
-  `runs:read`; no write route and no M4a error code is registered yet (PR 5b). A read is one RepeatableRead
+  `runs:read`; PR 5a registered no write route and no M4a error code (they came with PR 5b). A read is one RepeatableRead
   transaction, made read-only before its first statement, over the committed rows only
   (`apps/api/src/m4a/m4a-read-model.ts`), with the bounds of the stores' transactions (`maxWait` 10 s, `timeout` 30 s;
   Prisma's default of 5 s expired over a slow link): not the run store, the orchestration, `readExecution` or the
@@ -701,6 +701,97 @@ The reads of slice 5 (PR 5a, 2026-12-28):
   `2 * M4A_SHARED_RUNS`): a run the executor finished on the emulator, a decision committed on another connection
   between two statements of a read, sessions, a pending sign-in, tokens with and without the grant, a bad Bearer next to
   a valid cookie, the one 404, and that reads change no row.
+
+The commands of slice 5 (PR 5b, 2026-12-28):
+
+- `POST /runs/m4a`, `POST /runs/{id}/rollback` and `POST /runs/{id}/decisions` are registered (OpenAPI 0.36.0), with
+  the codes of `M4A_ERROR_CODES` and a general `write_unknown` in `ERROR_CODES`. **In the product they answer 503
+  `m4a_disabled` (`details.reason: build_disabled`) to every request that passes the checks, and reach no store**: the
+  application binds the disabled port of the commands (`M4A_COMMANDS_DISABLED`), which refuses before any writer and
+  reads no run, so its answer does not tell whether a run exists. No configuration composes another (an `M4A_MODE` in
+  the environment changes nothing); only a test passes a port (`EngineOptions.m4aCommands`), and the composition the
+  tests use (`m4a-commands.test.support.ts`) is removed from the image with every `*.test.*` file.
+- Who may call them is the contract's: a cookie session of a finished sign-in, `runs:execute`, and the new route marker
+  `ownerOnly` (only the owner, whatever the permission allows another role; an operator holds `runs:execute` and is
+  refused with 403 `forbidden`, audited as `authz.denied` with `owner_only`); `runs:execute` is not added to the
+  permissions that always need a step-up. The second marker `stepUpWhen` asks a fresh step-up only when the body's
+  `decision` is `approve` or `resolve_no_effect`, read from the parsed JSON before it is validated (an own field with one
+  of those values; any other body needs no code there and is then checked by the contract, which keeps every value as
+  it is). The order is the origin, the session, the permission, the owner role, the step-up, then the contract of the
+  path and the body. The OpenAPI document marks them `x-sw-owner-only` and `x-sw-step-up-when`.
+- The authority is bound to the one request (`apps/api/src/m4a/m4a-http-commands.ts`, the only product caller of the
+  issuer; the general helper of slice 4a, `m4aAuthorityOf`, is removed). The authentication guard records, by the
+  identity of the request object, the registered route it reached, a frozen principal and the request's address and
+  ID as they were then (`guardedRequestOf`); the contract's interceptor records a frozen deep copy of the values it
+  validated (`validatedRequestOf`), only for a handler that asks for it (`KeepsValidatedRequest`: the three commands,
+  so that no password, passphrase, secret or token of another route is copied). The boundary checks the route of the
+  guard and the route of the copy separately against its handler's. The boundary takes the route its handler is bound to, refuses (500) a request the
+  guard did not authenticate, a copy of one, a request of another route, one it carried out before and one whose
+  answer has begun or ended (the context of a request is closed after its one use), derives the operation and the
+  subject itself (the key of a request, the run of the path of a decision), parses the frozen copy again (a failure
+  there is the server's, 500), makes the three IDs of a new run itself (UUIDv7), seals the authority with the address
+  and the ID the guard saw and the digest of exactly that command (`m4aCommandDigest`: the operation, the subject, the
+  validated body and, for a rollback, the run of its path), and hands the command to the port. Each write of a command
+  (`requestRun`, `decide`, `requestRevoke`, `resolve`) recomputes the digest from its own input and refuses any other
+  authority (`authority_mismatch`), before the session is read; a cancel, the owner's read of a lost attempt and the
+  gathering of evidence take only an authority for no command, and refuse one sealed for a command (`authority_mismatch`,
+  before a receiver is asked or anything is read or written). Nothing makes an authority single-use: a copy keeps its seal,
+  and bound to one exact command it can only ask for that command again, which is idempotent by its key and checked
+  again under the store's locks, the session, its epoch, the role and the step-up included. Every identifier a command
+  names (the run of its path, the key, the source attempt, the approval, the attempt and the evidence) is a lower-case
+  UUID by the contract (400 `validation_failed` otherwise, never folded); the reads keep their 404. A change to the request afterwards is not what is
+  carried out or sealed. The idempotency is the key of the body over the existing tables; `x-request-id` binds nothing, and an
+  incoming one with a dot is accepted, as `M4aErrorSchema` now does too.
+- The rollback names the run of its path: `requestRun` takes `sourceRunId` (required for a rollback, refused for a new
+  run) and, under the locks and after the session check, before a replay and before any write, refuses with
+  `m4a_rollback_unavailable` (`source_not_succeeded`) a source attempt whose request is not that run's
+  (`requestByAttempt`, a unique index). A repeat through another run is refused too. The shared orchestration contract
+  runs this over memory and PostgreSQL.
+- Where a port is composed (the tests), a command calls `requestRun`, `decide`, `requestRevoke` or `resolve` with that
+  authority, the store checks the session, the user, its epoch, the owner role and the step-up again under its locks, a
+  repeat included, and the answer is the view of the run read afterwards from committed records by the read side (201
+  for a new run, 200 for a repeat or a decision; the view of the rollback run for a rollback). A new revocation the store
+  recorded as pending is carried to the receiver at most once by the test composition, and never on a replay (even a
+  replay of one still pending); the answer shows what was committed afterwards, never that it took effect on its own; no
+  POST prepares evidence of no effect. An owner's approval of their own request without `confirmSelfApproval: true` is
+  400 `m4a_self_approval_unconfirmed` (a code only a command answers with: it is not in `M4A_KEPT_ERROR_CODES`, the
+  list the database checks for a kept refusal, so no migration changes); a revocation of the run's own approval before it
+  was granted is 409 `conflict`, and of an approval that is not the run's 404.
+- Errors are closed, through an exception filter of the commands' controller: a refusal of the store is its code with
+  the text of the catalogue, its details checked against `M4aErrorSchema` and its status (`M4A_ERROR_STATUS`; a refusal
+  whose details do not fit is 500); a commit that may or may not have happened (`M4aCommitUnknownError`) is 503
+  `write_unknown`, whose text says to repeat the request with the same key and nothing about a send (the reservation's
+  `m4a_commit_unknown` keeps its own text), and the server log keeps a fixed note with the operation and the class and
+  Prisma code of its cause; a command that committed but whose view cannot be read is 500, never 404; what the session no longer allows answers as the guards would (401, 403
+  `forbidden`, 403 `step_up_required`); an unknown run is 404 and a run in another state 409 `conflict`, both with fixed
+  text; a body or path that does not fit is 400 `validation_failed` whose issues name only paths and kinds. Anything else
+  is 500 `internal_error`, logged as `M4aCommandFailure` with the class and the Prisma code only. The global filter is
+  not changed; an audit note that cannot be recorded (`AuditService.note`) now logs only the action and the class and
+  Prisma code of the failure (`errorKind`), never the driver's message.
+- Tested without a database (`m4a-commands.test.ts`, the product's module with synthetic sessions, audit and reads):
+  the disabled answer for every command and that it reads nothing and tells nothing about a run; no session, a pending
+  sign-in, a token, another origin, the operator and the observer, the step-up of exactly two decisions after the role
+  and before the body, extra fields (target, plan, actor, step-up and others) refused by the contract, the command and
+  the authority each request carries (equal to the issuer's seal for that session, operation, subject, request ID and
+  address), 201 and 200, two requests of one session with one request ID at the same time, the error answers, and the
+  boundary on request objects (a copy, another route, the route of the guard and the route of the copy each alone, a
+  handler that keeps no copy, a second call, a change after validation, an address or ID changed after the guard, an
+  answer that has begun), upper-case identifiers in the path and the body, and the authority bound to each command. Over PostgreSQL (`m4a-commands-pg.test.ts`, keys numbered from
+  `3 * M4A_SHARED_RUNS`; not run on the developer's Windows host): a run approved over HTTP and carried out against
+  the emulator, then its rollback through another run and through no run (refused, nothing written), through its own
+  run (201) and again (200, nothing written), and that repeat through another run (refused), in an instance of its
+  own; a request and its repeat with one record and one audit entry, the key of another owner, two requests of one key
+  at once, an approval with a fresh code, a rejection, a revocation, a role change, a moved credential epoch and the end
+  of a step-up while a decision waits for the lock of its run (a repeat included), the end of exactly one session while
+  a repeat of a request waits for the lock of its key, an unconfirmed self-approval and the revocation of an approval not
+  granted yet (nothing written), a pending revocation replayed once the receiver answers again (nobody asked, nothing
+  written), the resolution of a lost held send in an instance of its own (refused before evidence with nothing written,
+  evidence gathered outside the POST, the guard released with the attempt still `lost`, a replay with no audit entry),
+  and the product's disabled answer with no row written. The rollback case moves the one shared clock during the send,
+  as the executor's tests do: a look is taken as the effect only when it is later than the send, so a clock that stands
+  still makes the attempt `lost` (`verification_unavailable`), which fails closed.
+- Not covered: a real disconnect at COMMIT of a command; the uniqueness of the receiver authority across processes; the
+  UI (slice 6).
 
 Reused rather than rebuilt: `planRun` (creation and `queue` are separate steps there), the PostgreSQL run store with
 its lock, fence and events, and strict audit inside a caller's transaction. No new scheduler, queue or general policy

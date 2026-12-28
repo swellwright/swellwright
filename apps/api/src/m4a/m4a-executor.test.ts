@@ -30,9 +30,11 @@ import {
   type RunStore,
   type WorkerExecutionScope,
 } from '@swellwright/engine';
+import { m4aIssueAuthority } from '@swellwright/engine/m4a-authority-issuer';
 import {
   M4A_SHARED_RUNS,
   m4aAuthorityFor,
+  m4aCommandBound,
   m4aIds,
   m4aRunIdsOf,
   m4aSessionRow,
@@ -135,6 +137,8 @@ type Backend = 'memory' | 'PostgreSQL';
 class StandOrchestration extends PrismaM4aOrchestrationStore {
   constructor(database: Database, planner: M4aRunPlanner, options: PrismaM4aOrchestrationOptions) {
     super(database, new AuditService(database), planner, options);
+    // Driven as the boundary of the commands drives it: an authority for no command is bound to the write's own.
+    return m4aCommandBound(this);
   }
 
   protected override async assertDurable(tx: Prisma.TransactionClient): Promise<void> {
@@ -227,7 +231,9 @@ async function stand(backend: Backend) {
     const memory = new MemoryEngineDatabase({ clock });
     memory.sessions.set(OWNER_SESSION, owner);
     memory.sessions.set(REQUESTER_SESSION, requester);
-    store = new MemoryM4aOrchestrationStore(memory, planner, { hooks, installation: hold });
+    store = m4aCommandBound(
+      new MemoryM4aOrchestrationStore(memory, planner, { hooks, installation: hold }),
+    );
     runs = new MemoryRunStore(memory);
     close = () => Promise.resolve();
   } else {
@@ -421,14 +427,22 @@ function idsOf(n: number) {
   return { ids: m4aIds(M4A_SHARED_RUNS + n), runIds: m4aRunIdsOf(M4A_SHARED_RUNS + n) };
 }
 
-/** The n-th apply (or the rollback of `rollbackOf`), requested and approved by another owner; not claimed. */
-async function approvedRun(t: Stand, n: number, rollbackOf?: string) {
+/**
+ * The n-th apply (or the rollback of the attempt of the run `rollbackOf`, asked for through that run), requested and
+ * approved by another owner; not claimed.
+ */
+async function approvedRun(
+  t: Stand,
+  n: number,
+  rollbackOf?: { readonly run: string; readonly attempt: string },
+) {
   const { ids, runIds } = idsOf(n);
   const written = await t.store.requestRun({
     request:
       rollbackOf === undefined
         ? { idempotencyKey: ids.key }
-        : { idempotencyKey: ids.key, sourceAttemptId: rollbackOf },
+        : { idempotencyKey: ids.key, sourceAttemptId: rollbackOf.attempt },
+    ...(rollbackOf === undefined ? {} : { sourceRunId: rollbackOf.run }),
     ids: runIds,
     authority: m4aAuthorityFor('request', ids.key, REQUESTER_SESSION, REQUESTER),
   });
@@ -581,7 +595,7 @@ function suite(backend: Backend, skip: string | false): void {
         },
         takenAt: t.clock(),
       };
-      const { ids } = await approvedRun(t, 3, apply.ids.attempt);
+      const { ids } = await approvedRun(t, 3, apply.ids);
       const outcome = await apply.port.tryRunM4a(worker, lifeOf());
       assert.deepEqual(outcome, { kind: 'rolled_back', runId: ids.run });
       assert.deepEqual(apply.asked, { creates: 1, removes: 1, observes: 2 });
@@ -2208,7 +2222,7 @@ function suite(backend: Backend, skip: string | false): void {
             },
             takenAt: t.clock(),
           };
-          const rollback = await approvedRun(t, n + 1, source.attempt);
+          const rollback = await approvedRun(t, n + 1, source);
           t.emulator.planDeliveries({ delivery: 'held' });
           const sent = await port.tryRunM4a(worker, lifeOf());
           assert.equal(sent?.kind, 'awaiting_input');
@@ -2252,6 +2266,43 @@ function suite(backend: Backend, skip: string | false): void {
           assert.equal((await t.store.listObservations(ids.run)).length, 1);
           await assertHeld(t, ids);
           assert.equal(t.emulator.mutations().total, 1);
+        },
+      );
+
+      its(
+        'gathers no evidence on the authority a POST sealed for its resolution: refused before the receiver is asked',
+        async (t) => {
+          const n = 0x210;
+          const port = executionOf(t, t.emulator.port);
+          assert.ok(port !== null);
+          const { ids, queued } = await lostHeld(t, port, n);
+          await revokeRequested(t, n);
+          effectiveOf(await port.advanceRevoke(ids.run));
+          // The receiver refused the held send for good: the evidence could be gathered now.
+          assert.equal(t.emulator.deliver(queued)?.kind, 'refused');
+          t.emulator.clock.advance(SEC);
+          const looks = (await t.store.listObservations(ids.run)).length;
+          // The authority of this person's session for exactly a resolution of this run, as the boundary of the
+          // commands seals it: it stands for that command alone.
+          const sealedForCommand = m4aIssueAuthority({
+            sessionId: OWNER_SESSION,
+            userId: OWNER.id,
+            sessionEpoch: '1',
+            operation: 'resolve',
+            subject: ids.run,
+            context: null,
+            command: { request: resolutionOf(n, m4aTestId(n * 0x100 + 0xe1)).request },
+          });
+          await assert.rejects(
+            port.prepareNoEffect(ids.run, sealedForCommand),
+            authorityRefused('authority_mismatch'),
+          );
+          assert.equal(t.emulator.inspectionsAsked(), 0);
+          assert.equal((await t.store.listObservations(ids.run)).length, looks);
+          await assertHeld(t, ids);
+          // The same person's authority for no command is taken.
+          preparedOf(await port.prepareNoEffect(ids.run, resolver(ids.run)));
+          assert.equal(t.emulator.inspectionsAsked(), 1);
         },
       );
 

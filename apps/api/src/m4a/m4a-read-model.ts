@@ -29,6 +29,7 @@ import { m4aApprovalLapsed } from '@swellwright/engine';
 import type { z } from 'zod';
 
 import { requireDatabase } from '../auth/context.js';
+import { errorKind } from '../common/error-kind.js';
 
 /** The kinds of run events the API shows, as the contract lists them (`M4aEventSchema`); every other kind is the engine's own. */
 export const M4A_PUBLIC_EVENT_TYPES = [
@@ -811,9 +812,6 @@ export class M4aReadFailure extends Error {
   }
 }
 
-const NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/u;
-const PRISMA_CODE = /^P\d{4}$/u;
-
 /**
  * What a read lets through of an error: an HTTP answer (404, 503) and a stored record that does not fit (`M4aReadError`,
  * whose message names only the contract) as they are; anything else as an `M4aReadFailure` that keeps the class name and
@@ -823,16 +821,7 @@ function readBoundary(error: unknown): Error {
   if (error instanceof HttpException || error instanceof M4aReadError) {
     return error;
   }
-  let kind = 'unknown';
-  if (error instanceof Error) {
-    const name = error.constructor.name;
-    kind = NAME.test(name) ? name : 'Error';
-    const code: unknown = (error as { code?: unknown }).code;
-    if (typeof code === 'string' && PRISMA_CODE.test(code)) {
-      kind = `${kind} ${code}`;
-    }
-  }
-  return new M4aReadFailure(kind);
+  return new M4aReadFailure(errorKind(error));
 }
 
 function canonical(id: string): string {

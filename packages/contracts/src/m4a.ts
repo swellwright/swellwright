@@ -6,8 +6,9 @@ import { DestinationRevisionSchema, FingerprintSchema } from './servers.js';
 // The contract of M4a: one reversible action on one disposable lab target (ADR 0057).
 //
 // What is decided here is only the shape of the data. The route registry has the two read routes of a run and its
-// events (`getM4aRun`, `listM4aRunEvents`, Delivery PR 5a); no route writes yet, and the policy, the steps and the store
-// live in their own packages. Three rules shape every schema:
+// events (`getM4aRun`, `listM4aRunEvents`, Delivery PR 5a) and the three commands (`createM4aRun`,
+// `requestM4aRollback`, `decideM4aRun`, PR 5b), which answer `m4a_disabled` in every build; the policy, the steps and
+// the store live in their own packages. Three rules shape every schema:
 //   - The caller never names a host, a path, a command, a credential, a payload or an executable. A request carries an
 //     idempotency key and, where a decision or a rollback needs one, the identity of what it refers to. The target is one
 //     configured disposable host that the server knows by an alias; the marker slot is fixed.
@@ -1344,7 +1345,13 @@ export type M4aRunView = z.infer<typeof M4aRunViewSchema>;
 // Requests. None of them carries a host, a path, a command, a credential, a payload or an executable, and an unknown
 // key is an error, so a client cannot add one.
 
-const IdempotencyKey = Uuid.describe(
+/**
+ * An identifier a command names (PR 5b): a UUID in the one lower-case form the store and the database keep. Another
+ * spelling is refused by the contract (400 `validation_failed`), never folded and never passed on to a store.
+ */
+const CommandUuid = Uuid.regex(/^[0-9a-f-]{36}$/u, 'Use the canonical lower-case UUID.');
+
+const IdempotencyKey = CommandUuid.describe(
   'Chosen by the client. A repeat with the same key and the same content returns the recorded outcome; the same key with other content is refused.',
 );
 
@@ -1358,7 +1365,7 @@ export type CreateM4aRunRequest = z.infer<typeof CreateM4aRunRequestSchema>;
 export const RequestM4aRollbackRequestSchema = z
   .strictObject({
     idempotencyKey: IdempotencyKey,
-    sourceAttemptId: Uuid.describe('The exact successful create attempt to undo.'),
+    sourceAttemptId: CommandUuid.describe('The exact successful create attempt to undo.'),
   })
   .meta({
     id: 'RequestM4aRollbackRequest',
@@ -1389,13 +1396,13 @@ export const M4aDecisionRequestSchema = z
     z.strictObject({
       decision: z.literal('revoke'),
       idempotencyKey: IdempotencyKey,
-      approvalId: Uuid,
+      approvalId: CommandUuid,
     }),
     z.strictObject({
       decision: z.literal('resolve_no_effect'),
       idempotencyKey: IdempotencyKey,
-      attemptId: Uuid.describe('The original `lost` attempt.'),
-      evidenceId: Uuid.describe(
+      attemptId: CommandUuid.describe('The original `lost` attempt.'),
+      evidenceId: CommandUuid.describe(
         'The evidence record the server holds for that attempt. It points at a record; it carries no claim of the client.',
       ),
     }),
@@ -1408,6 +1415,9 @@ export const M4aDecisionRequestSchema = z
 export type M4aDecisionRequest = z.infer<typeof M4aDecisionRequestSchema>;
 
 export const M4aRunIdParamsSchema = z.object({ id: Uuid });
+
+/** The run of the path of a command: only the canonical lower-case form (400 otherwise), unlike a read (404). */
+export const M4aCommandRunIdParamsSchema = z.object({ id: CommandUuid });
 
 export const M4aEventsQuerySchema = z.object({
   after: z.coerce
@@ -1547,10 +1557,15 @@ export const M4aEventPageSchema = z
 export type M4aEventPage = z.infer<typeof M4aEventPageSchema>;
 
 // ---------------------------------------------------------------------------------------------------------------
-// Errors. The envelope is the one of `ApiError`; the codes are listed here until the routes are registered, and the
-// API slice adds them to `ERROR_CODES` together with the routes.
+// Errors. The envelope is the one of `ApiError`; the codes are listed here and are part of `ERROR_CODES` since the
+// commands are registered (PR 5b), each with the one HTTP status it is answered with (`M4A_ERROR_STATUS`).
 
-export const M4A_ERROR_CODES = [
+/**
+ * The codes a kept refusal may carry (`M4aSenderRefusal`, a receiver's or the sender's refusal of a delivery): the check
+ * of the database lists exactly these (migration `20261227000000_m4a_records`). A code that only a command answers with,
+ * before anything is written, is not one of them (`M4A_ERROR_CODES` adds it).
+ */
+export const M4A_KEPT_ERROR_CODES = [
   // The build is `disabled`. Or the receiver is disarmed: `disarm_confirmed` is a lock the receiver acknowledged,
   // `disarm_unconfirmed` is a state nobody could confirm (a restore does not proceed on it, and nothing is admitted).
   'm4a_disabled',
@@ -1574,6 +1589,16 @@ export const M4A_ERROR_CODES = [
   // `resolve_no_effect` was refused: the attempt is not lost, is already resolved, or the evidence is missing or stale.
   'm4a_resolution_refused',
 ] as const;
+/** The code of a kept refusal; the error of a command may carry any of `M4A_ERROR_CODES`. */
+export const M4aKeptErrorCodeSchema = z.enum(M4A_KEPT_ERROR_CODES);
+export type M4aKeptErrorCode = z.infer<typeof M4aKeptErrorCodeSchema>;
+
+/** Every code an M4a error carries. */
+export const M4A_ERROR_CODES = [
+  ...M4A_KEPT_ERROR_CODES,
+  // The owner approved their own request without `confirmSelfApproval: true`: refused before anything was recorded.
+  'm4a_self_approval_unconfirmed',
+] as const;
 export const M4aErrorCodeSchema = z.enum(M4A_ERROR_CODES).meta({ id: 'M4aErrorCode' });
 export type M4aErrorCode = z.infer<typeof M4aErrorCodeSchema>;
 
@@ -1588,6 +1613,8 @@ export const M4A_ERROR_MESSAGES = {
   m4a_unsupported_action: 'This action is not supported.',
   m4a_approval_stale: 'The approval no longer matches the plan. Ask for a new approval.',
   m4a_decision_conflict: 'Another decision was recorded first.',
+  m4a_self_approval_unconfirmed:
+    'Approving your own request needs confirmSelfApproval: true. Nothing was recorded.',
   m4a_idempotency_mismatch: 'The idempotency key was used with other content.',
   m4a_slot_blocked: 'The slot is not as the action requires.',
   m4a_guard_held: 'An earlier attempt on this slot has no known outcome.',
@@ -1597,6 +1624,35 @@ export const M4A_ERROR_MESSAGES = {
   m4a_rollback_unavailable: 'The rollback is not available.',
   m4a_resolution_refused: 'The resolution was refused.',
 } as const satisfies Record<M4aErrorCode, string>;
+
+/**
+ * The HTTP status each code is answered with: 400 for an action that does not exist or a body that must say more (a
+ * self-approval without confirmSelfApproval: true), 409 for a refusal on the state of
+ * the run, its approval, its slot or its key, 503 for what the server cannot do now (a disabled build, a disarmed
+ * receiver, a reservation whose commit is unknown).
+ */
+export const M4A_ERROR_STATUS = {
+  m4a_disabled: 503,
+  m4a_disarmed: 503,
+  m4a_unsupported_action: 400,
+  m4a_approval_stale: 409,
+  m4a_decision_conflict: 409,
+  m4a_self_approval_unconfirmed: 400,
+  m4a_idempotency_mismatch: 409,
+  m4a_slot_blocked: 409,
+  m4a_guard_held: 409,
+  m4a_commit_unknown: 503,
+  m4a_admission_refused: 409,
+  m4a_rollback_unavailable: 409,
+  m4a_resolution_refused: 409,
+} as const satisfies Record<M4aErrorCode, 400 | 409 | 503>;
+
+/**
+ * The text of `write_unknown` (an error code of `ERROR_CODES`, not of M4a): a command whose commit is not known to have
+ * happened or not. It says nothing about a send, which no command makes.
+ */
+export const M4A_WRITE_UNKNOWN_MESSAGE =
+  'The request may or may not have been recorded. Repeat it with the same idempotency key, then read the run.';
 
 export const M4A_ERROR_REASON_LIST = [
   'build_disabled',
@@ -1667,8 +1723,10 @@ export const M4aErrorSchema = z
         ),
       requestId: z
         .string()
-        .regex(/^[A-Za-z0-9_-]{1,64}$/u)
-        .describe('Made by the server; also sent in the x-request-id response header.'),
+        .regex(/^[A-Za-z0-9._-]{1,64}$/u)
+        .describe(
+          'Made by the server, or the `x-request-id` of the request when it has this form; also sent in the x-request-id response header.',
+        ),
       details: M4aErrorDetailsSchema,
     }),
   })
@@ -1799,8 +1857,11 @@ const distinct = (items: readonly unknown[]): boolean => new Set(items).size ===
 const refusalOf = <const C extends readonly [string, ...string[]]>(causes: C) =>
   z.strictObject({
     cause: z.enum(causes),
-    /** The error of the contract a client is shown for it, with the reason its code may carry. */
-    code: M4aErrorCodeSchema,
+    /**
+     * The error of the contract a client is shown for it, with the reason its code may carry: one of the codes a kept
+     * refusal may carry, as the database checks it.
+     */
+    code: M4aKeptErrorCodeSchema,
     reason: M4aErrorReasonSchema.nullable(),
     staleReasons: z
       .array(M4aStaleReasonSchema)

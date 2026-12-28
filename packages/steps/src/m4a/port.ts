@@ -29,12 +29,13 @@ import {
   M4A_SLOT_FINDINGS,
   M4aBindingSchema,
   M4aDispatchAnswerSchema,
+  M4aKeptErrorCodeSchema,
   M4aModeSchema,
   M4aReceiverRefusalSchema,
   M4aRefusalSchema,
   Sha256Schema,
-  type M4aErrorCode,
   type M4aErrorReason,
+  type M4aKeptErrorCode,
   type M4aMode,
   type M4aReceiverRefusal,
   type M4aRefusal,
@@ -191,7 +192,7 @@ export interface M4aReceiverPort {
 /** A refusal for `cause`; one of the receiver's causes gives a receiver's refusal (`M4aReceiverRefusal`). */
 export function m4aRefusal<C extends M4aRefusalCause>(
   cause: C,
-  code: M4aErrorCode,
+  code: M4aKeptErrorCode,
   fields: {
     readonly reason?: M4aErrorReason;
     readonly staleReasons?: readonly M4aStaleReason[];
@@ -239,7 +240,12 @@ export function m4aPolicyRefusal<C extends 'policy' | 'sender_policy'>(
   if (error.details.attemptId !== undefined) {
     fields.attemptId = error.details.attemptId;
   }
-  return m4aRefusal(cause, error.code, fields);
+  const code = M4aKeptErrorCodeSchema.safeParse(error.code);
+  if (!code.success) {
+    // The policy refuses with codes a kept refusal may carry; a code only a command answers with is never one.
+    throw new Error('A refusal of the policy carries a code a refusal does not keep.');
+  }
+  return m4aRefusal(cause, code.data, fields);
 }
 
 /** The mode of a build that has not chosen one. Nothing is sent and nothing changes. */

@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { M4A_ERROR_CODES } from './m4a.js';
+
 /** Stable, machine-readable error codes. Clients branch on `code`, never on `message`. */
 export const ERROR_CODES = [
   'bad_request',
@@ -61,6 +63,11 @@ export const ERROR_CODES = [
   'snapshot_other_panel',
   'snapshot_too_large',
   'snapshot_corrupt',
+  // A write whose commit may or may not have happened (an M4a command, ADR 0057): repeat it with the same idempotency
+  // key. The text is `M4A_WRITE_UNKNOWN_MESSAGE`.
+  'write_unknown',
+  // The M4a lab action (ADR 0057): the closed codes of `M4A_ERROR_CODES`, each with its text, its details and its status.
+  ...M4A_ERROR_CODES,
   'internal_error',
 ] as const;
 

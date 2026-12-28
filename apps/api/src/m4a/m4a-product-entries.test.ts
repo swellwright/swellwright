@@ -63,9 +63,9 @@ async function productImports(): Promise<{ readonly scanned: number; readonly im
         await walk(child, `${path}${entry.name}/`);
       } else if (
         entry.name.endsWith('.js') &&
-        !entry.name.endsWith('.test.js') &&
-        entry.name !== 'test-support.js' &&
-        entry.name !== 'm4a-records.test.support.js'
+        // What the image removes (`*.test.*`): the tests, their helpers and their child processes.
+        !entry.name.includes('.test.') &&
+        entry.name !== 'test-support.js'
       ) {
         scanned += 1;
         imports.push(...importsOf(`${path}${entry.name}`, await readFile(child, 'utf8')));
@@ -78,6 +78,13 @@ async function productImports(): Promise<{ readonly scanned: number; readonly im
 
 const ORCHESTRATION = /(?:^|\/)prisma-m4a-orchestration(?:\.js)?$/u;
 const ISSUER = '@swellwright/engine/m4a-authority-issuer';
+/** The boundary of the three commands (PR 5b): the one product module that issues a person's authority. */
+const COMMANDS = 'm4a/m4a-http-commands.js';
+/**
+ * A module only the tests have and the image removes (`*.test.*`): a test, or a helper of the tests such as the
+ * composition of the commands for a test (`m4a-commands.test.support.ts`).
+ */
+const TEST_ONLY = /\.test(?:\.support)?(?:\.js)?$/u;
 /** The seal of an observation: only the trusted receiver adapter makes one, from the live answer of the receiver. */
 const OBSERVATION_ISSUER = '@swellwright/engine/m4a-observation-issuer';
 const RECEIVER_ADAPTER = 'm4a/m4a-emulator-adapter.js';
@@ -111,6 +118,8 @@ function violations(imports: readonly Import[]): string[] {
   for (const { file, names, specifier } of imports) {
     if (/(?:^|\/)m4a-records\.test\.support(?:\.js)?$/u.test(specifier)) {
       found.push(`${file} imports the record-only writers`);
+    } else if (TEST_ONLY.test(specifier)) {
+      found.push(`${file} imports a module of the tests`);
     }
     if (
       specifier === '@swellwright/engine/testing' ||
@@ -118,7 +127,7 @@ function violations(imports: readonly Import[]): string[] {
     ) {
       found.push(`${file} imports the engine's test helpers`);
     }
-    if (specifier === ISSUER && file !== 'm4a/m4a-authority.js') {
+    if ((specifier === ISSUER || specifier.startsWith(`${ISSUER}/`)) && file !== COMMANDS) {
       found.push(`${file} imports the issuer of an authority`);
     }
     if (
@@ -167,10 +176,10 @@ describe('what the product reaches of M4a', () => {
     const { scanned, imports } = await productImports();
     assert.ok(scanned > 50, String(scanned));
     assert.deepEqual(violations(imports), []);
-    // The one issuer of an authority is there, and imports what it should.
-    assert.ok(
-      imports.some((entry) => entry.file === 'm4a/m4a-authority.js' && entry.specifier === ISSUER),
-    );
+    // The one issuer of an authority is the boundary of the commands, and imports what it should; the general helper
+    // that issued one for any operation a caller named is gone.
+    assert.ok(imports.some((entry) => entry.file === COMMANDS && entry.specifier === ISSUER));
+    assert.ok(!imports.some((entry) => entry.file === 'm4a/m4a-authority.js'));
     // And so is the one issuer of an observation.
     assert.ok(
       imports.some(
@@ -197,6 +206,7 @@ describe('what the product reaches of M4a', () => {
       // Of the engine only the pure rule of the reservation: no store, no orchestration, no writer, no receiver.
       ['@swellwright/engine', ['m4aApprovalLapsed']],
       ['../auth/context.js', ['requireDatabase']],
+      ['../common/error-kind.js', ['errorKind']],
       ['../contract-route.js', ['ContractRoute']],
       ['./m4a-read-model.js', ['M4aReadModel']],
     ]);
@@ -214,6 +224,86 @@ describe('what the product reaches of M4a', () => {
     }
   });
 
+  it('keeps the commands (PR 5b) to their boundary, its one issuer, the disabled port and the read side', async () => {
+    const { imports } = await productImports();
+    const COMMAND_SIDE = [COMMANDS, 'm4a/m4a-command-errors.js', 'm4a/m4a-command.controller.js'];
+    const allowed = new Map<string, readonly string[] | 'any'>([
+      ['@nestjs/common', 'any'],
+      ['@swellwright/contracts', 'any'],
+      // Of the engine: the refusal of the disabled port, the ID of a run, the errors a store throws, and types.
+      [
+        '@swellwright/engine',
+        [
+          'M4aRefusedError',
+          'uuidv7',
+          'M4aAuthorityError',
+          'M4aCommitUnknownError',
+          'NotFoundError',
+          'StateConflictError',
+          'M4aAuthority',
+          'M4aAuthorityCommand',
+          'M4aAuthorityOperation',
+          'M4aRunIds',
+        ],
+      ],
+      [ISSUER, ['m4aIssueAuthority']],
+      ['express', 'any'],
+      ['zod', ['ZodError']],
+      ['../auth/guards.js', ['guardedRequestOf']],
+      [
+        '../http.js',
+        [
+          'validatedRequestOf',
+          'KeepsValidatedRequest',
+          'ApiExceptionFilter',
+          'CodedHttpException',
+          'requestId',
+          'StepUpRequiredException',
+        ],
+      ],
+      ['../contract-route.js', ['ContractRoute']],
+      ['../tokens.js', ['CLOCK', 'M4A_COMMANDS']],
+      ['../common/error-kind.js', ['errorKind']],
+      [
+        './m4a-command-errors.js',
+        ['M4aCommandExceptionFilter', 'M4aCommandFailure', 'm4aErrorKind'],
+      ],
+      ['./m4a-http-commands.js', ['executeCurrentM4aCommand', 'M4aCommandPort']],
+      ['./m4a-read-model.js', ['M4aReadModel']],
+    ]);
+    const found = imports.filter((entry) => COMMAND_SIDE.includes(entry.file));
+    assert.deepEqual(
+      [...new Set(found.map((entry) => entry.file))].sort(),
+      [...COMMAND_SIDE].sort(),
+    );
+    for (const { file, names, specifier } of found) {
+      const allow = allowed.get(specifier);
+      assert.ok(allow !== undefined, `${file} imports ${specifier}`);
+      if (allow !== 'any') {
+        assert.ok(
+          names?.every((name) => allow.includes(name)) === true,
+          `${file} takes ${String(names)} of ${specifier}`,
+        );
+      }
+    }
+    // The module of the application takes the disabled port of the boundary and nothing else of it; no product module
+    // reaches the boundary's function but the controller.
+    for (const { file, names, specifier } of imports) {
+      if (/(?:^|\/)m4a-http-commands(?:\.js)?$/u.test(specifier)) {
+        const allowedNames =
+          file === 'app.module.js'
+            ? ['M4A_COMMANDS_DISABLED', 'M4aCommandPort']
+            : file === 'm4a/m4a-command.controller.js'
+              ? ['executeCurrentM4aCommand', 'M4aCommandPort']
+              : [];
+        assert.ok(
+          names?.every((name) => allowedNames.includes(name)) === true,
+          `${file} takes ${String(names)} of the boundary of the commands`,
+        );
+      }
+    }
+  });
+
   it('sees each way of reaching too far, and not a comment or an allowed import', () => {
     const of = (file: string, text: string) => violations(importsOf(file, text));
     for (const [file, text] of [
@@ -224,6 +314,15 @@ describe('what the product reaches of M4a', () => {
         'runs/x.js',
         "import { m4aIssueAuthority } from '@swellwright/engine/m4a-authority-issuer';",
       ],
+      // The general helper of slice 4a is no longer an allowed caller of the issuer.
+      [
+        'm4a/m4a-authority.js',
+        "import { m4aIssueAuthority } from '@swellwright/engine/m4a-authority-issuer';",
+      ],
+      // The composition of the commands for a test, from the product.
+      ['app.module.js', "import { m4aTestCommands } from './m4a/m4a-commands.test.support.js';"],
+      ['m4a/x.js', "const c = await import('./m4a-commands.test.support.js');"],
+      ['m4a/x.js', "import { stand } from './m4a-reads.test.js';"],
       [
         'runs/x.js',
         "import { PrismaM4aOrchestrationStore } from '../m4a/prisma-m4a-orchestration.js';",
@@ -281,11 +380,9 @@ describe('what the product reaches of M4a', () => {
         'runs/x.js',
         "import { createPrismaM4aOrchestration } from '../m4a/prisma-m4a-orchestration.js';",
       ],
-      [
-        'm4a/m4a-authority.js',
-        "import { m4aIssueAuthority } from '@swellwright/engine/m4a-authority-issuer';",
-      ],
+      [COMMANDS, "import { m4aIssueAuthority } from '@swellwright/engine/m4a-authority-issuer';"],
       ['runs/x.js', '// only the tests (`m4a-records.test.support.ts`) have them'],
+      ['runs/x.js', "import { findShell } from '../servers/ssh-test-support.js';"],
       [
         'runs/x.js',
         "/* import { m4aIssueAuthority } from '@swellwright/engine/m4a-authority-issuer'; */",
