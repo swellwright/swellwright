@@ -54,8 +54,28 @@ assert_order_like() {
 
 # assert_mode_recorded MODE FILE: the installer asked for this mode (install -m MODE, or chmod MODE). Modes cannot be read back
 # on every file system the suite runs on, so the calls are what is checked.
+# assert_only_files DIR PATTERN...: every entry of DIR (hidden ones included) matches one of the shell patterns: no temporary,
+# staging or partial file was left.
+assert_only_files() {
+    _aof_dir=$1; shift
+    for _aof in "$_aof_dir"/* "$_aof_dir"/.*; do
+        [ -e "$_aof" ] || [ -L "$_aof" ] || continue
+        _aof_n=${_aof##*/}
+        case $_aof_n in .|..) continue ;; esac
+        _aof_ok=0
+        for _aof_p do
+            # shellcheck disable=SC2254
+            case $_aof_n in $_aof_p) _aof_ok=1 ;; esac
+        done
+        [ "$_aof_ok" = 1 ] || fail "an unexpected file was left in ${_aof_dir#"$R"}: $_aof_n"
+    done
+}
+# A file is staged with its mode in the state directory of the installer (stage/NAME.XXXXXX) or, on another file system, next
+# to its name (.NAME.sw-new.XXXXXX) or in a private directory of root there (.sw-stage.PID/NAME.XXXXXX), and renamed over it;
+# any of these names counts.
 assert_mode_recorded() {
-    grep -qE -- "^(install -m $1 .* $2|chmod $1 $2)\$" "$STUB_LOG" || fail "no install -m / chmod $1 for $2"
+    _amr="($2|${2%/*}/\\.${2##*/}\\.sw-new\\.[A-Za-z0-9]+|$R/var/lib/swellwright-node-installer/stage/${2##*/}\\.[A-Za-z0-9]+|$R/opt(/[a-z]+)?/\\.sw-stage\\.[0-9]+/${2##*/}\\.[A-Za-z0-9]+)"
+    grep -qE -- "^(install -m $1 .* $_amr|chmod $1 $_amr)\$" "$STUB_LOG" || fail "no install -m / chmod $1 for $2"
 }
 
 # assert_no_secret VALUE: the value appears in no output, no journal and no stub argument.
@@ -92,6 +112,8 @@ fail_on() { printf '%s\n' "$1" >>"$STATE/fail"; }
 
 make_stubs() {
     mkdir -p "$STATE/stubs"
+    # The real sleep, for a stub that has to wait for the test (the sleep stub only records).
+    command -v sleep >"$STATE/real_sleep"
     # Commands that only record.
     for _c in hostnamectl modprobe journalctl chown add-apt-repository rsync python3 sleep sync systemd-notify; do
         mkstub "$_c" <<'EOF'
@@ -99,6 +121,8 @@ exit 0
 EOF
     done
     mkstub flock <<'EOF'
+# installer_lock_busy: another process holds the lock of the installer.
+if [ "$*" = "-n 9" ] && [ -f "$STUB_STATE/installer_lock_busy" ]; then exit 1; fi
 if [ "$*" = "-u 8" ]; then
     if [ -f "$STUB_STATE/interrupt_before_confirmation" ]; then
         kill -KILL "$PPID"
@@ -117,7 +141,22 @@ EOF
 "$_real_chmod" "\$@" 2>/dev/null
 exit 0
 EOF
+    # install_breaks: the write stops half way (a full disk, a killed run): the target gets the first line only.
+    # hold_install: an install whose target contains the text of that file waits (install_reached) until release_install.
     mkstub install <<EOF
+if [ -f "\$STUB_STATE/hold_install" ]; then
+    for _a in "\$@"; do _hd=\$_a; done
+    case "\$_hd" in
+        *"\$(cat "\$STUB_STATE/hold_install")"*)
+            rm -f "\$STUB_STATE/hold_install"; : >"\$STUB_STATE/install_reached"; _w=0
+            while [ ! -f "\$STUB_STATE/release_install" ] && [ "\$_w" -lt 600 ]; do "\$(cat "\$STUB_STATE/real_sleep")" 0.1; _w=\$((_w + 1)); done ;;
+    esac
+fi
+if [ -f "\$STUB_STATE/install_breaks" ]; then
+    for _a in "\$@"; do _src=\$_dst; _dst=\$_a; done
+    head -n 1 "\$_src" >"\$_dst"
+    exit 1
+fi
 exec "$_real_install" "\$@"
 EOF
     # stat [-L] -c FORMAT FILE reports the mode written in FILE.mode when there is one (file systems that cannot hold a mode, and
@@ -132,6 +171,8 @@ for _x in "\$@"; do
 done
 case "\$_fmt" in
     %a) if [ -f "\$_f.mode" ]; then cat "\$_f.mode"; exit 0; fi ;;
+    # FILE.dev: the device of a file system of its own (a separate /opt or /var).
+    %d) if [ -f "\$_f.dev" ]; then cat "\$_f.dev"; exit 0; fi ;;
     %u)
         if [ -f "\$_f.owner" ]; then cat "\$_f.owner"; exit 0; fi
         case "\$_f" in
@@ -191,6 +232,12 @@ mkdir -p "$STUB_R/home/$_u"
 chmod 755 "$STUB_R/home/$_u"
 exit 0
 EOF
+    # runuser -u NAME -- COMMAND...: runs the command (as the user of the suite; the call records for whom).
+    mkstub runuser <<'EOF'
+[ "$1" = -u ] && [ "$3" = -- ] || exit 1
+shift 3
+exec "$@"
+EOF
     mkstub adduser <<'EOF'
 for _a in "$@"; do _u=$_a; done
 echo "$_u" >>"$STUB_STATE/users"
@@ -229,6 +276,8 @@ deactivate() {
     fi
 }
 activate() { deactivate "$1"; echo "$1" >>"$_active"; }
+# The services whose start, restart and reload this stub only records as running.
+plain_unit() { case "$1" in nginx|haproxy|fail2ban|systemd-journald|systemd-timesyncd|sw-certs-reload.path) return 0 ;; esac; return 1; }
 node_stop() {
     _stop_rc=0
     if grep -qxF sw-node.service "$_active" 2>/dev/null &&
@@ -267,8 +316,23 @@ case "$1" in
         echo inactive; exit 3 ;;
     show)
         case "$*" in
+            # docker_execstart: the command line of dockerd (the stock one by default).
+            'show -p ExecStart --value docker.service')
+                if [ -f "$STUB_STATE/docker_execstart" ]; then cat "$STUB_STATE/docker_execstart"
+                else echo '{ path=/usr/bin/dockerd ; argv[]=/usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock ; ignore_errors=no }'; fi ;;
             'show -p LoadState --value docker.service')
                 if [ -x "$STUB_BIN/docker" ]; then echo loaded; else echo not-found; fi ;;
+            # node_active_state: what the guard is doing when it is not active (activating: the pause of RestartSec).
+            'show -p ActiveState --value sw-node.service')
+                if grep -qxF sw-node.service "$_active" 2>/dev/null; then echo active
+                else cat "$STUB_STATE/node_active_state" 2>/dev/null || echo inactive; fi ;;
+            # The main process of a running nginx or HAProxy (101, 102 unless mainpid_UNIT says otherwise).
+            'show -p MainPID --value '*)
+                _u=${5%.service}
+                if grep -qx "$_u" "$_active" 2>/dev/null; then
+                    if [ -f "$STUB_STATE/mainpid_$_u" ]; then cat "$STUB_STATE/mainpid_$_u"
+                    else case $_u in nginx) echo 101 ;; haproxy) echo 102 ;; *) echo 103 ;; esac; fi
+                else echo 0; fi ;;
             'show -p LoadState -p FragmentPath -p DropInPaths -p NeedDaemonReload '*)
                 _target=/etc/systemd/system/${10}
                 if [ -f "$STUB_R$_target" ]; then
@@ -317,6 +381,7 @@ case "$1" in
         elif [ "$*" = "start sw-node.service" ]; then
             node_start || exit 1
         elif [ "$*" = "start docker.service" ]; then
+            rm -f "$STUB_STATE/docker_inactive"
             activate docker.service
             if [ -f "$STUB_STATE/acl_wanted_by_docker" ]; then acl_start || :; fi
             if [ -f "$STUB_STATE/node_enabled" ]; then node_start || exit 1; fi
@@ -325,6 +390,10 @@ case "$1" in
             echo "$3" >>"$STUB_STATE/active_units"
         elif [ "$1" = start ] && [ "${2:-}" = sw-ssh-rollback.timer ]; then
             echo "$2" >>"$STUB_STATE/active_units"
+        elif [ "$1" = start ] && plain_unit "${2:-}"; then
+            activate "$2"
+        elif [ "${2:-}" = --now ] && plain_unit "${3:-}"; then
+            activate "$3"
         fi ;;
     restart)
         if [ "${2:-}" = sw-node-api-acl.service ] && [ -f "$_acl_helper" ]; then
@@ -332,7 +401,19 @@ case "$1" in
         elif [ "${2:-}" = sw-node.service ] ||
              { [ "${2:-}" = docker.service ] && [ -f "$STUB_STATE/node_enabled" ]; }; then
             node_stop && node_start || exit 1
+        elif plain_unit "${2:-}"; then
+            activate "$2"
         fi ;;
+    # A reload makes a new worker of the main process (workers_PID), unless reload_silent_UNIT: the service goes on with its old
+    # configuration (a new listener that cannot bind) while systemctl reports success.
+    reload)
+        if plain_unit "${2:-}" && [ ! -f "$STUB_STATE/reload_silent_$2" ]; then
+            _mp=$("$0" show -p MainPID --value "$2")
+            _wn=$(($(cat "$STUB_STATE/worker_count" 2>/dev/null || echo 0) + 1)); echo "$_wn" >"$STUB_STATE/worker_count"
+            echo $((2000 + _wn)) >>"$STUB_STATE/workers_$_mp"
+        fi ;;
+    # A unit file written by the installer is loaded (see node_unit_stale above).
+    daemon-reload) rm -f "$STUB_STATE/node_unit_stale" ;;
 esac
 exit 0
 EOF
@@ -390,13 +471,27 @@ exit 0
 EOF
     mkstub docker <<'EOF'
 [ -z "${SECRET_KEY+x}${NEW_USER_PASSWORD+x}" ] || { echo 'secret parameter inherited by Docker' >&2; exit 1; }
-_id=abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234
+# The first container created has the ID below; every later one gets a new ID (container_id), as with Docker.
+_id=$(cat "$STUB_STATE/container_id" 2>/dev/null || echo abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234)
 [ "$1" != --host ] || shift 2
 inspect_node() {
     [ -f "$STUB_STATE/container" ] || return 1
     _port=$(sed -n 's/^NODE_PORT=//p' "$STUB_STATE/container_env" 2>/dev/null)
     _state=$(cat "$STUB_STATE/node_state" 2>/dev/null || echo running)
     case "$*" in
+        *config-hash*) printf '%s %s\n' "$(cat "$STUB_STATE/image_id" 2>/dev/null)" "$(cat "$STUB_STATE/config_hash" 2>/dev/null)" ;;
+        # The readiness probe. slow_crash_image (see start): the node exits at the third look.
+        *State.Pid*)
+            _np=$(cat "$STUB_STATE/node_pid" 2>/dev/null || echo 0)
+            if [ "$_state" = running ] && [ -f "$STUB_STATE/crash_after" ]; then
+                _ca=$(cat "$STUB_STATE/crash_after")
+                if [ "$_ca" -le 0 ]; then
+                    echo exited >"$STUB_STATE/node_state"; rm -rf "$STUB_R/proc/$_np" "$STUB_STATE/crash_after"; _state=exited
+                else
+                    echo $((_ca - 1)) >"$STUB_STATE/crash_after"
+                fi
+            fi
+            printf '%s %s %s\n' "$_state" "$_np" "$(cat "$STUB_STATE/started_at" 2>/dev/null || echo 0)" ;;
         *State.Status*) printf '%s\n' "$_state" ;;
         *Config.Image*) cat "$STUB_STATE/container" ;;
         *SNI_VERIFICATION*) if grep -qxF 'SNI_VERIFICATION=true' "$STUB_STATE/container_env"; then echo true; fi ;;
@@ -428,16 +523,57 @@ case "$1" in
                 if [ -f "$STUB_STATE/node_members" ]; then cat "$STUB_STATE/node_members"; fi ;;
             *) cat "$STUB_STATE/node_network" 2>/dev/null || echo 'bridge|local|false|false|{}|remnanode|default' ;;
         esac ;;
+    # The image store is "$STUB_STATE/images", one "REFERENCE ID" line per image. A pull adds the image; Compose's service hash
+    # is the checksum of the compose file without its comments. A container records the ID of its image and that hash, as Compose's label does.
+    image)
+        [ "$2" = inspect ] || exit 1
+        # By reference, or by ID (an image without a tag is a "<none> ID" line).
+        case $5 in
+            sha256:*) _l=$(awk -v i="$5" '$2 == i { print; exit }' "$STUB_STATE/images" 2>/dev/null) ;;
+            *) _l=$(grep -F "$5 " "$STUB_STATE/images" 2>/dev/null | head -n1) ;;
+        esac
+        # image_inspect_budget: that many more inspections of a node image by its name answer, then they fail (a transient error).
+        case $5 in remnawave/node:*)
+            if [ -f "$STUB_STATE/image_inspect_budget" ]; then
+                _b=$(cat "$STUB_STATE/image_inspect_budget")
+                [ "$_b" -gt 0 ] || { echo "error during connect" >&2; exit 1; }
+                echo $((_b - 1)) >"$STUB_STATE/image_inspect_budget"
+            fi ;;
+        esac
+        [ -n "$_l" ] || { echo "No such image: $5" >&2; exit 1; }
+        printf '%s\n' "${_l#* }" ;;
+    # docker tag SOURCE_ID TARGET: the reference names that image now.
+    tag)
+        { grep -vF "$3 " "$STUB_STATE/images" 2>/dev/null; printf '%s %s\n' "$3" "$2"; } >"$STUB_STATE/images.new"
+        mv -f "$STUB_STATE/images.new" "$STUB_STATE/images" ;;
+    pull)
+        grep -qF "$2 " "$STUB_STATE/images" 2>/dev/null ||
+            printf '%s sha256:%s\n' "$2" "$(printf '%s' "$2" | tr -c 'A-Za-z0-9' '_')" >>"$STUB_STATE/images" ;;
     compose)
         case "$*" in
             'compose version') echo "Docker Compose version v2.40.0" ;;
-            *' pull remnanode')
-                for _staging in "$STUB_R"/run/.sw-write.*; do [ ! -e "$_staging" ] || exit 1; done ;;
-            *' create --no-build remnanode')
-                sed -n 's/^    image: //p' "$3" >"$STUB_STATE/container"
+            *' config --hash remnanode')
+                [ -f "$3" ] || exit 1
+                for _staging in "$STUB_R"/run/.sw-write.*; do [ ! -e "$_staging" ] || exit 1; done
+                printf 'remnanode %s\n' "$(grep -v '^#' "$3" | cksum | cut -d' ' -f1)" ;;
+            *' create --pull never --no-build remnanode')
+                _img=$(sed -n 's/^    image: //p' "$3")
+                _l=$(grep -F "$_img " "$STUB_STATE/images" 2>/dev/null | head -n1)
+                [ -n "$_l" ] || { echo "the image $_img is not here and the registry is not reachable" >&2; exit 1; }
+                # hold_create: the create waits (create_reached) until the test creates release_create.
+                if [ -f "$STUB_STATE/hold_create" ]; then
+                    rm -f "$STUB_STATE/hold_create"; : >"$STUB_STATE/create_reached"; _w=0
+                    while [ ! -f "$STUB_STATE/release_create" ] && [ "$_w" -lt 600 ]; do "$(cat "$STUB_STATE/real_sleep")" 0.1; _w=$((_w + 1)); done
+                fi
+                _n=$(($(cat "$STUB_STATE/create_count" 2>/dev/null || echo 0) + 1)); echo "$_n" >"$STUB_STATE/create_count"
+                [ "$_n" = 1 ] || printf 'abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234%08d\n' "$_n" >"$STUB_STATE/container_id"
+                printf '%s\n' "$_img" >"$STUB_STATE/container"
                 sed -n 's/^      - \(NODE_PORT=.*\|SNI_VERIFICATION=.*\)$/\1/p' "$3" >"$STUB_STATE/container_env"
+                printf '%s\n' "${_l#* }" >"$STUB_STATE/image_id"
+                grep -v '^#' "$3" | cksum | cut -d' ' -f1 >"$STUB_STATE/config_hash"
+                sed -n 's/^    restart: "*\([a-z-]*\)"*$/\1/p' "$3" >"$STUB_STATE/restart_policy"
+                [ -s "$STUB_STATE/restart_policy" ] || echo no >"$STUB_STATE/restart_policy"
                 echo created >"$STUB_STATE/node_state"
-                echo no >"$STUB_STATE/restart_policy"
                 ;;
         esac ;;
     ps)
@@ -455,8 +591,36 @@ case "$1" in
         case "$2" in
             inspect) [ "$5" = "$_id" ] && inspect_node "$@" || exit 1 ;;
             stop|start|wait)
-                [ "$3" = "$_id" ] || exit 1
-                case "$2" in stop) echo exited >"$STUB_STATE/node_state" ;; start) echo running >"$STUB_STATE/node_state" ;; esac ;;
+                [ "$3" = "$_id" ] && [ -f "$STUB_STATE/container" ] || exit 1
+                case "$2" in
+                    stop) echo exited >"$STUB_STATE/node_state"; rm -rf "$STUB_R/proc/$(cat "$STUB_STATE/node_pid" 2>/dev/null || echo 0)" ;;
+                    # Every start is a new process (node_pid) at a new time (started_at); a running node listens on its API port
+                    # in its network namespace ($R/proc/PID/net/tcp) unless no_listen exists. crash_image: a container of this
+                    # image (its reference or its ID) exits right after its start; slow_crash_image: it runs, listens, and exits
+                    # a moment later (at the third look of the readiness probe).
+                    start)
+                        _sn=$(($(cat "$STUB_STATE/start_count" 2>/dev/null || echo 0) + 1)); echo "$_sn" >"$STUB_STATE/start_count"
+                        echo "$_sn" >"$STUB_STATE/started_at"; echo $((4000 + _sn)) >"$STUB_STATE/node_pid"
+                        rm -f "$STUB_STATE/crash_after"
+                        _match() { grep -qxF -e "$(cat "$STUB_STATE/container")" -e "$(cat "$STUB_STATE/image_id" 2>/dev/null || echo none)" "$STUB_STATE/$1" 2>/dev/null; }
+                        if _match crash_image; then
+                            echo exited >"$STUB_STATE/node_state"
+                        else
+                            echo running >"$STUB_STATE/node_state"
+                            if [ ! -f "$STUB_STATE/no_listen" ]; then
+                                _lp=$(sed -n 's/^NODE_PORT=//p' "$STUB_STATE/container_env" 2>/dev/null)
+                                mkdir -p "$STUB_R/proc/$((4000 + _sn))/net"
+                                printf '  sl  local_address rem_address   st tx_queue rx_queue\n   0: 00000000:%04X 00000000:0000 0A 00000000:00000000\n' "${_lp:-0}" \
+                                    >"$STUB_R/proc/$((4000 + _sn))/net/tcp"
+                            fi
+                            if _match slow_crash_image; then echo 2 >"$STUB_STATE/crash_after"; fi
+                        fi ;;
+                esac ;;
+            rm)
+                [ "$3" = "$_id" ] && [ -f "$STUB_STATE/container" ] || exit 1
+                [ "$(cat "$STUB_STATE/node_state" 2>/dev/null || echo running)" != running ] || exit 1
+                rm -f "$STUB_STATE/container" "$STUB_STATE/container_env" "$STUB_STATE/node_state" "$STUB_STATE/restart_policy" \
+                    "$STUB_STATE/image_id" "$STUB_STATE/config_hash" ;;
             *) exit 1 ;;
         esac ;;
 esac
@@ -560,6 +724,8 @@ EOF
     # A process table is "$STUB_STATE/processes", one process per line: the process name, a tab, the command line. As
     # the real pgrep, -x compares the whole process name and -f matches the command line with an extended expression.
     mkstub pgrep <<'EOF'
+# pgrep -P PID: the children of a main process (workers_PID; see the reload of systemctl).
+if [ "$1" = -P ]; then [ -s "$STUB_STATE/workers_$2" ] || exit 1; cat "$STUB_STATE/workers_$2"; exit 0; fi
 [ -f "$STUB_STATE/processes" ] || exit 1
 _mode=$1; _pattern=$2
 while IFS="$(printf '\t')" read -r _comm _args; do
@@ -571,11 +737,33 @@ done <"$STUB_STATE/processes"
 exit 1
 EOF
     # fuser (psmisc): the lock files are busy while "$STUB_STATE/locked" exists. Not installed unless a test says `have fuser`.
+    # lock_holders: the PIDs fuser names for the lock of the installer.
     mkstub fuser <<'EOF'
+case "$1" in *swellwright-node-installer.lock) cat "$STUB_STATE/lock_holders" 2>/dev/null; exit 0 ;; esac
 [ -f "$STUB_STATE/locked" ]
 EOF
+    # dpkg_audit: what dpkg --audit reports (an interrupted run); dpkg --configure -a finishes it unless dpkg_unfixable exists.
     mkstub dpkg <<'EOF'
-[ "${1:-}" = --print-architecture ] && echo amd64
+case "$*" in
+    --print-architecture) echo amd64 ;;
+    --audit) cat "$STUB_STATE/dpkg_audit" 2>/dev/null ;;
+    # Finishing an interrupted Docker package starts Docker (its script asks policy-rc.d first: 101 forbids it, docker_held);
+    # Docker then starts at once a node with the restart policy always (node_revived).
+    *'--configure -a')
+        [ ! -f "$STUB_STATE/dpkg_unfixable" ] || exit 0
+        if grep -q docker-ce "$STUB_STATE/dpkg_audit" 2>/dev/null; then
+            _pr=0; [ ! -f "$STUB_R/usr/sbin/policy-rc.d" ] || { "$STUB_SHELL" "$STUB_R/usr/sbin/policy-rc.d" docker.service start; _pr=$?; }
+            if [ "$_pr" = 101 ]; then
+                : >"$STUB_STATE/docker_held"
+            else
+                rm -f "$STUB_STATE/docker_inactive"
+                if [ -f "$STUB_STATE/container" ] && [ "$(cat "$STUB_STATE/restart_policy" 2>/dev/null)" = always ]; then
+                    echo running >"$STUB_STATE/node_state"; : >"$STUB_STATE/node_revived"
+                fi
+            fi
+        fi
+        rm -f "$STUB_STATE/dpkg_audit" ;;
+esac
 exit 0
 EOF
     mkstub ip <<'EOF'
@@ -709,6 +897,15 @@ exit 0
 EOF
 }
 
+# record_way_back [PHASE [INTENT]]: the installer state that a run killed during a replacement leaves: the compose file and the
+# IDs of the node that runs now are its way back.
+record_way_back() {
+    mkdir -p "$SWS/node" "$SWS/pending" "$SWS/stage"
+    cp "$R/opt/remnanode/docker-compose.yml" "$SWS/node/previous.yml"
+    printf '%s %s %s\n' "$(cat "$STATE/image_id")" "$(cat "$STATE/config_hash")" "${2:-1}" >"$SWS/node/previous.ids"
+    printf '%s\n' "${1:-replacing}" >"$SWS/node/phase"
+}
+
 node_acl_ready() {
     have docker
     run_inst apiacl PANEL_ALLOW_IP=192.0.2.20 "${1:-NODE_PORT=62050}"
@@ -766,9 +963,12 @@ setup_env() {
     printf 'KEY-DOCKER\n' >"$STATE/key_docker"
     printf 'KEY-NGINX\n' >"$STATE/key_nginx"
     printf '127.0.0.1 localhost\n' >"$R/etc/hosts"
+    # The state directory of the installer has mode 700 (some file systems the suite runs on report another one).
+    SWS=$R/var/lib/swellwright-node-installer
+    mkdir -p "$R/var/lib"; printf '700\n' >"$SWS.mode"
     set_os ubuntu
     make_stubs
-    have hostnamectl modprobe journalctl chown add-apt-repository rsync python3 sleep sync flock chmod install id getent useradd adduser usermod passwd chpasswd systemctl systemd-notify sshd
+    have hostnamectl modprobe journalctl chown add-apt-repository rsync python3 sleep sync flock chmod install id getent useradd runuser adduser usermod passwd chpasswd systemctl systemd-notify sshd
     have iptables iptables-restore openssl gpg curl apt-get hostname pgrep dpkg ip ss sysctl timedatectl rrsync stat ssh-keygen
     # The login shell of the fake accounts.
     mkdir -p "$R/bin"

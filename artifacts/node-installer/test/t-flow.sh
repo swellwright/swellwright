@@ -942,14 +942,16 @@ t_full_installation_runs_every_step_in_order() {
     # The order matters: the firewall before Docker, the API restriction after Docker, nginx before HAProxy, the node last.
     _c="$R/opt/remnanode/docker-compose.yml"
     assert_order "hostnamectl set-hostname node1.example.com" "ufw --force enable"
-    assert_order "ufw --force enable" "systemctl restart fail2ban"
-    assert_order "systemctl restart fail2ban" "systemctl enable --now docker"
+    # A fresh server: every service is started, none restarted.
+    assert_order "ufw --force enable" "systemctl start fail2ban"
+    assert_order "systemctl start fail2ban" "systemctl enable --now docker"
     assert_order "systemctl enable --now docker" "systemctl start sw-node-api-acl.service"
     assert_order "systemctl start sw-node-api-acl.service" "useradd -r -m -s /bin/bash certsync"
-    assert_order "useradd -r -m -s /bin/bash certsync" "systemctl restart nginx"
-    assert_order "systemctl restart nginx" "systemctl restart haproxy"
-    assert_order "systemctl restart haproxy" "systemctl restart sw-node.service"
-    assert_order_like '^systemctl restart sw-node\.service$' '^docker .* container start '
+    assert_order "useradd -r -m -s /bin/bash certsync" "systemctl start nginx"
+    assert_order "systemctl start nginx" "systemctl start haproxy"
+    assert_order "systemctl start haproxy" "systemctl start sw-node.service"
+    assert_order_like '^systemctl start sw-node\.service$' '^docker .* container start '
+    assert_not_called_like '^systemctl restart (fail2ban|nginx|haproxy|sw-node\.service)$'
     assert_order_like '^docker .* container start ' '^docker .* inspect -f \{\{\.State.Status\}\} remnanode$'
     # The report and the checklist.
     assert_out "Node installation: result"
@@ -963,6 +965,9 @@ t_full_installation_runs_every_step_in_order() {
     assert_contains "$_c" "SECRET_KEY=\"$SECRET\""
 }
 
+# An older node that Docker restarts by itself (restart policy always) would come back after a Docker upgrade before its ACL:
+# it loses that policy before the first package step, and keeps running (it used to be stopped, and stayed down when a later
+# step failed; found on a real server).
 t_full_disarms_the_old_node_before_package_upgrades() {
     node_acl_ready
     printf 'remnawave/node:3.4.6\n' >"$STATE/container"
@@ -972,19 +977,110 @@ t_full_disarms_the_old_node_before_package_upgrades() {
     : >"$STUB_LOG"
     run_inst full $NODE_ARGS PANEL_ALLOW_IP=192.0.2.21
     assert_rc 1
-    assert_order_like '^docker .* update --restart=no ' '^docker .* container stop '
-    assert_order_like '^docker .* container stop ' '^apt-get .*update'
+    assert_order_like '^docker .* update --restart=no ' '^apt-get .*update'
     assert_line "$STATE/restart_policy" no
-    assert_line "$STATE/node_state" exited
+    assert_not_called_like '^docker .* container (stop|rm) '
+    assert_no_file "$STATE/node_state"
     assert_not_called_like '^docker .* (up|start) '
     assert_not_called_like '^systemctl (restart|stop) (docker|ssh)'
     assert_line "$R/etc/swellwright-node-installer.conf" "PANEL_ALLOW_IP='192.0.2.20'"
     assert_not_called_like '^ufw (allow|delete)'
 }
+# S3: full keeps a running older node only when its ACL is really in place: it is applied again when it is not, and a node that
+# is still not behind it is stopped before the package steps (it used to be kept running unprotected).
+t_full_keeps_a_running_old_node_only_behind_its_acl() {
+    node_acl_ready
+    printf 'remnawave/node:3.4.6\n' >"$STATE/container"
+    printf 'NODE_PORT=62050\n' >"$STATE/container_env"
+    printf 'always\n' >"$STATE/restart_policy"
+    printf -- '-N DOCKER-USER\n' >"$STATE/iptables_rules"
+    fail_on 'apt-get -o DPkg::Lock::Timeout=600 update'
+    : >"$STUB_LOG"
+    run_inst full $NODE_ARGS
+    assert_rc 1
+    assert_out "The API ACL of the running node is in place again"
+    assert_order_like '^iptables-restore ' '^apt-get .*update'
+    assert_not_called_like '^docker .* container (stop|rm) '
+    # The ACL cannot be applied: the node is stopped before any package changes.
+    printf -- '-N DOCKER-USER\n' >"$STATE/iptables_rules"
+    fail_on 'iptables-restore'
+    : >"$STUB_LOG"
+    run_inst full $NODE_ARGS
+    assert_rc 1
+    assert_out "is not behind a verified API ACL"
+    assert_order_like '^docker .* container stop ' '^apt-get .*update'
+    assert_line "$STATE/node_state" exited
+}
+# F5: the ACL helper of 1.0.x cannot verify, and its apply deletes the rules before it inserts them (a moment without the
+# DROP): it is never run on a running node. That node is stopped before the package steps (the node step starts it again
+# behind the ACL of the new helper).
+t_full_never_runs_the_old_acl_helper_on_a_running_node() {
+    node_acl_ready
+    printf 'remnawave/node:3.4.6\n' >"$STATE/container"
+    printf 'NODE_PORT=62050\n' >"$STATE/container_env"
+    printf 'always\n' >"$STATE/restart_policy"
+    printf '#!/bin/sh\necho "$*" >>"%s/old_helper_calls"\ncase "${1:-apply}" in\n  apply|remove|status) ;;\n  *) echo "usage: $0 apply|remove|status"; exit 2 ;;\nesac\n' "$STATE" \
+        >"$R/usr/local/sbin/sw-node-api-acl.sh"
+    chmod 755 "$R/usr/local/sbin/sw-node-api-acl.sh"
+    fail_on 'apt-get -o DPkg::Lock::Timeout=600 update'
+    : >"$STUB_LOG"
+    run_inst full $NODE_ARGS
+    assert_rc 1
+    assert_out "is not behind a verified API ACL"
+    assert_not_contains "$STATE/old_helper_calls" "apply"
+    assert_order_like '^docker .* container stop ' '^apt-get .*update'
+    assert_line "$STATE/node_state" exited
+}
+
+# R2 in full: an interrupted installation of Docker left it stopped; full finishes the repair (Docker held stopped) after the
+# confirmation, starts Docker for a node under its guard, and only then checks the node (it used to stop at that check).
+t_full_finishes_an_interrupted_installation_of_docker_before_its_checks() {
+    node_acl_ready
+    run_inst node $NODE_ARGS
+    assert_rc 0
+    env -i PATH="$SUT_PATH" ${SYSTEMROOT:+"SYSTEMROOT=$SYSTEMROOT"} systemctl stop docker.service >/dev/null 2>&1
+    : >"$STATE/docker_inactive"
+    printf 'The following packages are only half configured:\n docker-ce\n' >"$STATE/dpkg_audit"
+    fail_on 'apt-get -o DPkg::Lock::Timeout=600 update'
+    : >"$STUB_LOG"
+    run_inst full $NODE_ARGS
+    assert_rc 1
+    # preflight reports the stopped Docker; the node check after the repair does not stop the run.
+    assert_out "Starting Docker after the repair"
+    assert_file "$STATE/docker_held"
+    assert_order 'dpkg --force-confold --configure -a' 'systemctl start docker.service'
+    assert_order_like '^systemctl start docker\.service$' '^apt-get .*update'
+    assert_line "$STATE/node_state" running
+}
+
+# G1: full killed (here: failed) between the repair and the start of Docker: the rerun finds no unfinished package, but the
+# start the repair owes; it makes it after the confirmation instead of stopping at the check of the stopped Docker.
+t_full_finishes_a_docker_start_that_an_earlier_repair_owes() {
+    node_acl_ready
+    run_inst node $NODE_ARGS
+    assert_rc 0
+    env -i PATH="$SUT_PATH" ${SYSTEMROOT:+"SYSTEMROOT=$SYSTEMROOT"} systemctl stop docker.service >/dev/null 2>&1
+    : >"$STATE/docker_inactive"
+    printf 'The following packages are only half configured:\n docker-ce\n' >"$STATE/dpkg_audit"
+    fail_on 'systemctl start docker.service'
+    run_inst full $NODE_ARGS
+    assert_rc 1
+    assert_file "$SWS/pending/docker-start"
+    rm -f "$STATE/fail"
+    fail_on 'apt-get -o DPkg::Lock::Timeout=600 update'
+    : >"$STUB_LOG"
+    run_inst full $NODE_ARGS
+    assert_rc 1
+    assert_out "was stopped before Docker was started: that is finished now"
+    assert_not_called 'dpkg --force-confold --configure -a'
+    assert_order_like '^systemctl start docker\.service$' '^apt-get .*update'
+    assert_line "$STATE/node_state" running
+    assert_no_file "$SWS/pending/docker-start"
+}
 
 t_full_preserves_panel_ufw_rules_before_reaching_apiacl() {
     node_acl_ready
-    fail_on 'systemctl restart fail2ban'
+    fail_on 'systemctl start fail2ban'
     : >"$STUB_LOG"
     run_inst full $NODE_ARGS PANEL_ALLOW_IP=192.0.2.21
     assert_rc 1
@@ -1063,7 +1159,7 @@ t_full_stops_at_the_first_failed_step() {
     run_inst full $NODE_ARGS
     assert_rc 1
     assert_out "The installation stopped at an error"
-    assert_called_like '^systemctl restart haproxy$'
+    assert_called_like '^systemctl start haproxy$'
     # verify is the last step and was never reached.
     assert_not_called_like '^docker .* inspect -f \{\{\.State.Status\}\} remnanode$'
     assert_no_secret "$SECRET"
