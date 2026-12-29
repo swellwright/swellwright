@@ -36,7 +36,7 @@ case $(uname -s) in
     *)
         CORE=$(mktemp -d) || exit 2
         trap 'rm -rf "$CORE"' EXIT
-        for _t in awk basename cat cksum cmp cp cut date df dirname fold grep head ls mkdir mktemp mv nproc rm sed sort stat tail tee touch tr uname wc; do
+        for _t in awk basename cat cksum cmp cp cut date df dirname fold grep head ls mkdir mktemp mv nproc rm rmdir sed sort stat tail tee touch tr uname wc; do
             _p=$(command -v "$_t" 2>/dev/null) || continue
             case $_p in /*) ln -s "$_p" "$CORE/$_t" ;; esac
         done
