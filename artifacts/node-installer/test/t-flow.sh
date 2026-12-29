@@ -1011,6 +1011,26 @@ t_full_keeps_a_running_old_node_only_behind_its_acl() {
     assert_order_like '^docker .* container stop ' '^apt-get .*update'
     assert_line "$STATE/node_state" exited
 }
+# F5: the ACL helper of 1.0.x cannot verify, and its apply deletes the rules before it inserts them (a moment without the
+# DROP): it is never run on a running node. That node is stopped before the package steps (the node step starts it again
+# behind the ACL of the new helper).
+t_full_never_runs_the_old_acl_helper_on_a_running_node() {
+    node_acl_ready
+    printf 'remnawave/node:3.4.6\n' >"$STATE/container"
+    printf 'NODE_PORT=62050\n' >"$STATE/container_env"
+    printf 'always\n' >"$STATE/restart_policy"
+    printf '#!/bin/sh\necho "$*" >>"%s/old_helper_calls"\ncase "${1:-apply}" in\n  apply|remove|status) ;;\n  *) echo "usage: $0 apply|remove|status"; exit 2 ;;\nesac\n' "$STATE" \
+        >"$R/usr/local/sbin/sw-node-api-acl.sh"
+    chmod 755 "$R/usr/local/sbin/sw-node-api-acl.sh"
+    fail_on 'apt-get -o DPkg::Lock::Timeout=600 update'
+    : >"$STUB_LOG"
+    run_inst full $NODE_ARGS
+    assert_rc 1
+    assert_out "is not behind a verified API ACL"
+    assert_not_contains "$STATE/old_helper_calls" "apply"
+    assert_order_like '^docker .* container stop ' '^apt-get .*update'
+    assert_line "$STATE/node_state" exited
+}
 
 # R2 in full: an interrupted installation of Docker left it stopped; full finishes the repair (Docker held stopped) after the
 # confirmation, starts Docker for a node under its guard, and only then checks the node (it used to stop at that check).

@@ -158,21 +158,27 @@ t_apt_repair_never_revives_a_node_that_docker_restarts_by_itself() {
     printf 'The following packages are only half configured:\n docker-ce\n' >"$STATE/dpkg_audit"
     : >"$STUB_LOG"
     run_inst base
-    assert_rc 0
+    # F6: the package step stops there: an upgrade of Docker could start it, and Docker the node before its ACL.
+    assert_rc 1
     assert_file "$STATE/docker_held"
     assert_no_file "$STATE/node_revived"
     assert_line "$STATE/node_state" exited
     assert_no_file "$R/usr/sbin/policy-rc.d"
     assert_out "Docker stays stopped after the repair"
+    assert_out "Nothing else was installed or upgraded"
+    assert_not_out "systemctl start docker"
     assert_not_called 'systemctl start docker.service'
-    # A hold that a killed repair left is removed by the next run.
+    assert_not_called_like '^apt-get '
+    # A hold that a killed repair left is removed by the next run, which stops again while the node is not safe.
     in_inst 'docker_hold_script' && cp "$T/out" "$R/usr/sbin/policy-rc.d"
     : >"$SWS/pending/docker-hold"
     rm -f "$STATE/docker_held"
+    : >"$STUB_LOG"
     run_inst base
-    assert_rc 0
+    assert_rc 1
     assert_no_file "$R/usr/sbin/policy-rc.d"
     assert_no_file "$SWS/pending/docker-hold"
+    assert_not_called_like '^apt-get '
     # Docker running: the policy goes before the repair.
     rm -f "$STATE/docker_inactive"
     echo running >"$STATE/node_state"
@@ -183,6 +189,60 @@ t_apt_repair_never_revives_a_node_that_docker_restarts_by_itself() {
     assert_order_like '^docker .* update --restart=no ' '^dpkg --force-confold --configure -a$'
     assert_line "$STATE/restart_policy" no
     assert_no_file "$STATE/docker_held"
+    assert_no_file "$SWS/pending/docker-start"
+}
+
+# F2: a run killed (or failed) after its repair finished, before it started Docker, leaves the node down: the next run, which
+# finds no unfinished package any more, starts Docker all the same (it used to stop at the check of the stopped Docker).
+t_docker_start_after_a_repair_is_finished_by_the_next_run() {
+    node_acl_ready
+    run_inst node $NODE_ARGS
+    assert_rc 0
+    env -i PATH="$SUT_PATH" ${SYSTEMROOT:+"SYSTEMROOT=$SYSTEMROOT"} systemctl stop docker.service >/dev/null 2>&1
+    : >"$STATE/docker_inactive"
+    printf 'The following packages are only half configured:\n docker-ce\n' >"$STATE/dpkg_audit"
+    fail_on 'systemctl start docker.service'
+    run_inst docker
+    assert_rc 1
+    assert_called 'dpkg --force-confold --configure -a'
+    assert_file "$SWS/pending/docker-start"
+    rm -f "$STATE/fail"
+    : >"$STUB_LOG"
+    run_inst docker
+    assert_rc 0
+    assert_out "was stopped before Docker was started: that is finished now"
+    assert_not_called 'dpkg --force-confold --configure -a'
+    assert_called 'systemctl start docker.service'
+    assert_order_like '^iptables-restore ' '^docker .* container start '
+    assert_line "$STATE/node_state" running
+    assert_no_file "$SWS/pending/docker-start"
+    assert_no_file "$R/usr/sbin/policy-rc.d"
+}
+
+# F3: Docker that keeps its containers elsewhere (data-root in daemon.json or on the command line of dockerd) has a store the
+# installer does not read: what it would start is unknown, so it is not started after a repair.
+t_apt_repair_never_starts_docker_with_another_data_root() {
+    node_acl_ready
+    run_inst node $NODE_ARGS
+    assert_rc 0
+    env -i PATH="$SUT_PATH" ${SYSTEMROOT:+"SYSTEMROOT=$SYSTEMROOT"} systemctl stop docker.service >/dev/null 2>&1
+    : >"$STATE/docker_inactive"
+    printf 'The following packages are only half configured:\n docker-ce\n' >"$STATE/dpkg_audit"
+    printf '{ path=/usr/bin/dockerd ; argv[]=/usr/bin/dockerd -H fd:// --data-root /srv/docker ; ignore_errors=no }\n' >"$STATE/docker_execstart"
+    : >"$STUB_LOG"
+    run_inst docker
+    assert_rc 1
+    assert_out "the command line of dockerd"
+    assert_not_called 'systemctl start docker.service'
+    assert_file "$STATE/docker_inactive"
+    rm -f "$STATE/docker_execstart"
+    mkdir -p "$R/etc/docker"
+    printf '{\n  "data-root": "/srv/docker"\n}\n' >"$R/etc/docker/daemon.json"
+    : >"$STUB_LOG"
+    run_inst docker
+    assert_rc 1
+    assert_out "(daemon.json)"
+    assert_not_called 'systemctl start docker.service'
 }
 
 # A lock held by another run of the installer names its holder; the lock (flock) ends with its holder, so nothing is removed.
@@ -908,11 +968,10 @@ t_certsync_step() {
     # One line: the forced command rrsync limited to the certificate directory, restrict, then the key as given.
     assert_line "$_ak" "command=\"rrsync /opt/certs/\",restrict $KEY1"
     [ "$(grep -c . "$_ak")" = 1 ] || fail "authorized_keys must hold exactly the one line"
-    assert_mode_recorded 600 "$_ak"
-    assert_mode_recorded 700 "$R/home/certsync/.ssh"
     assert_mode_recorded 755 "$R/opt/certs"
-    assert_called "chown certsync: $R/home/certsync/.ssh"
-    assert_called "chown -h certsync: $R/home/certsync/.ssh/authorized_keys"
+    # The receiver makes .ssh and the key file in its home itself.
+    assert_called_like '^runuser -u certsync -- sh -c .*chmod 700 \.ssh.* sh '"$R"'/home/certsync$'
+    assert_called 'chmod 700 .ssh'
     # No certificate yet: a temporary self-signed one, key readable by the owner and the group only.
     assert_file "$R/opt/certs/fullchain.cer"
     assert_file "$R/opt/certs/private.key"
@@ -944,6 +1003,31 @@ t_certsync_never_writes_into_the_certificate_directory_by_name() {
         assert_rc 0
         assert_line "$T/target" precious
         [ ! -L "$R/opt/certs/private.key" ] || fail "the link was kept"
+    fi
+}
+
+# F7: the home of the receiver is its own, and it could put a link there: root changes nothing in it by name (no chmod,
+# chown or write by path); the receiver itself makes .ssh and its key file. An unchanged key file is not written again.
+t_certsync_never_changes_the_home_of_the_receiver_as_root() {
+    run_inst certsync NODE_DOMAIN=node1.example.com CERTSYNC_PUBKEY="$KEY1"
+    assert_rc 0
+    assert_not_called_like '^(chmod|chown|install|mkdir|cp|mv)( -[a-zA-Z]+)* ([^ ]+ )*[^ ]*/home/certsync/'
+    assert_not_called_like "^install .*/var/lib/swellwright-node-installer/stage/authorized_keys"
+    assert_line "$R/home/certsync/.ssh/authorized_keys" "command=\"rrsync /opt/certs/\",restrict $KEY1"
+    assert_only_files "$R/home/certsync" .ssh
+    : >"$STUB_LOG"
+    run_inst certsync NODE_DOMAIN=node1.example.com CERTSYNC_PUBKEY="$KEY1"
+    assert_rc 0
+    assert_out "unchanged: /home/certsync/.ssh/authorized_keys"
+    assert_not_called_like '^(chmod|chown|install|mkdir|cp|mv)( -[a-zA-Z]+)* ([^ ]+ )*[^ ]*/home/certsync/'
+    # A link the receiver put in its home is followed only with its own rights: a file of root's stays as it is.
+    printf 'precious\n' >"$T/target"
+    rm -rf "$R/home/certsync/.ssh"
+    mkdir "$R/home/certsync/.ssh"
+    if ln -s "$T/target" "$R/home/certsync/.ssh/authorized_keys" 2>/dev/null && [ -L "$R/home/certsync/.ssh/authorized_keys" ]; then
+        run_inst certsync NODE_DOMAIN=node1.example.com CERTSYNC_PUBKEY="$KEY2"
+        assert_rc 0
+        assert_line "$T/target" precious
     fi
 }
 
@@ -1751,6 +1835,59 @@ t_node_rerun_without_changes_leaves_the_node_running() {
     assert_only_files "$SWS/node"
     assert_only_files "$SWS/stage"
     assert_no_secret "$SECRET"
+}
+
+# F4: the image is looked at once; that ID is what the node is compared with. A second look that failed for a moment used to
+# make an unchanged healthy node look different, and stopped it.
+t_node_rerun_uses_the_image_id_it_checked() {
+    node_acl_ready
+    run_inst node $NODE_ARGS
+    assert_rc 0
+    echo 1 >"$STATE/image_inspect_budget"
+    : >"$STUB_LOG"
+    run_inst node $NODE_ARGS
+    assert_rc 0
+    assert_out "not restarted"
+    assert_not_called_like '^systemctl (stop|start|restart) sw-node|^docker .* (pull|compose .* create|container (stop|start|rm)) '
+    assert_line "$STATE/node_state" running
+    # No answer at all: nothing is touched.
+    echo 0 >"$STATE/image_inspect_budget"
+    fail_on 'docker --host unix:///var/run/docker.sock pull'
+    : >"$STUB_LOG"
+    run_inst node $NODE_ARGS
+    assert_rc 1
+    assert_not_called_like '^systemctl (stop|start|restart) sw-node|^docker .* (compose .* create|container (stop|start|rm)) '
+    assert_line "$STATE/node_state" running
+}
+
+# F1: a separate /opt (or /var) is a common layout. The compose file, which holds the key, is staged on its own file system,
+# in a private directory of root, with mode 600, and renamed into place; the temporary certificate likewise, beside the
+# directory of the receiver (never in it). Nothing is left behind, and what a killed run left there is removed.
+t_node_and_certificate_are_written_on_a_separate_file_system() {
+    mkdir -p "$R/opt/remnanode" "$R/opt/certs"
+    printf '99\n' >"$R/opt.dev"; printf '99\n' >"$R/opt/remnanode.dev"; printf '99\n' >"$R/opt/certs.dev"
+    node_acl_ready
+    run_inst node $NODE_ARGS
+    assert_rc 0
+    assert_contains "$R/opt/remnanode/docker-compose.yml" "SECRET_KEY=\"$SECRET\""
+    assert_called_like "^install -m 600 .* $R/opt/remnanode/\\.sw-stage\\.[0-9]+/docker-compose\\.yml\\.[A-Za-z0-9]+\$"
+    assert_only_files "$R/opt/remnanode" docker-compose.yml
+    assert_line "$STATE/node_state" running
+    # A private staging directory that a killed run left (it may hold the key) goes with the next changing run.
+    mkdir -p "$R/opt/remnanode/.sw-stage.1"; printf 'SECRET_KEY="%s"\n' "$SECRET" >"$R/opt/remnanode/.sw-stage.1/docker-compose.yml.x"
+    run_inst node $NODE_ARGS NODE_IMAGE_TAG=3.5.0
+    assert_rc 0
+    assert_only_files "$R/opt/remnanode" docker-compose.yml 'docker-compose.yml.bak.*'
+    # The certificate directory belongs to the receiver: the pair is staged in /opt and renamed in.
+    printf '1000\n' >"$R/opt/certs.owner"
+    : >"$STUB_LOG"
+    run_inst certsync NODE_DOMAIN=node1.example.com CERTSYNC_PUBKEY="$KEY1"
+    assert_rc 0
+    assert_file "$R/opt/certs/fullchain.cer"
+    assert_file "$R/opt/certs/private.key"
+    assert_called_like "^chown certsync: $R/opt/\\.sw-stage\\.[0-9]+/private\\.key\\.[A-Za-z0-9]+ "
+    assert_not_called_like '^(chmod|chown|install)( -[a-z]+)? [^ ]+ .*/opt/certs/'
+    assert_only_files "$R/opt" remnanode certs remnanode.dev certs.dev certs.owner
 }
 
 # Cache policy "missing": a pinned tag that is on the server is used without the registry.

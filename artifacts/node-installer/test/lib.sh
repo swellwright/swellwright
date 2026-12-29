@@ -71,9 +71,10 @@ assert_only_files() {
     done
 }
 # A file is staged with its mode in the state directory of the installer (stage/NAME.XXXXXX) or, on another file system, next
-# to its name (.NAME.sw-new.XXXXXX), and renamed over it; any of these names counts.
+# to its name (.NAME.sw-new.XXXXXX) or in a private directory of root there (.sw-stage.PID/NAME.XXXXXX), and renamed over it;
+# any of these names counts.
 assert_mode_recorded() {
-    _amr="($2|${2%/*}/\\.${2##*/}\\.sw-new\\.[A-Za-z0-9]+|$R/var/lib/swellwright-node-installer/stage/${2##*/}\\.[A-Za-z0-9]+)"
+    _amr="($2|${2%/*}/\\.${2##*/}\\.sw-new\\.[A-Za-z0-9]+|$R/var/lib/swellwright-node-installer/stage/${2##*/}\\.[A-Za-z0-9]+|$R/opt(/[a-z]+)?/\\.sw-stage\\.[0-9]+/${2##*/}\\.[A-Za-z0-9]+)"
     grep -qE -- "^(install -m $1 .* $_amr|chmod $1 $_amr)\$" "$STUB_LOG" || fail "no install -m / chmod $1 for $2"
 }
 
@@ -170,6 +171,8 @@ for _x in "\$@"; do
 done
 case "\$_fmt" in
     %a) if [ -f "\$_f.mode" ]; then cat "\$_f.mode"; exit 0; fi ;;
+    # FILE.dev: the device of a file system of its own (a separate /opt or /var).
+    %d) if [ -f "\$_f.dev" ]; then cat "\$_f.dev"; exit 0; fi ;;
     %u)
         if [ -f "\$_f.owner" ]; then cat "\$_f.owner"; exit 0; fi
         case "\$_f" in
@@ -228,6 +231,12 @@ echo "$_u" >>"$STUB_STATE/users"
 mkdir -p "$STUB_R/home/$_u"
 chmod 755 "$STUB_R/home/$_u"
 exit 0
+EOF
+    # runuser -u NAME -- COMMAND...: runs the command (as the user of the suite; the call records for whom).
+    mkstub runuser <<'EOF'
+[ "$1" = -u ] && [ "$3" = -- ] || exit 1
+shift 3
+exec "$@"
 EOF
     mkstub adduser <<'EOF'
 for _a in "$@"; do _u=$_a; done
@@ -307,6 +316,10 @@ case "$1" in
         echo inactive; exit 3 ;;
     show)
         case "$*" in
+            # docker_execstart: the command line of dockerd (the stock one by default).
+            'show -p ExecStart --value docker.service')
+                if [ -f "$STUB_STATE/docker_execstart" ]; then cat "$STUB_STATE/docker_execstart"
+                else echo '{ path=/usr/bin/dockerd ; argv[]=/usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock ; ignore_errors=no }'; fi ;;
             'show -p LoadState --value docker.service')
                 if [ -x "$STUB_BIN/docker" ]; then echo loaded; else echo not-found; fi ;;
             # node_active_state: what the guard is doing when it is not active (activating: the pause of RestartSec).
@@ -518,6 +531,14 @@ case "$1" in
         case $5 in
             sha256:*) _l=$(awk -v i="$5" '$2 == i { print; exit }' "$STUB_STATE/images" 2>/dev/null) ;;
             *) _l=$(grep -F "$5 " "$STUB_STATE/images" 2>/dev/null | head -n1) ;;
+        esac
+        # image_inspect_budget: that many more inspections of a node image by its name answer, then they fail (a transient error).
+        case $5 in remnawave/node:*)
+            if [ -f "$STUB_STATE/image_inspect_budget" ]; then
+                _b=$(cat "$STUB_STATE/image_inspect_budget")
+                [ "$_b" -gt 0 ] || { echo "error during connect" >&2; exit 1; }
+                echo $((_b - 1)) >"$STUB_STATE/image_inspect_budget"
+            fi ;;
         esac
         [ -n "$_l" ] || { echo "No such image: $5" >&2; exit 1; }
         printf '%s\n' "${_l#* }" ;;
@@ -947,7 +968,7 @@ setup_env() {
     mkdir -p "$R/var/lib"; printf '700\n' >"$SWS.mode"
     set_os ubuntu
     make_stubs
-    have hostnamectl modprobe journalctl chown add-apt-repository rsync python3 sleep sync flock chmod install id getent useradd adduser usermod passwd chpasswd systemctl systemd-notify sshd
+    have hostnamectl modprobe journalctl chown add-apt-repository rsync python3 sleep sync flock chmod install id getent useradd runuser adduser usermod passwd chpasswd systemctl systemd-notify sshd
     have iptables iptables-restore openssl gpg curl apt-get hostname pgrep dpkg ip ss sysctl timedatectl rrsync stat ssh-keygen
     # The login shell of the fake accounts.
     mkdir -p "$R/bin"

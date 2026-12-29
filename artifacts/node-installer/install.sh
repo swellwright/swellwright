@@ -41,7 +41,7 @@ if [ "$RUN_UID" = 0 ]; then
     export TMPDIR
 fi
 
-INSTALLER_VERSION=1.3.0
+INSTALLER_VERSION=1.2.0
 
 DEFAULT_NODE_PORT=62050
 # The node image is pinned (never :latest). Update the default with the artifact version when the supported node release changes.
@@ -806,11 +806,12 @@ redact_compose_backup() {
         if [ "$1" = "$2" ] && cmp -s "$_sbt" "$2"; then
             rm -f "$_sbt"
         else
-            chmod 600 "$_sbt" && mv -fT "$_sbt" "$2" || { rm -f "$_sbt"; die "Could not write the redacted compose backup"; }
+            chmod 600 "$_sbt" && mv -fT "$_sbt" "$2" || { rm -f "$_sbt"; stage_done "$_sbt"; die "Could not write the redacted compose backup"; }
         fi
+        stage_done "$_sbt"
         chmod 600 "$2" || die "Could not secure the compose backup"
     else
-        rm -f "$_sbt"
+        rm -f "$_sbt"; stage_done "$_sbt"
         if [ "$1" = "$2" ]; then rm -f "$2" || die "Could not remove an unsafe compose backup"; fi
         warn "A compose backup with an unrecognized secret layout was not kept"
     fi
@@ -894,6 +895,11 @@ state_dir_safe() {
 state_clean() {
     state_ready
     { rm -rf "$STAGE_DIR" && (umask 077; mkdir "$STAGE_DIR"); } || die "Cannot empty ${STAGE_DIR#"$R"}"
+    # The private staging directories on another file system (stage_private_dir), in the directories of root they can be in.
+    for _scp in "$R$NODE_DIR" "$(dirname "$R$CERT_DIR")"; do
+        [ -d "$_scp" ] && [ ! -L "$_scp" ] && [ "$(stat -c %u "$_scp" 2>/dev/null)" = "$RUN_UID" ] || continue
+        stage_sweep "$_scp" || die "Cannot remove the staging copies in ${_scp#"$R"}"
+    done
     if [ -e "$PENDING_DIR/docker-hold" ]; then docker_hold_off || die "The hold on Docker that an interrupted run left could not be removed"; fi
 }
 # state_put FILE < content: FILE, in the state directory, gets the content whole, with mode 600, by a rename.
@@ -903,20 +909,52 @@ state_put() {
     rm -f "$_spt"
     return 1
 }
-# stage_for TARGET [strict]: a new empty file (mode 600) to write TARGET in before it is renamed over it. It is in the state
-# directory, which has to be on the file system of TARGET for the rename. When it is not, the file is next to TARGET
-# (.NAME.sw-new.XXXXXX, removed by the next write), except for a file that holds a secret or that lies in a directory another user
-# owns (strict): that fails.
+# stage_for TARGET [strict]: a new empty file (mode 600) to write TARGET in before it is renamed over it, on the file system
+# of TARGET (a rename does not cross file systems). That is the state directory when it is there. Otherwise (a separate /opt
+# or /var) a file that holds a secret or lies in a directory another user owns (strict) is staged in a private directory of
+# root (mode 700, .sw-stage.PID, see stage_private_dir); any other file next to TARGET (.NAME.sw-new.XXXXXX, removed by the
+# next write). stage_done removes the private directory once its files are renamed.
 stage_for() {
     _sf_dir=$(dirname "$1")
-    if [ "$(stat -c %d "$STAGE_DIR" 2>/dev/null)" = "$(stat -c %d "$_sf_dir" 2>/dev/null)" ]; then
+    _sf_dev=$(stat -c %d "$_sf_dir" 2>/dev/null)
+    if [ "$(stat -c %d "$STAGE_DIR" 2>/dev/null)" = "$_sf_dev" ]; then
         (umask 077; mktemp "$STAGE_DIR/$(basename "$1").XXXXXX")
     elif [ "${2:-}" = strict ]; then
-        echo "${_sf_dir#"$R"} is not on the file system of ${STATE_DIR#"$R"}: this file is written only by a rename from the installer state" >&2
-        return 1
+        _sf_p=$(stage_private_dir "$_sf_dir" "$_sf_dev") || return 1
+        (umask 077; mktemp "$_sf_p/$(basename "$1").XXXXXX")
     else
         (umask 077; mktemp "$_sf_dir/.$(basename "$1").sw-new.XXXXXX")
     fi
+}
+# stage_private_dir DIR DEVICE: a directory of root with mode 700 (.sw-stage.PID) in the nearest directory on the file system
+# DEVICE that only root can write: DIR itself, or its parent when another user owns DIR (the certificate directory, in which
+# nothing is made by name). Nobody else can rename it or put a link in it. What a killed run left there is removed first.
+stage_private_dir() {
+    for _spd in "$1" "$(dirname "$1")"; do
+        [ -d "$_spd" ] && [ ! -L "$_spd" ] && [ "$(stat -c %d "$_spd" 2>/dev/null)" = "$2" ] || continue
+        [ "$(stat -c %u "$_spd" 2>/dev/null)" = "$RUN_UID" ] || continue
+        case $(stat -c %a "$_spd" 2>/dev/null) in ''|*[2367]?|*[2367]) continue ;; esac
+        stage_sweep "$_spd" || return 1
+        _spd_s=$_spd/.sw-stage.$$
+        [ -e "$_spd_s" ] || [ -L "$_spd_s" ] || (umask 077; mkdir "$_spd_s") || return 1
+        [ -d "$_spd_s" ] && [ ! -L "$_spd_s" ] && [ "$(stat -c %u "$_spd_s" 2>/dev/null)" = "$RUN_UID" ] || return 1
+        printf '%s\n' "$_spd_s"
+        return 0
+    done
+    echo "${1#"$R"} is on another file system than ${STATE_DIR#"$R"}, and there is no directory that only root can write on its file system to stage it in" >&2
+    return 1
+}
+# stage_sweep DIR: removes the private staging directories that killed runs left in DIR (they may hold a secret).
+stage_sweep() {
+    for _ssw in "$1"/.sw-stage.*; do
+        [ -e "$_ssw" ] || [ -L "$_ssw" ] || continue
+        [ "$_ssw" = "$1/.sw-stage.$$" ] || rm -rf "$_ssw" || return 1
+    done
+}
+# stage_done FILE: FILE (from stage_for) is renamed or removed; its private staging directory goes when it is empty.
+stage_done() {
+    _sdd=$(dirname "$1")
+    case ${_sdd##*/} in .sw-stage.*) rmdir "$_sdd" 2>/dev/null || : ;; esac
 }
 
 # files_sig FILE...: one line per file (its checksum, "link" for a symbolic link, which is not read, or "absent"), to tell
@@ -987,7 +1025,7 @@ append_line() {
 }
 
 # write_file PATH [MODE [secret]] < content: writes only when the content changes, keeps a backup of the old file (secret: a
-# file that holds a secret, see backup_secret_file). The new file is staged in the installer state with its mode and renamed
+# file that holds a secret, see backup_secret_file). The new file is staged on its file system (stage_for) with its mode and renamed
 # over PATH: a service never reads half a file, a running script keeps the file it started with, and a run killed in between
 # leaves the old file. An unchanged file that should have mode 600 (every secret one) gets it back when it became wider.
 write_file() { state_ready; write_file_inner "$@" || die "Could not write ${1#"$R"}"; }
@@ -995,7 +1033,7 @@ write_file_inner() (
     _dst=$1; _mode=${2:-644}; _kind=${3:-}
     _dir=$(dirname "$_dst"); _base=$(basename "$_dst")
     _tmp=; _stage=
-    trap '[ -z "$_tmp" ] || rm -f "$_tmp"; [ -z "$_stage" ] || rm -f "$_stage"' EXIT
+    trap '[ -z "$_tmp" ] || rm -f "$_tmp"; [ -z "$_stage" ] || { rm -f "$_stage"; stage_done "$_stage"; }' EXIT
     trap 'exit 1' HUP INT TERM
     # A copy next to the file that a killed run left when it had to stage there (or an older version did).
     for _left in "$_dir/.$_base.sw-new."*; do
@@ -1021,7 +1059,7 @@ write_file_inner() (
     _stage=$(stage_for "$_dst" $_strict) || die "Could not stage ${_dst#"$R"}"
     install -m "$_mode" "$_tmp" "$_stage" || die "Could not write ${_dst#"$R"}"
     mv -fT "$_stage" "$_dst" || die "Could not write ${_dst#"$R"}"
-    _stage=
+    stage_done "$_stage"; _stage=
     rm -f "$_tmp"; _tmp=
     ok "written: ${_dst#"$R"}"
 )
@@ -1103,19 +1141,31 @@ apt_wait() {
 # that dpkg cannot finish stops the run. While another package manager still holds the lock, its own work is not mistaken for
 # an interruption: apt waits for the lock itself (DPkg::Lock::Timeout). Every entry point comes here (apt_step, and the steps docker
 # and full before their checks of Docker, which an interrupted installation of Docker itself would stop), and the node is made
-# safe first: the repair may start or restart Docker (node_safe_for_packages).
+# safe first: the repair may start or restart Docker (node_safe_for_packages). A repair with Docker held stopped is over only
+# when Docker is known to be safe and, after an interrupted installation of Docker, active (docker_after_hold).
 apt_ready() {
     apt_wait || return 0
     # The report of dpkg --audit is its standard output (its exit code also says 1 for a finding on newer dpkg); a warning
     # of dpkg on its error output is no unfinished package.
     _audit=$(dpkg --audit 2>/dev/null) || :
-    [ -n "$_audit" ] || return 0
+    if [ -z "$_audit" ]; then
+        # A run killed after its repair, before Docker was started: that start is finished now (docker_after_hold).
+        if [ -e "$DOCKER_START_MARK" ]; then
+            state_ready
+            note "An earlier run repaired the packages with Docker held stopped and was stopped before Docker was started: that is finished now"
+            docker_after_hold "$(cat "$DOCKER_START_MARK")"
+        fi
+        return 0
+    fi
     printf '%s\n' "$_audit" | sed 's/^/dpkg --audit: /' >>"$LOG_FILE" 2>/dev/null
     warn "An earlier package installation was interrupted (dpkg --audit lists unfinished packages): finishing it with dpkg --configure -a"
     state_ready
     node_safe_for_packages
     _ar_hold=$NODE_HOLD_DOCKER
-    [ "$_ar_hold" = 0 ] || docker_hold_on
+    if [ "$_ar_hold" != 0 ]; then
+        printf '%s\n' "$_audit" | state_put "$DOCKER_START_MARK" || die "Cannot write ${PENDING_DIR#"$R"}"
+        docker_hold_on
+    fi
     if ! run_cmd "Finishing the interrupted package configuration (dpkg --configure -a)" dpkg --force-confold --configure -a; then
         [ "$_ar_hold" = 0 ] || docker_hold_off
         apt_busy && die "Another package manager started while dpkg --configure -a was about to run; nothing was repaired: run the installer again"
@@ -1129,7 +1179,7 @@ apt_ready() {
         die "dpkg still lists unfinished packages after dpkg --configure -a: repair them by hand (dpkg --audit; journal: $LOG_FILE)"
     fi
     ok "The interrupted package configuration is finished"
-    [ "$_ar_hold" = 0 ] || docker_after_hold "$_ar_before"
+    if [ "$_ar_hold" = 0 ]; then rm -f "$DOCKER_START_MARK"; else docker_after_hold "$_ar_before"; fi
 }
 # dpkg_unfinished: dpkg --audit lists unfinished packages (an interrupted run of apt or dpkg).
 dpkg_unfinished() { [ -n "$(dpkg --audit 2>/dev/null)" ]; }
@@ -1472,26 +1522,11 @@ step_firewall() {
     warn "UFW does not close a port that Docker publishes: the step for the node API port adds the DOCKER-USER chain rules"
 }
 
-# Docker publishes the node port with DNAT, around UFW. The rules at the top of DOCKER-USER: the allowed sources RETURN
-# (they leave DOCKER-USER, Docker's own rules go on), everything else is dropped. Both --ctorigdstport (the port before DNAT)
-# and --ctdir ORIGINAL are needed, or reply packets are dropped too. A unit applies them after docker.service. When the
-# panel's address changes, run this step again with the new PANEL_ALLOW_IP.
-#
-# The rules are replaced without a moment in which the port is open: one iptables-restore transaction (all or nothing)
-# deletes the old rules for the port and inserts the new ones. A run that fails or is interrupted leaves the previous rules in
-# force. Rules for another port (NODE_PORT changed) are left alone: the container may still publish that port.
-step_apiacl() {
-    title "Node API port open to the panel only (DOCKER-USER and UFW)"
-    command -v docker >/dev/null 2>&1 || die "Docker is not installed: run the docker step first"
-    ask_node_port; ask_panel_ip
-    node_port_guard
-    node_lifecycle backend || die "The Docker firewall backend is not supported"
-    _ssh_ports=$(ssh_ports) || die "Could not read open SSH sessions; the node API rules were not changed"
-    no_ssh_port_overlap "$_ssh_ports"
-    {
-        printf '#!/bin/sh\nRE_PORT=%s\nRE_IPV4_LIST=%s\nCONF=%s\nSAVED=%s\nLOCK=%s\n' \
-            "'$RE_PORT'" "'$RE_IPV4_LIST'" "'$R$API_ACL_CONF'" "'$CONF_FILE'" "'$R/run/sw-node-api-acl.lock'"
-        cat <<'EOF'
+# api_acl_helper_script: the helper that applies and verifies the node API ACL (/usr/local/sbin/sw-node-api-acl.sh).
+api_acl_helper_script() {
+    printf '#!/bin/sh\nRE_PORT=%s\nRE_IPV4_LIST=%s\nCONF=%s\nSAVED=%s\nLOCK=%s\n' \
+        "'$RE_PORT'" "'$RE_IPV4_LIST'" "'$R$API_ACL_CONF'" "'$CONF_FILE'" "'$R/run/sw-node-api-acl.lock'"
+    cat <<'EOF'
 # Applies and verifies the restriction of the node API port (published by Docker) to the panel.
 # Written by the Swellwright node installer; its settings are in /etc/sw-node-api-allow.conf.
 #
@@ -1631,7 +1666,25 @@ case "${1:-apply}" in
   *) echo "usage: $0 apply|status|config|verify|reconcile"; exit 2 ;;
 esac
 EOF
-    } | write_file "$R$API_ACL_BIN" 755 || die "Could not install the node API ACL helper"
+}
+
+# Docker publishes the node port with DNAT, around UFW. The rules at the top of DOCKER-USER: the allowed sources RETURN
+# (they leave DOCKER-USER, Docker's own rules go on), everything else is dropped. Both --ctorigdstport (the port before DNAT)
+# and --ctdir ORIGINAL are needed, or reply packets are dropped too. A unit applies them after docker.service. When the
+# panel's address changes, run this step again with the new PANEL_ALLOW_IP.
+#
+# The rules are replaced without a moment in which the port is open: one iptables-restore transaction (all or nothing)
+# deletes the old rules for the port and inserts the new ones. A run that fails or is interrupted leaves the previous rules in
+# force. Rules for another port (NODE_PORT changed) are left alone: the container may still publish that port.
+step_apiacl() {
+    title "Node API port open to the panel only (DOCKER-USER and UFW)"
+    command -v docker >/dev/null 2>&1 || die "Docker is not installed: run the docker step first"
+    ask_node_port; ask_panel_ip
+    node_port_guard
+    node_lifecycle backend || die "The Docker firewall backend is not supported"
+    _ssh_ports=$(ssh_ports) || die "Could not read open SSH sessions; the node API rules were not changed"
+    no_ssh_port_overlap "$_ssh_ports"
+    api_acl_helper_script | write_file "$R$API_ACL_BIN" 755 || die "Could not install the node API ACL helper"
 
     "$R$API_ACL_BIN" update "$NODE_PORT" "$PANEL_ALLOW_IP" "$(confirmed_panel)" ||
         die "Could not apply and verify the candidate node API ACL; saved panel addresses and UFW were not changed"
@@ -1873,12 +1926,13 @@ step_docker() {
 # installer state with their final modes and owner and renamed into place, the certificate last (a run killed in between
 # leaves no certificate, so the next run makes the pair again instead of trusting half of one). Nothing is written, changed or
 # followed by its name inside DIR: the certificate directory belongs to the user who delivers the certificates, who could put
-# a link there. A DIR on another file system than the installer state is refused when it has an OWNER.
+# a link there. A DIR on another file system than the installer state has the pair staged on its own file system, in a private
+# directory of root outside DIR when it has an OWNER (stage_for).
 self_signed() (
     _ss_dir=$1; _ss_key=$2; _ss_kmode=$3; _ss_crt=$4; _ss_days=$5; _ss_subj=$6; _ss_owner=${7:-}
     shift 6; [ $# -eq 0 ] || shift
     _ss_k=; _ss_c=
-    trap 'rm -f "$_ss_k" "$_ss_c"' EXIT
+    trap 'rm -f "$_ss_k" "$_ss_c"; [ -z "$_ss_k$_ss_c" ] || stage_done "${_ss_k:-$_ss_c}"' EXIT
     trap 'exit 1' HUP INT TERM
     state_ready
     [ ! -L "$_ss_dir" ] || exit 1
@@ -1901,7 +1955,7 @@ self_signed() (
     rm -f "$_ss_dir/$_ss_crt" && mv -fT "$_ss_k" "$_ss_dir/$_ss_key" || exit 1
     _ss_k=
     mv -fT "$_ss_c" "$_ss_dir/$_ss_crt" || exit 1
-    _ss_c=
+    stage_done "$_ss_c"; _ss_c=
 )
 
 # A temporary self-signed certificate keeps nginx able to start until the real one is delivered to CERT_DIR.
@@ -1911,9 +1965,22 @@ ensure_cert() {
     warn "There is no certificate in $CERT_DIR yet: creating a temporary self-signed one (it is replaced when the real one is delivered)"
     _ec_owner=; if id "$CERT_USER" >/dev/null 2>&1; then _ec_owner="$CERT_USER:"; fi
     # Only the root process of nginx (the master) reads the key; the sender keeps the same mode (rsync --chmod=D755,F640). The
-    # pair is always staged in the installer state (the directory may belong to the sender).
+    # pair is never staged in the directory while it belongs to the sender (self_signed).
     self_signed "$R$CERT_DIR" "$KEY_FILE" 640 "$CERT_FILE" 30 "/CN=$NODE_DOMAIN" "${_ec_owner:-root:}" ||
-        die "Could not create the temporary certificate (the installer state ${STATE_DIR#"$R"} has to be on the file system of $CERT_DIR)"
+        die "Could not create the temporary certificate in $CERT_DIR"
+}
+# certsync_keys HOME < line: the authorized_keys of the receiver get the line. Its home is its own, and it could put a link
+# there: .ssh and the file are made and changed by the receiver itself (runuser), so a link leads nowhere it could not write
+# anyway; root does nothing there by name. An unchanged file is not written again.
+certsync_keys() {
+    # shellcheck disable=SC2016
+    _ck=$(runuser -u "$CERT_USER" -- sh -c 'umask 077; cd "$1" || exit 1; t=$(mktemp .sw-keys.XXXXXX) || exit 1; if ! cat >"$t" || ! { [ -d .ssh ] || mkdir .ssh; } || ! chmod 700 .ssh; then rm -f "$t"; exit 1; fi; if [ -f .ssh/authorized_keys ] && cmp -s "$t" .ssh/authorized_keys; then rm -f "$t"; chmod 600 .ssh/authorized_keys && echo unchanged; else mv -f "$t" .ssh/authorized_keys && echo written; fi' sh "$1") ||
+        die "Could not write the authorized_keys of $CERT_USER"
+    case $_ck in
+        unchanged) note "unchanged: ${1#"$R"}/.ssh/authorized_keys" ;;
+        written) ok "written: ${1#"$R"}/.ssh/authorized_keys" ;;
+        *) die "Could not write the authorized_keys of $CERT_USER" ;;
+    esac
 }
 # The receiving end of certificate delivery: a user who can only write into CERT_DIR, through rrsync, with a restricted key.
 step_certsync() {
@@ -1928,10 +1995,8 @@ step_certsync() {
     # Its parent belongs to root, so the directory itself cannot be swapped; a link there is refused.
     [ ! -L "$R$CERT_DIR" ] || die "$CERT_DIR is a symbolic link: refused"
     make_dir 755 "$CERT_USER:" "$R$CERT_DIR"
-    make_dir 700 "$CERT_USER:" "$_home/.ssh"
-    printf 'command="rrsync %s/",restrict %s\n' "$CERT_DIR" "$CERTSYNC_PUBKEY" \
-        | write_file "$_home/.ssh/authorized_keys" 600
-    chown -h "$CERT_USER:" "$_home/.ssh/authorized_keys"
+    command -v runuser >/dev/null 2>&1 || die "runuser not found (expected /usr/sbin/runuser from util-linux)"
+    printf 'command="rrsync %s/",restrict %s\n' "$CERT_DIR" "$CERTSYNC_PUBKEY" | certsync_keys "$_home"
 
     # What the sender delivers keeps the mode it was sent with: nothing in CERT_DIR is changed by its name.
     ensure_cert
@@ -2513,8 +2578,10 @@ node_safe_for_packages() {
         die "Cannot inspect the node container; nothing was changed"
     [ "$_nsp_state" = running ] || return 0
     node_behind_acl "$_nsp_port" && return 0
-    if [ -x "$R$API_ACL_BIN" ] && [ -f "$R$API_ACL_CONF" ] && "$R$API_ACL_BIN" apply "$_nsp_port" >>"$LOG_FILE" 2>&1 &&
-       node_behind_acl "$_nsp_port"; then
+    # Only this installer's own helper applies the ACL again: it replaces the rules in one transaction. The helper of 1.0.x
+    # deletes them first and inserts them after (a moment without the DROP), and cannot verify them.
+    if [ -x "$R$API_ACL_BIN" ] && [ -f "$R$API_ACL_CONF" ] && api_acl_helper_script | cmp -s - "$R$API_ACL_BIN" &&
+       "$R$API_ACL_BIN" apply "$_nsp_port" >>"$LOG_FILE" 2>&1 && node_behind_acl "$_nsp_port"; then
         ok "The API ACL of the running node is in place again"
         return 0
     fi
@@ -2542,7 +2609,7 @@ EOF
 docker_hold_on() {
     if [ -e "$POLICY_RC" ] || [ -L "$POLICY_RC" ]; then
         { [ -f "$POLICY_RC" ] && [ ! -L "$POLICY_RC" ] && docker_hold_script | cmp -s - "$POLICY_RC"; } ||
-            die "/usr/sbin/policy-rc.d exists: Docker cannot be held stopped for the repair, which could start the node before its ACL. Nothing was repaired: start Docker, run the installer again (it disarms the node first), or finish the repair by hand"
+            die "/usr/sbin/policy-rc.d exists and is not the installer's: Docker cannot be held stopped for the repair, which could start the node before its ACL. Nothing was repaired: finish the repair by hand with the node kept from starting (README: \"Docker stays stopped after a package repair\")"
     fi
     : >"$PENDING_DIR/docker-hold" || die "Cannot write ${PENDING_DIR#"$R"}"
     mkdir -p "$R/usr/sbin" || die "Cannot create /usr/sbin"
@@ -2555,19 +2622,23 @@ docker_hold_off() {
     fi
     rm -f "$PENDING_DIR/docker-hold"
 }
-# docker_after_hold AUDIT: Docker was held stopped during the repair. When the repair finished an interrupted installation of
-# Docker itself (AUDIT, what dpkg --audit listed before it, names a Docker package), Docker is started now if what it starts is
-# known to be safe (docker_disk_safe); otherwise it stays stopped and the checks of the node say so.
+# docker_after_hold AUDIT: Docker was held stopped during the repair. What a stopped Docker would start by itself has to be known
+# to be safe (docker_disk_safe), or the run stops here: the package steps that follow could start Docker (an upgrade of it),
+# and Docker the node before its ACL. When the repair finished an interrupted installation of Docker itself (AUDIT, what dpkg
+# --audit listed before it, names a Docker package), Docker is started now. The mark DOCKER_START_MARK (written before the
+# repair) stays until then, so that a run killed in between has the next one finish it.
+DOCKER_START_MARK=$PENDING_DIR/docker-start
 docker_after_hold() {
-    docker_service_active && return 0
-    command -v docker >/dev/null 2>&1 || return 0
-    printf '%s\n' "$1" | grep -Eq '^[[:space:]]*(docker-ce|docker-ce-cli|containerd\.io)([[:space:]]|$)' || return 0
-    if ! docker_disk_safe; then
-        warn "Docker stays stopped after the repair: $DOCKER_DISK_WHY. Make the node safe, start Docker (systemctl start docker) and run the installer again"
-        return 0
+    if docker_service_active || ! command -v docker >/dev/null 2>&1; then rm -f "$DOCKER_START_MARK"; return 0; fi
+    docker_disk_safe ||
+        die "Docker stays stopped after the repair: $DOCKER_DISK_WHY. Nothing else was installed or upgraded: apt could start Docker, and Docker the node before its ACL. Make the node safe with Docker stopped (README: \"Docker stays stopped after a package repair\"), then run the installer again"
+    if ! printf '%s\n' "$1" | grep -Eq '^[[:space:]]*(docker-ce|docker-ce-cli|containerd\.io)([[:space:]]|$)'; then
+        rm -f "$DOCKER_START_MARK"; return 0
     fi
     run_cmd "Starting Docker after the repair (a guarded node starts only behind its ACL)" systemctl start docker.service ||
         die "Docker did not start after the repair (journalctl -u docker.service)"
+    docker_service_active || die "Docker is not active after its start (journalctl -u docker.service)"
+    rm -f "$DOCKER_START_MARK"
 }
 # docker_disk_safe: what a stopped Docker starts by itself is known without its socket: no container named remnanode in its
 # store has a restart policy other than no (Docker would start it before any ACL), and a node of this installer on disk has its
@@ -2577,8 +2648,21 @@ docker_disk_safe() {
     if node_state_on_disk && { [ ! -f "$R$NODE_START_UNIT" ] || [ ! -f "$R$API_ACL_UNIT" ]; }; then
         DOCKER_DISK_WHY="the node on disk has no guarded startup of this installer"; return 1
     fi
-    if [ -e "$R/etc/docker/daemon.json" ] && { [ -L "$R/etc/docker/daemon.json" ] || grep -q '"data-root"' "$R/etc/docker/daemon.json"; }; then
-        DOCKER_DISK_WHY="Docker keeps its containers in a place the installer does not read"; return 1
+    # The store is /var/lib/docker unless daemon.json or the command line of dockerd (the unit and its drop-ins) say otherwise;
+    # what cannot be read is unknown too.
+    if [ -e "$R/etc/docker/daemon.json" ] || [ -L "$R/etc/docker/daemon.json" ]; then
+        if [ -L "$R/etc/docker/daemon.json" ] || [ ! -r "$R/etc/docker/daemon.json" ] ||
+           grep -Eq '"(data-root|graph)"' "$R/etc/docker/daemon.json"; then
+            DOCKER_DISK_WHY="Docker may keep its containers in a place the installer does not read (daemon.json)"; return 1
+        fi
+    fi
+    _dd_exec=$(systemctl show -p ExecStart --value docker.service 2>/dev/null) || _dd_exec=
+    case $_dd_exec in
+        *dockerd*) ;;
+        *) DOCKER_DISK_WHY="the command line of dockerd cannot be read (systemctl show docker.service)"; return 1 ;;
+    esac
+    if printf '%s\n' "$_dd_exec" | grep -Eq -- '--data-root|--graph|--config-file|[[:space:]]-g([[:space:]=]|$)'; then
+        DOCKER_DISK_WHY="Docker may keep its containers in a place the installer does not read (the command line of dockerd)"; return 1
     fi
     [ ! -L "$R/var/lib/docker" ] && [ ! -L "$R/var/lib/docker/containers" ] ||
         { DOCKER_DISK_WHY="the container store of Docker is a symbolic link"; return 1; }
@@ -2617,14 +2701,17 @@ node_image_id() { node_docker image inspect -f '{{.Id}}' "remnawave/node:$NODE_I
 # The image comes from this server's image store when it is there, and from the registry only when it is not (the policy
 # "missing"): a rerun works without the registry, and never moves a node to whatever the tag points to today. A tag is not
 # a digest pin: to take a tag that was published again, pull it by hand (docker pull) and run node again.
+# NODE_IMAGE_ID is then the ID of the image that was checked: the replacement uses it, and never asks again.
 node_image_ready() {
-    if [ -n "$(node_image_id)" ]; then
+    NODE_IMAGE_ID=$(node_image_id) || NODE_IMAGE_ID=
+    if [ -n "$NODE_IMAGE_ID" ]; then
         ok "The image remnawave/node:$NODE_IMAGE_TAG is on this server: not pulled again"
         return 0
     fi
     run_cmd "Pulling the image remnawave/node:$NODE_IMAGE_TAG" node_docker pull "remnawave/node:$NODE_IMAGE_TAG" ||
         die "The image remnawave/node:$NODE_IMAGE_TAG could not be pulled; the running node was not changed"
-    [ -n "$(node_image_id)" ] || die "The image remnawave/node:$NODE_IMAGE_TAG is not on this server after the pull; the running node was not changed"
+    NODE_IMAGE_ID=$(node_image_id) || NODE_IMAGE_ID=
+    [ -n "$NODE_IMAGE_ID" ] || die "The image remnawave/node:$NODE_IMAGE_TAG is not on this server after the pull; the running node was not changed"
 }
 
 # The compose file of the replacement, in the installer state until it is published.
@@ -2789,7 +2876,8 @@ node_apply() {
     fi
     node_write_candidate || die "Could not stage the node compose file; nothing was changed"
     node_image_ready
-    _na_img=$(node_image_id)
+    _na_img=$NODE_IMAGE_ID
+    [ -n "$_na_img" ] || die "The image remnawave/node:$NODE_IMAGE_TAG cannot be inspected; the running node was not changed"
     _na_hash=$(node_compose_hash "$NODE_CANDIDATE") || die "Compose refused the node configuration; the running node was not changed"
     _na_want="$_na_img $_na_hash"
     _na_intent=0
