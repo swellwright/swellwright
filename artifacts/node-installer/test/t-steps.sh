@@ -244,6 +244,29 @@ t_apt_repair_never_starts_docker_with_another_data_root() {
     assert_out "(daemon.json)"
     assert_not_called 'systemctl start docker.service'
 }
+# G2: a variable on the command line of dockerd ($DOCKER_OPTS from an override) is expanded only when systemd starts it, so it
+# may carry a data root: unknown, Docker is not started. The command line of Docker's own unit has none and passes.
+t_apt_repair_never_starts_docker_with_a_variable_on_its_command_line() {
+    node_acl_ready
+    run_inst node $NODE_ARGS
+    assert_rc 0
+    env -i PATH="$SUT_PATH" ${SYSTEMROOT:+"SYSTEMROOT=$SYSTEMROOT"} systemctl stop docker.service >/dev/null 2>&1
+    : >"$STATE/docker_inactive"
+    printf 'The following packages are only half configured:\n docker-ce\n' >"$STATE/dpkg_audit"
+    printf '{ path=/usr/bin/dockerd ; argv[]=/usr/bin/dockerd -H fd:// $DOCKER_OPTS --containerd=/run/containerd/containerd.sock ; ignore_errors=no }\n' >"$STATE/docker_execstart"
+    : >"$STUB_LOG"
+    run_inst docker
+    assert_rc 1
+    assert_out "a variable on the command line of dockerd"
+    assert_not_called 'systemctl start docker.service'
+    # The unit of Docker's packages (ExecStart=/usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock).
+    rm -f "$STATE/docker_execstart"
+    : >"$STUB_LOG"
+    run_inst docker
+    assert_rc 0
+    assert_called 'systemctl start docker.service'
+    assert_line "$STATE/node_state" running
+}
 
 # A lock held by another run of the installer names its holder; the lock (flock) ends with its holder, so nothing is removed.
 t_a_busy_installer_lock_names_its_holder() {
@@ -1029,6 +1052,22 @@ t_certsync_never_changes_the_home_of_the_receiver_as_root() {
         assert_rc 0
         assert_line "$T/target" precious
     fi
+}
+
+# G3: a fresh installation with an empty volume of its own on /opt/certs, owned by the receiver: no directory of root's is on
+# that file system, so the receiver makes the placeholder pair there itself (runuser), key mode 640, the certificate last.
+t_certsync_makes_the_placeholder_on_a_volume_of_the_receiver() {
+    mkdir -p "$R/opt/certs"
+    printf '77\n' >"$R/opt/certs.dev"; printf '1000\n' >"$R/opt/certs.owner"
+    run_inst certsync NODE_DOMAIN=node1.example.com CERTSYNC_PUBKEY="$KEY1"
+    assert_rc 0
+    assert_file "$R/opt/certs/fullchain.cer"
+    assert_file "$R/opt/certs/private.key"
+    assert_called_like "^runuser -u certsync -- sh -c .*openssl req .* sh $R/opt/certs private\\.key fullchain\\.cer 30 /CN=node1\\.example\\.com\$"
+    assert_called_like '^chmod 640 \.sw-key\.[A-Za-z0-9]+$'
+    assert_not_called_like '^(chmod|chown|install)( -[a-z]+)? [^ ]+ .*/opt/certs/'
+    assert_only_files "$R/opt/certs" fullchain.cer private.key
+    assert_only_files "$R/opt" certs certs.dev certs.owner
 }
 
 t_certsync_needs_a_key_and_rrsync() {

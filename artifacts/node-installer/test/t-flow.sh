@@ -1053,6 +1053,31 @@ t_full_finishes_an_interrupted_installation_of_docker_before_its_checks() {
     assert_line "$STATE/node_state" running
 }
 
+# G1: full killed (here: failed) between the repair and the start of Docker: the rerun finds no unfinished package, but the
+# start the repair owes; it makes it after the confirmation instead of stopping at the check of the stopped Docker.
+t_full_finishes_a_docker_start_that_an_earlier_repair_owes() {
+    node_acl_ready
+    run_inst node $NODE_ARGS
+    assert_rc 0
+    env -i PATH="$SUT_PATH" ${SYSTEMROOT:+"SYSTEMROOT=$SYSTEMROOT"} systemctl stop docker.service >/dev/null 2>&1
+    : >"$STATE/docker_inactive"
+    printf 'The following packages are only half configured:\n docker-ce\n' >"$STATE/dpkg_audit"
+    fail_on 'systemctl start docker.service'
+    run_inst full $NODE_ARGS
+    assert_rc 1
+    assert_file "$SWS/pending/docker-start"
+    rm -f "$STATE/fail"
+    fail_on 'apt-get -o DPkg::Lock::Timeout=600 update'
+    : >"$STUB_LOG"
+    run_inst full $NODE_ARGS
+    assert_rc 1
+    assert_out "was stopped before Docker was started: that is finished now"
+    assert_not_called 'dpkg --force-confold --configure -a'
+    assert_order_like '^systemctl start docker\.service$' '^apt-get .*update'
+    assert_line "$STATE/node_state" running
+    assert_no_file "$SWS/pending/docker-start"
+}
+
 t_full_preserves_panel_ufw_rules_before_reaching_apiacl() {
     node_acl_ready
     fail_on 'systemctl start fail2ban'

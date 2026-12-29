@@ -1965,9 +1965,23 @@ ensure_cert() {
     warn "There is no certificate in $CERT_DIR yet: creating a temporary self-signed one (it is replaced when the real one is delivered)"
     _ec_owner=; if id "$CERT_USER" >/dev/null 2>&1; then _ec_owner="$CERT_USER:"; fi
     # Only the root process of nginx (the master) reads the key; the sender keeps the same mode (rsync --chmod=D755,F640). The
-    # pair is never staged in the directory while it belongs to the sender (self_signed).
+    # pair is never staged in the directory while it belongs to the sender (self_signed). A directory of the sender that is a
+    # file system of its own (a separate volume) has no place of root's on it: the sender makes the pair there itself.
+    _ec_dev=$(stat -c %d "$R$CERT_DIR" 2>/dev/null)
+    if [ -n "$_ec_owner" ] && [ "$(stat -c %u "$R$CERT_DIR" 2>/dev/null)" != "$RUN_UID" ] &&
+       [ "$(stat -c %d "$STAGE_DIR" 2>/dev/null)" != "$_ec_dev" ] && [ "$(stat -c %d "$(dirname "$R$CERT_DIR")" 2>/dev/null)" != "$_ec_dev" ]; then
+        self_signed_as_receiver "$R$CERT_DIR" "$KEY_FILE" "$CERT_FILE" 30 "/CN=$NODE_DOMAIN" ||
+            die "Could not create the temporary certificate in $CERT_DIR (as $CERT_USER)"
+        return 0
+    fi
     self_signed "$R$CERT_DIR" "$KEY_FILE" 640 "$CERT_FILE" 30 "/CN=$NODE_DOMAIN" "${_ec_owner:-root:}" ||
         die "Could not create the temporary certificate in $CERT_DIR"
+}
+# self_signed_as_receiver DIR KEY CERT DAYS SUBJECT: the pair of self_signed (key mode 640, certificate 644, the certificate
+# renamed in last), made in DIR by the receiver itself (runuser): a link it put there leads nowhere it could not write anyway.
+self_signed_as_receiver() {
+    # shellcheck disable=SC2016
+    runuser -u "$CERT_USER" -- sh -c 'umask 077; cd "$1" || exit 1; k=$(mktemp .sw-key.XXXXXX) || exit 1; c=$(mktemp .sw-crt.XXXXXX) || { rm -f "$k"; exit 1; }; if openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -days "$4" -subj "$5" -keyout "$k" -out "$c" >/dev/null 2>&1 && [ -s "$k" ] && [ -s "$c" ] && chmod 640 "$k" && chmod 644 "$c" && rm -f "$3" && mv -f "$k" "$2" && mv -f "$c" "$3"; then exit 0; fi; rm -f "$k" "$c"; exit 1' sh "$1" "$2" "$3" "$4" "$5"
 }
 # certsync_keys HOME < line: the authorized_keys of the receiver get the line. Its home is its own, and it could put a link
 # there: .ssh and the file are made and changed by the receiver itself (runuser), so a link leads nowhere it could not write
@@ -2664,6 +2678,11 @@ docker_disk_safe() {
     if printf '%s\n' "$_dd_exec" | grep -Eq -- '--data-root|--graph|--config-file|[[:space:]]-g([[:space:]=]|$)'; then
         DOCKER_DISK_WHY="Docker may keep its containers in a place the installer does not read (the command line of dockerd)"; return 1
     fi
+    # systemd expands $VAR and ${VAR} only when it starts dockerd (an override with $DOCKER_OPTS, say): what they carry is
+    # unknown here. The unit of Docker's packages has none.
+    case $_dd_exec in *'$'*)
+        DOCKER_DISK_WHY="Docker may keep its containers in a place the installer does not read (a variable on the command line of dockerd)"; return 1 ;;
+    esac
     [ ! -L "$R/var/lib/docker" ] && [ ! -L "$R/var/lib/docker/containers" ] ||
         { DOCKER_DISK_WHY="the container store of Docker is a symbolic link"; return 1; }
     for _dd in "$R/var/lib/docker/containers"/*; do
@@ -4360,7 +4379,8 @@ step_full() {
     # An interrupted package run (an installation of Docker itself, say) can leave Docker stopped, which the node check refuses:
     # it is finished after the confirmation, and the node is checked then.
     _full_dpkg=0
-    if dpkg_unfinished; then _full_dpkg=1; note "An interrupted package installation is finished first (dpkg --configure -a), after the confirmation"
+    # Also a Docker start that a repair still owes (a run killed between the repair and that start, docker_after_hold).
+    if dpkg_unfinished || [ -e "$DOCKER_START_MARK" ]; then _full_dpkg=1; note "An interrupted package installation is finished first (dpkg --configure -a, then the start of Docker it needs), after the confirmation"
     else node_port_guard; fi
     ask_secret
     _full_panel=$(confirmed_panel)
