@@ -112,6 +112,78 @@ t_apt_stops_when_dpkg_cannot_finish_the_interrupted_run() {
     assert_out "dpkg --configure -a failed"
     assert_not_called_like '^apt-get '
 }
+# R2: an installation or upgrade of Docker itself that was interrupted on a node leaves Docker stopped, which the checks of the
+# docker step refuse. The repair comes first, with Docker held stopped (policy-rc.d); then Docker is started, and the node
+# with it through its guard, behind its ACL.
+t_docker_step_finishes_an_interrupted_installation_of_docker() {
+    node_acl_ready
+    run_inst node $NODE_ARGS
+    assert_rc 0
+    env -i PATH="$SUT_PATH" ${SYSTEMROOT:+"SYSTEMROOT=$SYSTEMROOT"} systemctl stop docker.service >/dev/null 2>&1
+    : >"$STATE/docker_inactive"
+    printf 'The following packages are only half configured:\n docker-ce\n' >"$STATE/dpkg_audit"
+    : >"$STUB_LOG"
+    run_inst docker
+    assert_rc 0
+    assert_out "Docker is held stopped during the repair"
+    assert_file "$STATE/docker_held"
+    assert_no_file "$R/usr/sbin/policy-rc.d"
+    assert_order 'dpkg --force-confold --configure -a' 'systemctl start docker.service'
+    assert_order_like '^iptables-restore ' '^docker .* container start '
+    assert_line "$STATE/node_state" running
+    assert_only_files "$SWS/pending"
+    # The guard against an unknown Docker stays: Docker stopped without an interrupted installation of it is not started.
+    env -i PATH="$SUT_PATH" ${SYSTEMROOT:+"SYSTEMROOT=$SYSTEMROOT"} systemctl stop docker.service >/dev/null 2>&1
+    : >"$STATE/docker_inactive"
+    printf 'The following packages are only half configured:\n openssl\n' >"$STATE/dpkg_audit"
+    : >"$STUB_LOG"
+    run_inst docker
+    assert_rc 1
+    assert_out "docker.service is not active; the Docker socket was not used"
+    assert_not_called 'systemctl start docker.service'
+    assert_no_file "$R/usr/sbin/policy-rc.d"
+}
+
+# S4: with Docker stopped, a repair could start a node that Docker restarts by itself, before its ACL: Docker is held stopped
+# for the repair and not started after it while such a node is on disk. With Docker running, the node loses that restart
+# policy before the repair, from any step (here base).
+t_apt_repair_never_revives_a_node_that_docker_restarts_by_itself() {
+    node_acl_ready
+    legacy_node
+    echo exited >"$STATE/node_state"
+    mkdir -p "$R/var/lib/docker/containers/c1"
+    printf '{"ID":"c1","Name":"/remnanode","Config":{}}\n' >"$R/var/lib/docker/containers/c1/config.v2.json"
+    printf '{"RestartPolicy":{"Name":"always","MaximumRetryCount":0}}\n' >"$R/var/lib/docker/containers/c1/hostconfig.json"
+    : >"$STATE/docker_inactive"
+    printf 'The following packages are only half configured:\n docker-ce\n' >"$STATE/dpkg_audit"
+    : >"$STUB_LOG"
+    run_inst base
+    assert_rc 0
+    assert_file "$STATE/docker_held"
+    assert_no_file "$STATE/node_revived"
+    assert_line "$STATE/node_state" exited
+    assert_no_file "$R/usr/sbin/policy-rc.d"
+    assert_out "Docker stays stopped after the repair"
+    assert_not_called 'systemctl start docker.service'
+    # A hold that a killed repair left is removed by the next run.
+    in_inst 'docker_hold_script' && cp "$T/out" "$R/usr/sbin/policy-rc.d"
+    : >"$SWS/pending/docker-hold"
+    rm -f "$STATE/docker_held"
+    run_inst base
+    assert_rc 0
+    assert_no_file "$R/usr/sbin/policy-rc.d"
+    assert_no_file "$SWS/pending/docker-hold"
+    # Docker running: the policy goes before the repair.
+    rm -f "$STATE/docker_inactive"
+    echo running >"$STATE/node_state"
+    printf 'The following packages are only half configured:\n docker-ce\n' >"$STATE/dpkg_audit"
+    : >"$STUB_LOG"
+    run_inst base
+    assert_rc 0
+    assert_order_like '^docker .* update --restart=no ' '^dpkg --force-confold --configure -a$'
+    assert_line "$STATE/restart_policy" no
+    assert_no_file "$STATE/docker_held"
+}
 
 # A lock held by another run of the installer names its holder; the lock (flock) ends with its holder, so nothing is removed.
 t_a_busy_installer_lock_names_its_holder() {
@@ -840,7 +912,7 @@ t_certsync_step() {
     assert_mode_recorded 700 "$R/home/certsync/.ssh"
     assert_mode_recorded 755 "$R/opt/certs"
     assert_called "chown certsync: $R/home/certsync/.ssh"
-    assert_called "chown certsync: $R/home/certsync/.ssh/authorized_keys"
+    assert_called "chown -h certsync: $R/home/certsync/.ssh/authorized_keys"
     # No certificate yet: a temporary self-signed one, key readable by the owner and the group only.
     assert_file "$R/opt/certs/fullchain.cer"
     assert_file "$R/opt/certs/private.key"
@@ -852,6 +924,27 @@ t_certsync_step() {
     assert_out "unchanged"
     assert_line "$R/opt/certs/fullchain.cer" "REAL CERTIFICATE"
     [ "$(grep -c useradd "$STUB_LOG")" = 1 ] || fail "the user was created twice"
+}
+# S1: the certificate directory belongs to the receiver, who could put a link there: nothing in it is written, changed or
+# followed by its name. The temporary pair is made in the installer state with its final mode and owner and renamed in.
+t_certsync_never_writes_into_the_certificate_directory_by_name() {
+    run_inst certsync NODE_DOMAIN=node1.example.com CERTSYNC_PUBKEY="$KEY1"
+    assert_rc 0
+    assert_not_called_like '^(chmod|chown)( -h)? [^ ]+ .*/opt/certs/'
+    assert_called_like "^chown certsync: .*/var/lib/swellwright-node-installer/stage/private\\.key\\.[A-Za-z0-9]+ "
+    : >"$STUB_LOG"
+    run_inst certsync NODE_DOMAIN=node1.example.com CERTSYNC_PUBKEY="$KEY1"
+    assert_rc 0
+    assert_not_called_like '^(chmod|chown)( -h)? [^ ]+ .*/opt/certs/'
+    # A name the receiver made a link is replaced, never followed.
+    printf 'precious\n' >"$T/target"
+    rm -f "$R/opt/certs/fullchain.cer" "$R/opt/certs/private.key"
+    if ln -s "$T/target" "$R/opt/certs/private.key" 2>/dev/null && [ -L "$R/opt/certs/private.key" ]; then
+        run_inst certsync NODE_DOMAIN=node1.example.com CERTSYNC_PUBKEY="$KEY1"
+        assert_rc 0
+        assert_line "$T/target" precious
+        [ ! -L "$R/opt/certs/private.key" ] || fail "the link was kept"
+    fi
 }
 
 t_certsync_needs_a_key_and_rrsync() {
@@ -1059,13 +1152,45 @@ t_haproxy_reloads_only_a_changed_or_unapplied_configuration() {
     assert_rc 0
     assert_not_called_like '^systemctl (restart|reload|start|stop) haproxy'
     # The mark that a run leaves until it has applied what it wrote (here: killed right after the write).
-    mkdir -p "$R/run/swellwright-node-installer.pending"
-    : >"$R/run/swellwright-node-installer.pending/haproxy"
+    : >"$SWS/pending/haproxy"
     run_inst haproxy NODE_DOMAIN=node1.example.com NODE_IP=192.0.2.10
     assert_rc 0
     assert_called "systemctl reload haproxy"
-    assert_no_file "$R/run/swellwright-node-installer.pending/haproxy"
+    assert_no_file "$SWS/pending/haproxy"
     assert_not_called_like '^systemctl restart haproxy'
+}
+# R3: a reload that the service silently does not take (a new listener that cannot bind: the service goes on with its old
+# configuration while systemctl reports success) is an error. Nothing is restarted, and the mark of the unapplied
+# configuration stays, so the next run reloads again.
+t_a_reload_that_the_service_did_not_take_is_an_error() {
+    have haproxy
+    printf 'haproxy\n' >"$STATE/active_units"
+    run_inst haproxy NODE_DOMAIN=node1.example.com NODE_IP=192.0.2.10
+    assert_rc 0
+    : >"$STATE/reload_silent_haproxy"
+    : >"$STUB_LOG"
+    run_inst haproxy NODE_DOMAIN=node2.example.com NODE_IP=192.0.2.10
+    assert_rc 1
+    assert_out "haproxy did not take the new configuration"
+    assert_called "systemctl reload haproxy"
+    assert_not_called_like '^systemctl (restart|stop|start) haproxy'
+    assert_file "$SWS/pending/haproxy"
+    rm -f "$STATE/reload_silent_haproxy"
+    : >"$STUB_LOG"
+    run_inst haproxy NODE_DOMAIN=node2.example.com NODE_IP=192.0.2.10
+    assert_rc 0
+    assert_called "systemctl reload haproxy"
+    assert_no_file "$SWS/pending/haproxy"
+    # nginx alike.
+    run_inst nginx NODE_DOMAIN=node1.example.com
+    assert_rc 0
+    : >"$STATE/reload_silent_nginx"
+    : >"$STUB_LOG"
+    run_inst nginx NODE_DOMAIN=node3.example.com
+    assert_rc 1
+    assert_out "nginx did not take the new configuration"
+    assert_not_called_like '^systemctl (restart|stop) nginx'
+    assert_file "$SWS/pending/nginx"
 }
 
 t_haproxy_on_debian_uses_the_distribution_package() {
@@ -1135,7 +1260,7 @@ t_node_cleans_secret_staging_after_a_failed_install() {
     run_inst node $NODE_ARGS
     assert_rc 1
     assert_out "Could not write /opt/remnanode/docker-compose.yml"
-    for _staging in "$R"/run/.sw-write.* "$T"/tmp/* "$R"/opt/remnanode/.docker-compose.yml.*; do
+    for _staging in "$SWS"/stage/* "$SWS"/node/* "$T"/tmp/* "$R"/opt/remnanode/.docker-compose.yml.*; do
         [ ! -f "$_staging" ] || fail "a temporary file was left after the compose write failed: $_staging"
     done
 }
@@ -1241,10 +1366,7 @@ t_node_guard_refuses_unexpected_bindings_state_and_backend() {
 
 t_node_guard_migration_disarms_old_restart_before_stop_and_recovers() {
     node_acl_ready
-    printf 'remnawave/node:3.4.6\n' >"$STATE/container"
-    printf 'NODE_PORT=62050\n' >"$STATE/container_env"
-    printf 'always\n' >"$STATE/restart_policy"
-    printf 'running\n' >"$STATE/node_state"
+    legacy_node
     fail_on 'iptables-restore'
     : >"$STUB_LOG"
     run_inst node $NODE_ARGS
@@ -1255,13 +1377,32 @@ t_node_guard_migration_disarms_old_restart_before_stop_and_recovers() {
     assert_line "$STATE/node_state" created
     assert_not_called_like '^docker .* (up|start) '
     assert_not_called_like '^systemctl (restart|stop) (docker|ssh)'
+    # Neither the new node nor the old one could start behind the ACL: the way back stays for the next run.
+    assert_line "$SWS/node/phase" restoring
     : >"$STATE/fail"
     : >"$STUB_LOG"
     run_inst node $NODE_ARGS
     assert_rc 0
-    assert_not_called_like '^docker .* update '
+    assert_out "An earlier run was stopped while it brought the previous node back"
     assert_order_like '^iptables-restore ' '^docker .* container start '
     assert_line "$STATE/node_state" running
+    assert_line "$STATE/restart_policy" no
+    assert_line "$R/opt/remnanode/docker-compose.yml" '    restart: "no"'
+    assert_only_files "$SWS/node"
+}
+
+# legacy_node: a running node that an older installer made: Docker restarts it by itself (restart: always), and its compose
+# file describes it.
+legacy_node() {
+    mkdir -p "$R/opt/remnanode"
+    printf 'services:\n  remnanode:\n    container_name: remnanode\n    image: remnawave/node:3.4.6\n    restart: always\n    environment:\n      - NODE_PORT=62050\n      - SECRET_KEY="%s"\n' "$SECRET" >"$R/opt/remnanode/docker-compose.yml"
+    printf 'remnawave/node:3.4.6 sha256:old346\n' >"$STATE/images"
+    printf 'sha256:old346\n' >"$STATE/image_id"
+    grep -v '^#' "$R/opt/remnanode/docker-compose.yml" | cksum | cut -d' ' -f1 >"$STATE/config_hash"
+    printf 'remnawave/node:3.4.6\n' >"$STATE/container"
+    printf 'NODE_PORT=62050\n' >"$STATE/container_env"
+    printf 'always\n' >"$STATE/restart_policy"
+    printf 'running\n' >"$STATE/node_state"
 }
 
 t_node_refuses_unsafe_host_paths_before_stopping_or_preparing() {
@@ -1486,8 +1627,8 @@ t_node_step() {
     assert_line "$_c" '    restart: "no"'
     assert_order_like '^docker .* pull remnawave/node:3\.4\.6$' '^docker .* compose .* create --pull never --no-build remnanode$'
     assert_order_like '^systemctl start sw-node\.service$' '^docker .* container start '
-    assert_no_file "$R/opt/remnanode/.docker-compose.yml.candidate"
-    assert_no_file "$R/opt/remnanode/docker-compose.yml.previous"
+    assert_only_files "$SWS/node"
+    assert_only_files "$SWS/stage"
     assert_not_called_like '^docker .* compose .* up '
     # The secret is nowhere else.
     assert_no_secret "$SECRET"
@@ -1576,7 +1717,8 @@ t_node_stops_when_the_image_cannot_be_pulled() {
     assert_out "could not be pulled; the running node was not changed"
     assert_not_called_like '^docker .* (up|start|create) '
     assert_no_file "$R/opt/remnanode/docker-compose.yml"
-    assert_no_file "$R/opt/remnanode/.docker-compose.yml.candidate"
+    assert_only_files "$SWS/stage"
+    assert_only_files "$SWS/node"
     assert_no_secret "$SECRET"
 }
 
@@ -1606,7 +1748,8 @@ t_node_rerun_without_changes_leaves_the_node_running() {
     assert_not_contains "$R/usr/local/sbin/sw-node-lifecycle.sh" "an older helper"
     assert_called 'systemctl daemon-reload'
     assert_not_called_like '^systemctl (stop|start|restart) sw-node|^docker .* container (stop|start|rm) '
-    assert_no_file "$R/opt/remnanode/.docker-compose.yml.candidate"
+    assert_only_files "$SWS/node"
+    assert_only_files "$SWS/stage"
     assert_no_secret "$SECRET"
 }
 
@@ -1638,11 +1781,12 @@ t_node_upgrade_without_its_image_keeps_the_old_node_running() {
     assert_line "$STATE/container" "remnawave/node:3.4.6"
     assert_contains "$R/opt/remnanode/docker-compose.yml" "image: remnawave/node:3.4.6"
     assert_file "$R/run/sw-node/container"
-    assert_no_file "$R/opt/remnanode/docker-compose.yml.previous"
-    assert_no_file "$R/opt/remnanode/.docker-compose.yml.candidate"
+    assert_only_files "$SWS/node"
+    assert_only_files "$SWS/stage"
 }
 
-# Everything that can fail without the old node happens first; the old node is stopped only for the replacement itself.
+# Everything that can fail without the old node happens first; the old node is stopped only for the replacement itself, and
+# only when its way back is recorded in the installer state.
 t_node_upgrade_stops_the_old_node_only_for_the_replacement() {
     node_acl_ready
     run_inst node $NODE_ARGS
@@ -1652,18 +1796,18 @@ t_node_upgrade_stops_the_old_node_only_for_the_replacement() {
     assert_rc 0
     assert_out "the node was down for about"
     assert_order_like '^docker .* pull remnawave/node:3\.5\.0$' '^systemctl stop sw-node\.service$'
-    assert_order_like '^docker .* compose -f .*/\.docker-compose\.yml\.candidate .* config --hash remnanode$' '^systemctl stop sw-node\.service$'
+    assert_order_like '^docker .* compose -f .*/var/lib/swellwright-node-installer/stage/node-candidate\.yml .* config --hash remnanode$' '^systemctl stop sw-node\.service$'
     assert_order_like '^systemctl stop sw-node\.service$' '^docker .* container rm '
     assert_order_like '^docker .* container rm ' '^docker .* compose .* create --pull never --no-build remnanode$'
     assert_order_like '^docker .* compose .* create --pull never --no-build remnanode$' '^systemctl start sw-node\.service$'
     assert_line "$STATE/container" "remnawave/node:3.5.0"
     assert_line "$STATE/node_state" running
     assert_contains "$R/opt/remnanode/docker-compose.yml" "image: remnawave/node:3.5.0"
-    assert_no_file "$R/opt/remnanode/docker-compose.yml.previous"
+    assert_only_files "$SWS/node"
     assert_no_secret "$SECRET"
 }
 
-# A new node that does not keep running is not kept: the previous node is created again from its compose file and started.
+# A new node that does not get ready is not kept: the previous node is created again from its way back and started.
 t_node_failed_replacement_brings_the_previous_node_back() {
     node_acl_ready
     run_inst node $NODE_ARGS
@@ -1672,26 +1816,101 @@ t_node_failed_replacement_brings_the_previous_node_back() {
     : >"$STUB_LOG"
     run_inst node $NODE_ARGS NODE_IMAGE_TAG=3.5.0
     assert_rc 1
-    assert_out "The new node did not keep running"
+    assert_out "The new node is not ready"
     assert_out "The previous node runs again"
     assert_line "$STATE/container" "remnawave/node:3.4.6"
     assert_line "$STATE/node_state" running
     assert_contains "$R/opt/remnanode/docker-compose.yml" "image: remnawave/node:3.4.6"
     assert_contains "$R/opt/remnanode/docker-compose.yml" "- SECRET_KEY=\"$SECRET\""
-    assert_no_file "$R/opt/remnanode/docker-compose.yml.previous"
+    assert_only_files "$SWS/node"
     assert_line "$STATE/restart_policy" no
     assert_called_like '^systemctl start sw-node\.service$'
     assert_no_secret "$SECRET"
 }
 
-# A tag pulled again by hand names another image; when the node of that image does not keep running, the previous node comes
-# back with its own image (the tag names it again), not with the new image under the old tag.
+# R5: a new node that runs, opens its port, and exits a few seconds later (or never opens its port) is not ready; the previous
+# node comes back. A guard that only waited a moment kept it.
+t_node_a_node_that_crashes_after_its_start_is_not_kept() {
+    node_acl_ready
+    run_inst node $NODE_ARGS
+    assert_rc 0
+    printf 'remnawave/node:3.5.0\n' >"$STATE/slow_crash_image"
+    : >"$STUB_LOG"
+    run_inst node $NODE_ARGS NODE_IMAGE_TAG=3.5.0
+    assert_rc 1
+    assert_out "The new node is not ready"
+    assert_out "The previous node runs again and is ready"
+    assert_line "$STATE/container" "remnawave/node:3.4.6"
+    assert_line "$STATE/node_state" running
+    assert_only_files "$SWS/node"
+    # A node that never opens its API port.
+    rm -f "$STATE/slow_crash_image"
+    : >"$STATE/no_listen"
+    run_inst node $NODE_ARGS NODE_IMAGE_TAG=3.5.0
+    assert_rc 1
+    assert_out "The new node is not ready"
+    assert_line "$STATE/container" "remnawave/node:3.4.6"
+    # Then the previous node does not get ready either: its way back stays for the next run.
+    assert_file "$SWS/node/previous.ids"
+    assert_line "$SWS/node/phase" restoring
+    rm -f "$STATE/no_listen"
+    run_inst node $NODE_ARGS
+    assert_rc 0
+    assert_out "An earlier run was stopped while it brought the previous node back"
+    assert_only_files "$SWS/node"
+}
+
+# R5 on the short path: a run killed after it started the new node left its way back; the rerun keeps the new node only when
+# it is ready, else brings the old one back (it used to see a running node and stop there).
+t_node_rerun_after_a_kill_keeps_the_new_node_only_when_it_is_ready() {
+    node_acl_ready
+    run_inst node $NODE_ARGS
+    assert_rc 0
+    _old=$(cat "$STATE/image_id")
+    _c="$R/opt/remnanode/docker-compose.yml"
+    # The state of a run killed after it started the new node: the new node runs, the way back names the old one.
+    record_way_back
+    env -i PATH="$SUT_PATH" ${SYSTEMROOT:+"SYSTEMROOT=$SYSTEMROOT"} systemctl stop sw-node.service >/dev/null 2>&1
+    sed 's#remnawave/node:3\.4\.6#remnawave/node:3.5.0#' "$SWS/node/previous.yml" >"$_c"
+    printf 'remnawave/node:3.5.0 sha256:remnawave_node_3_5_0\n' >>"$STATE/images"
+    env -i PATH="$SUT_PATH" ${SYSTEMROOT:+"SYSTEMROOT=$SYSTEMROOT"} docker --host unix:///var/run/docker.sock container rm \
+        abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234 >/dev/null 2>&1
+    env -i PATH="$SUT_PATH" ${SYSTEMROOT:+"SYSTEMROOT=$SYSTEMROOT"} docker --host unix:///var/run/docker.sock compose -f "$_c" \
+        --env-file /dev/null --project-name remnanode create --pull never --no-build remnanode >/dev/null 2>&1
+    printf 'remnawave/node:3.5.0\n' >"$STATE/slow_crash_image"
+    env -i PATH="$SUT_PATH" ${SYSTEMROOT:+"SYSTEMROOT=$SYSTEMROOT"} systemctl start sw-node.service >/dev/null 2>&1
+    assert_line "$STATE/node_state" running
+    cp -R "$R" "$T/killed2"; cp -R "$STATE" "$T/killed2-state"
+    : >"$STUB_LOG"
+    run_inst node $NODE_ARGS NODE_IMAGE_TAG=3.5.0
+    assert_rc 1
+    assert_out "its new node runs, and is kept once it is ready"
+    assert_out "The previous node runs again"
+    assert_line "$STATE/container" "remnawave/node:3.4.6"
+    assert_line "$STATE/image_id" "$_old"
+    assert_line "$STATE/node_state" running
+    assert_contains "$_c" "image: remnawave/node:3.4.6"
+    assert_only_files "$SWS/node"
+    # The same, with a new node that stays up: kept, without a new container, and the way back is dropped.
+    rm -rf "$R" "$STATE"; cp -R "$T/killed2" "$R"; cp -R "$T/killed2-state" "$STATE"
+    rm -f "$STATE/slow_crash_image" "$STATE/crash_after"
+    : >"$STUB_LOG"
+    run_inst node $NODE_ARGS NODE_IMAGE_TAG=3.5.0
+    assert_rc 0
+    assert_out "is ready"
+    assert_not_called_like '^docker .* (compose .* create|container (rm|stop)) '
+    assert_line "$STATE/container" "remnawave/node:3.5.0"
+    assert_only_files "$SWS/node"
+}
+
+# A tag pulled again by hand names another image; when the node of that image is not ready, the previous node comes back with
+# its own image (the tag names it again), not with the new image under the old tag.
 t_node_failed_replacement_after_a_pull_by_hand_restores_the_old_image() {
     node_acl_ready
     run_inst node $NODE_ARGS
     assert_rc 0
     _old=$(cat "$STATE/image_id")
-    printf 'remnawave/node:3.4.6 sha256:republished\n' >"$STATE/images"
+    printf 'remnawave/node:3.4.6 sha256:republished\n<none> %s\n' "$_old" >"$STATE/images"
     printf 'sha256:republished\n' >"$STATE/crash_image"
     : >"$STUB_LOG"
     run_inst node $NODE_ARGS
@@ -1701,8 +1920,99 @@ t_node_failed_replacement_after_a_pull_by_hand_restores_the_old_image() {
     assert_called "docker --host unix:///var/run/docker.sock tag $_old remnawave/node:3.4.6"
     assert_line "$STATE/image_id" "$_old"
     assert_line "$STATE/node_state" running
-    assert_not_contains "$R/opt/remnanode/docker-compose.yml" "sw-previous-image"
-    assert_no_file "$R/opt/remnanode/docker-compose.yml.previous"
+    assert_only_files "$SWS/node"
+}
+
+# S6: the previous node is never created with another image than the recorded one: when that image is gone, nothing is created
+# and the way back stays (the old version tagged the image it had and fell back to whatever the tag named).
+t_node_restore_never_uses_another_image_than_the_recorded_one() {
+    node_acl_ready
+    run_inst node $NODE_ARGS
+    assert_rc 0
+    record_way_back restoring
+    env -i PATH="$SUT_PATH" ${SYSTEMROOT:+"SYSTEMROOT=$SYSTEMROOT"} systemctl stop sw-node.service >/dev/null 2>&1
+    env -i PATH="$SUT_PATH" ${SYSTEMROOT:+"SYSTEMROOT=$SYSTEMROOT"} docker --host unix:///var/run/docker.sock container rm \
+        abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234 >/dev/null 2>&1
+    printf 'remnawave/node:3.4.6 sha256:republished\n' >"$STATE/images"
+    : >"$STUB_LOG"
+    run_inst node $NODE_ARGS
+    assert_rc 1
+    assert_out "is gone: it is not created with another image"
+    assert_not_called_like '^docker .* (tag|compose .* create) '
+    assert_no_file "$STATE/container"
+    assert_line "$SWS/node/phase" restoring
+    assert_file "$SWS/node/previous.yml"
+}
+
+# R6: a node whose container cannot be inspected is not "changed", and a running node without a verified way back (its compose
+# file does not describe it) is not stopped.
+t_node_never_stops_a_running_node_without_a_verified_way_back() {
+    node_acl_ready
+    run_inst node $NODE_ARGS
+    assert_rc 0
+    fail_on 'docker --host unix:///var/run/docker.sock container inspect -f {{.Image}}'
+    : >"$STUB_LOG"
+    run_inst node $NODE_ARGS NODE_IMAGE_TAG=3.5.0
+    assert_rc 1
+    assert_out "Cannot inspect the node container; nothing was changed"
+    assert_not_called_like '^systemctl stop sw-node|^docker .* (update|compose .* create|container (stop|rm)) '
+    assert_line "$STATE/node_state" running
+    : >"$STATE/fail"
+    printf 'services:\n  remnanode:\n    image: remnawave/node:3.4.6\n' >"$R/opt/remnanode/docker-compose.yml"
+    : >"$STUB_LOG"
+    run_inst node $NODE_ARGS NODE_IMAGE_TAG=3.5.0
+    assert_rc 1
+    assert_out "could not be brought back if its replacement failed"
+    assert_not_called_like '^systemctl stop sw-node|^docker .* (compose .* create|container (stop|rm)) '
+    assert_line "$STATE/node_state" running
+    assert_line "$STATE/container" "remnawave/node:3.4.6"
+    assert_only_files "$SWS/node"
+}
+
+# R4: an old node in the pause of RestartSec (its container has exited, its guard is about to start it again) is meant to run:
+# after a failed replacement it runs again (it used to be seen as stopped and left so).
+t_node_restores_the_intent_of_a_node_in_its_restart_pause() {
+    node_acl_ready
+    run_inst node $NODE_ARGS
+    assert_rc 0
+    env -i PATH="$SUT_PATH" ${SYSTEMROOT:+"SYSTEMROOT=$SYSTEMROOT"} systemctl stop sw-node.service >/dev/null 2>&1
+    rm -f "$STATE/node_enabled"
+    printf 'activating\n' >"$STATE/node_active_state"
+    assert_line "$STATE/node_state" exited
+    printf 'remnawave/node:3.5.0\n' >"$STATE/crash_image"
+    : >"$STUB_LOG"
+    run_inst node $NODE_ARGS NODE_IMAGE_TAG=3.5.0
+    assert_rc 1
+    assert_out "The previous node runs again"
+    assert_line "$STATE/container" "remnawave/node:3.4.6"
+    assert_line "$STATE/node_state" running
+}
+
+# R1: a signal after the new compose file is published but before the old node is stopped keeps the way back: the old compose
+# file comes back and the old node runs on (the old version dropped its copy there).
+t_node_signal_between_publishing_and_the_stop_keeps_the_way_back() {
+    node_acl_ready
+    run_inst node $NODE_ARGS
+    assert_rc 0
+    printf 'docker-compose.yml\n' >"$STATE/hold_install"
+    : >"$STUB_LOG"
+    # shellcheck disable=SC2086
+    env -i PATH="$SUT_PATH" ${SYSTEMROOT:+"SYSTEMROOT=$SYSTEMROOT"} HOME="$T" TMPDIR="$T/tmp" SW_TEST_ROOT="$R" SW_NONINTERACTIVE=1 NO_COLOR=1 TERM=dumb \
+        $NODE_ARGS NODE_IMAGE_TAG=3.5.0 "$SHELL_UNDER_TEST" "$INSTALLER" node >"$T/out" 2>"$T/err" </dev/null &
+    _pid=$!
+    _w=0
+    while [ ! -f "$STATE/install_reached" ] && [ "$_w" -lt 600 ]; do "$(cat "$STATE/real_sleep")" 0.1; _w=$((_w + 1)); done
+    [ -f "$STATE/install_reached" ] || { kill "$_pid" 2>/dev/null; fail "the replacement never reached the publication"; }
+    kill -TERM "$_pid"
+    : >"$STATE/release_install"
+    wait "$_pid"; RC=$?
+    assert_rc 1
+    assert_out "Interrupted by a signal"
+    assert_line "$STATE/container" "remnawave/node:3.4.6"
+    assert_line "$STATE/node_state" running
+    assert_contains "$R/opt/remnanode/docker-compose.yml" "image: remnawave/node:3.4.6"
+    assert_not_called_like '^docker .* (compose .* create|container rm) '
+    assert_only_files "$SWS/node"
 }
 
 # A signal during the replacement (TERM to the installer; INT and HUP from a terminal) brings the previous node back too.
@@ -1727,7 +2037,7 @@ t_node_signal_during_the_replacement_brings_the_previous_node_back() {
     assert_line "$STATE/container" "remnawave/node:3.4.6"
     assert_line "$STATE/node_state" running
     assert_contains "$R/opt/remnanode/docker-compose.yml" "image: remnawave/node:3.4.6"
-    assert_no_file "$R/opt/remnanode/docker-compose.yml.previous"
+    assert_only_files "$SWS/node"
 }
 
 # kill -9 cannot be trapped. What it leaves, and what a reboot and a plain rerun make of it.
@@ -1741,9 +2051,9 @@ t_node_after_a_killed_replacement_reboot_and_rerun_recover() {
         RC=$?
     }
     _c="$R/opt/remnanode/docker-compose.yml"
-    # Killed after the old node was stopped: the new compose file and the copy of the old one are on disk.
-    cp "$_c" "$_c.previous"
-    sed 's#remnawave/node:3\.4\.6#remnawave/node:3.5.0#' "$_c.previous" >"$_c"
+    # Killed after the old node was stopped: the new compose file and the way back are on disk.
+    record_way_back
+    sed 's#remnawave/node:3\.4\.6#remnawave/node:3.5.0#' "$SWS/node/previous.yml" >"$_c"
     fake_systemctl stop sw-node.service
     assert_rc 0
     assert_line "$STATE/node_state" exited
@@ -1764,19 +2074,19 @@ t_node_after_a_killed_replacement_reboot_and_rerun_recover() {
     assert_out "An earlier run was stopped while it replaced the node"
     assert_line "$STATE/container" "remnawave/node:3.5.0"
     assert_line "$STATE/node_state" running
-    assert_no_file "$_c.previous"
+    assert_only_files "$SWS/node"
 }
 
-# Killed after the new container was created: the rerun starts that container, it does not create another one; and if it
-# cannot, the node from before the killed run comes back.
+# Killed after the new container was created: the rerun starts that container, it does not create another one; and if it is
+# not ready, the node from before the killed run comes back.
 t_node_rerun_after_a_kill_starts_the_created_node_or_restores_the_old_one() {
     node_acl_ready
     run_inst node $NODE_ARGS
     assert_rc 0
     _c="$R/opt/remnanode/docker-compose.yml"
-    cp "$_c" "$_c.previous"
+    record_way_back
     env -i PATH="$SUT_PATH" ${SYSTEMROOT:+"SYSTEMROOT=$SYSTEMROOT"} systemctl stop sw-node.service >/dev/null 2>&1
-    sed 's#remnawave/node:3\.4\.6#remnawave/node:3.5.0#' "$_c.previous" >"$_c"
+    sed 's#remnawave/node:3\.4\.6#remnawave/node:3.5.0#' "$SWS/node/previous.yml" >"$_c"
     printf 'remnawave/node:3.5.0 sha256:remnawave_node_3_5_0\n' >>"$STATE/images"
     env -i PATH="$SUT_PATH" ${SYSTEMROOT:+"SYSTEMROOT=$SYSTEMROOT"} docker --host unix:///var/run/docker.sock container rm \
         abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234 >/dev/null 2>&1
@@ -1790,8 +2100,8 @@ t_node_rerun_after_a_kill_starts_the_created_node_or_restores_the_old_one() {
     assert_not_called_like '^docker .* (compose .* create|container rm) '
     assert_line "$STATE/container" "remnawave/node:3.5.0"
     assert_line "$STATE/node_state" running
-    assert_no_file "$_c.previous"
-    # The same state, but the new node does not keep running: the node of the copy comes back.
+    assert_only_files "$SWS/node"
+    # The same state, but the new node is not ready: the node of the way back comes back.
     rm -rf "$R" "$STATE"; cp -R "$T/killed" "$R"; cp -R "$T/killed-state" "$STATE"
     printf 'remnawave/node:3.5.0\n' >"$STATE/crash_image"
     run_inst node $NODE_ARGS NODE_IMAGE_TAG=3.5.0
@@ -1800,17 +2110,73 @@ t_node_rerun_after_a_kill_starts_the_created_node_or_restores_the_old_one() {
     assert_line "$STATE/container" "remnawave/node:3.4.6"
     assert_line "$STATE/node_state" running
     assert_contains "$_c" "image: remnawave/node:3.4.6"
+    assert_only_files "$SWS/node"
 }
 
-# Files with the node key that a killed run can leave are removed by the next one.
+# Copies with the node key that a killed run can leave (staging in the installer state, a copy next to the file) are removed
+# by the next run; nothing of an older layout next to the compose file is read as state.
 t_node_removes_secret_copies_that_a_killed_run_left() {
     node_acl_ready
-    mkdir -p "$R/opt/remnanode"
-    printf 'SECRET_KEY="LEFTOVERSECRET0123456789abcdef"\n' >"$R/opt/remnanode/.docker-compose.yml.candidate"
+    mkdir -p "$R/opt/remnanode" "$SWS/stage"
+    printf 'SECRET_KEY="LEFTOVERSECRET0123456789abcdef"\n' >"$SWS/stage/node-candidate.yml"
+    printf 'SECRET_KEY="LEFTOVERSECRET0123456789abcdef"\n' >"$SWS/stage/docker-compose.yml.Xy12Ab"
     printf 'SECRET_KEY="LEFTOVERSECRET0123456789abcdef"\n' >"$R/opt/remnanode/.docker-compose.yml.sw-new.Xy12Ab"
     run_inst node $NODE_ARGS
     assert_rc 0
-    assert_no_file "$R/opt/remnanode/.docker-compose.yml.candidate"
     assert_no_file "$R/opt/remnanode/.docker-compose.yml.sw-new.Xy12Ab"
-    ! grep -rq LEFTOVERSECRET "$R/opt/remnanode" || fail "a copy of an old key was left"
+    ! grep -rq LEFTOVERSECRET "$R/opt/remnanode" "$SWS" || fail "a copy of an old key was left"
+}
+
+# The installer state is used only when it is safe: a directory of root with mode 700, not a link, holding plain files.
+# Anything else stops a changing run before it changes anything.
+t_state_directory_is_refused_when_unsafe() {
+    node_acl_ready
+    run_inst node $NODE_ARGS
+    assert_rc 0
+    printf '755\n' >"$SWS.mode"
+    : >"$STUB_LOG"
+    for _step in node nginx docker base; do
+        run_inst "$_step" $NODE_ARGS
+        assert_rc 1
+        assert_out "is unsafe"
+    done
+    assert_not_called_like '^(apt-get|systemctl (stop|start|restart|reload)|docker .* (compose|container (stop|rm))) '
+    printf '700\n' >"$SWS.mode"
+    printf '4242\n' >"$SWS.owner"
+    run_inst node $NODE_ARGS
+    assert_rc 1
+    assert_out "is unsafe"
+    rm -f "$SWS.owner"
+    mkdir "$SWS/node/phase"
+    run_inst node $NODE_ARGS
+    assert_rc 1
+    assert_out "Unsafe entry of the installer state"
+    rmdir "$SWS/node/phase"
+    # A link instead of the directory is not followed.
+    mv "$SWS" "$T/elsewhere"
+    if ln -s "$T/elsewhere" "$SWS" 2>/dev/null && [ -L "$SWS" ]; then
+        run_inst node $NODE_ARGS
+        assert_rc 1
+        assert_out "is unsafe"
+        rm -f "$SWS"
+    fi
+    # Verify only reads: it does not need the state.
+    rm -rf "$SWS"; mkdir "$SWS"; printf '755\n' >"$SWS.mode"
+    run_inst verify
+    assert_not_out "is unsafe"
+}
+
+# S2: a file that holds a secret is created with mode 600, and an unchanged one whose mode became wider gets 600 back.
+t_secret_files_get_mode_600_even_when_unchanged() {
+    node_acl_ready
+    run_inst node $NODE_ARGS
+    assert_rc 0
+    _c="$R/opt/remnanode/docker-compose.yml"
+    assert_mode_recorded 600 "$_c"
+    printf '644\n' >"$_c.mode"
+    : >"$STUB_LOG"
+    run_inst node $NODE_ARGS
+    assert_rc 0
+    assert_called "chmod 600 $_c"
+    assert_out "mode 600 again: /opt/remnanode/docker-compose.yml"
 }
