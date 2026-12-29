@@ -41,7 +41,7 @@ if [ "$RUN_UID" = 0 ]; then
     export TMPDIR
 fi
 
-INSTALLER_VERSION=1.1.0
+INSTALLER_VERSION=1.2.0
 
 DEFAULT_NODE_PORT=62050
 # The node image is pinned (never :latest). Update the default with the artifact version when the supported node release changes.
@@ -134,6 +134,8 @@ R=${SW_TEST_ROOT:-}
 CONF_FILE=$R/etc/swellwright-node-installer.conf
 LOG_FILE=$R/var/log/swellwright-node-installer.log
 LOCK_FILE=$R/run/swellwright-node-installer.lock
+# Marks of configurations written but not yet applied (see config_begin).
+PENDING_DIR=$R/run/swellwright-node-installer.pending
 CERT_DIR=/opt/certs
 CERT_FILE=fullchain.cer
 KEY_FILE=private.key
@@ -148,6 +150,14 @@ API_ACL_BIN=/usr/local/sbin/sw-node-api-acl.sh
 API_ACL_UNIT=/etc/systemd/system/sw-node-api-acl.service
 NODE_START_BIN=/usr/local/sbin/sw-node-lifecycle.sh
 NODE_START_UNIT=/etc/systemd/system/sw-node.service
+# The compose file of a replacement before it is published: Compose validates it and gives its hash while the running node
+# keeps its own file. It holds the node key, so it lives in the private node directory.
+NODE_CANDIDATE=$NODE_DIR/.docker-compose.yml.candidate
+# The compose file of the node being replaced (with its key): what a failed replacement creates again. Removed when the new
+# node runs; a copy that a killed run left is what the next failed replacement restores.
+NODE_PREVIOUS=$NODE_DIR/docker-compose.yml.previous
+# Seconds a new node must keep running after its start before the replacement counts as done.
+NODE_SETTLE_SECONDS=3
 # The enabled timer and its backup both survive a reboot until the change is confirmed.
 SSH_RB_UNIT=sw-ssh-rollback
 SSH_RB_SECONDS=300
@@ -809,6 +819,15 @@ secure_secret_backups() {
     done
     return 0
 }
+# replace_with SRC DST: DST gets the content of SRC through a copy next to it (same mode and owner) that is renamed over it, so
+# that a reader, or a run that is killed, never sees half a file. A file that cannot be renamed over (a bind mount) is
+# rewritten in place.
+replace_with() {
+    _rw=$(mktemp "$(dirname "$2")/.$(basename "$2").sw-new.XXXXXX") || return 1
+    if cp -p "$2" "$_rw" 2>/dev/null && cat "$1" >"$_rw" && mv -fT "$_rw" "$2"; then return 0; fi
+    rm -f "$_rw"
+    cat "$1" >"$2"
+}
 # Preserve the file and timestamped backup unless the generated content differs.
 edit_if_changed() (
     _eic=$(mktemp) || die "mktemp failed"
@@ -817,8 +836,35 @@ edit_if_changed() (
     sed "$2" "$1" >"$_eic" || die "sed failed on ${1#"$R"}"
     if cmp -s "$_eic" "$1"; then exit 0; fi
     backup_file "$1"
-    cat "$_eic" >"$1" || die "Could not write ${1#"$R"}"
+    replace_with "$_eic" "$1" || die "Could not write ${1#"$R"}"
 )
+# files_sig FILE...: one line per file (its checksum, or "absent"), to tell whether a step changed what a service reads.
+files_sig() { for _fs in "$@"; do if [ -f "$_fs" ]; then cksum <"$_fs"; else echo absent; fi; done; }
+# sig_changed SIG FILE...: prints 1 when the files no longer have the signature SIG, else 0.
+sig_changed() { _sc=$1; shift; if [ "$(files_sig "$@")" = "$_sc" ]; then echo 0; else echo 1; fi; }
+# config_begin UNIT: marks the configuration of UNIT as being changed until service_apply has applied it. A run killed in
+# between leaves the mark, and the next run applies the configuration although its files no longer change. The mark is in
+# /run: after a reboot every service starts with what is on disk anyway.
+config_begin() {
+    mkdir -p "$PENDING_DIR" || return 1
+    if [ -e "$PENDING_DIR/$1" ]; then echo interrupted >"$PENDING_DIR/$1"; else : >"$PENDING_DIR/$1"; fi
+}
+# service_apply UNIT CHANGED reload|restart: a running unit whose configuration this run changed (CHANGED=1), or an earlier run
+# changed without applying it, is reloaded (its connections stay) or restarted; an unchanged running unit is left alone; a
+# unit that is not running is started.
+service_apply() {
+    _sa_ch=$2; [ ! -s "$PENDING_DIR/$1" ] || _sa_ch=1
+    if ! systemctl is-active --quiet "$1" >/dev/null 2>&1; then
+        systemctl start "$1" || return 1
+    elif [ "$_sa_ch" != 1 ]; then
+        note "unchanged and running, not restarted: $1"
+    elif [ "$3" = reload ]; then
+        systemctl reload "$1" || return 1
+    else
+        systemctl restart "$1" || return 1
+    fi
+    rm -f "$PENDING_DIR/$1"
+}
 # append_line FILE LINE: adds a line to the end of a file. A file that does not end with a line break (the image of a hosting
 # provider often writes /etc/hosts so) gets one first, or the new line would be glued to the last one (found on a real server:
 # the address of the node ended up inside the line of the machine itself, and the host name of that line was garbled).
@@ -828,13 +874,19 @@ append_line() {
 }
 
 # write_file PATH [MODE [secret]] < content: writes only when the content changes, keeps a backup of the old file (secret: a
-# file that holds a secret, see backup_secret_file).
+# file that holds a secret, see backup_secret_file). The new file is written next to PATH with its mode and renamed over it:
+# a service never reads half a file, a running script keeps the file it started with, and a run killed in between leaves
+# the old file. The copy such a run left (it may hold a secret) is removed by the next write.
 write_file() { write_file_inner "$@" || die "Could not write ${1#"$R"}"; }
 write_file_inner() (
     _dst=$1; _mode=${2:-644}
-    _tmp=
-    trap '[ -z "$_tmp" ] || rm -f "$_tmp"' EXIT
+    _dir=$(dirname "$_dst"); _base=$(basename "$_dst")
+    _tmp=; _stage=
+    trap '[ -z "$_tmp" ] || rm -f "$_tmp"; [ -z "$_stage" ] || rm -f "$_stage"' EXIT
     trap 'exit 1' HUP INT TERM
+    for _left in "$_dir/.$_base.sw-new."*; do
+        if [ -e "$_left" ] || [ -L "$_left" ]; then rm -f "$_left" || die "Could not remove ${_left#"$R"}"; fi
+    done
     if [ "${3:-}" = secret ]; then
         _tmp=$(umask 077; mktemp "$R/run/.sw-write.XXXXXX") || die "mktemp failed"
     else
@@ -847,8 +899,11 @@ write_file_inner() (
         return 0
     fi
     if [ "${3:-}" = secret ]; then backup_secret_file "$_dst"; else backup_file "$_dst"; fi
-    mkdir -p "$(dirname "$_dst")"
-    install -m "$_mode" "$_tmp" "$_dst" || die "Could not write ${_dst#"$R"}"
+    mkdir -p "$_dir"
+    _stage=$(umask 077; mktemp "$_dir/.$_base.sw-new.XXXXXX") || die "Could not stage ${_dst#"$R"}"
+    install -m "$_mode" "$_tmp" "$_stage" || die "Could not write ${_dst#"$R"}"
+    mv -fT "$_stage" "$_dst" || die "Could not write ${_dst#"$R"}"
+    _stage=
     rm -f "$_tmp"
     ok "written: ${_dst#"$R"}"
 )
@@ -915,17 +970,44 @@ apt_busy() {
 apt_wait() {
     _aw=0
     while apt_busy; do
-        [ "$_aw" -eq 0 ] && echo "waiting for another apt or dpkg process (usually unattended-upgrades) to release the lock ..."
-        if [ "$_aw" -ge "${APT_WAIT_MAX:-900}" ]; then echo "the dpkg lock was not released in $_aw s, going on"; return 0; fi
+        [ "$_aw" -eq 0 ] && note "waiting for another apt or dpkg process (usually unattended-upgrades) to release the lock ..."
+        if [ "$_aw" -ge "${APT_WAIT_MAX:-900}" ]; then note "the dpkg lock was not released in $_aw s, going on"; return 1; fi
         sleep "${APT_WAIT_STEP:-5}"; _aw=$((_aw + ${APT_WAIT_STEP:-5}))
     done
-    [ "$_aw" -gt 0 ] && echo "the lock was released after $_aw s"
+    [ "$_aw" -gt 0 ] && note "the lock was released after $_aw s"
     return 0
 }
+
+# A dpkg run that was interrupted (a reboot, a kill, a lost session during apt) leaves packages unpacked or half configured,
+# and apt refuses to work until `dpkg --configure -a` has finished them (found on a real server). Once no other package manager
+# is at work, dpkg --audit tells whether that is so; then the installer says so and finishes the configuration itself. A state
+# that dpkg cannot finish stops the run. While another package manager still holds the lock, its own work is not mistaken for
+# an interruption: apt waits for the lock itself (DPkg::Lock::Timeout).
+apt_ready() {
+    apt_wait || return 0
+    # The report of dpkg --audit is its standard output (its exit code also says 1 for a finding on newer dpkg); a warning
+    # of dpkg on its error output is no unfinished package.
+    _audit=$(dpkg --audit 2>/dev/null) || :
+    [ -n "$_audit" ] || return 0
+    printf '%s\n' "$_audit" | sed 's/^/dpkg --audit: /' >>"$LOG_FILE" 2>/dev/null
+    warn "An earlier package installation was interrupted (dpkg --audit lists unfinished packages): finishing it with dpkg --configure -a"
+    if ! run_cmd "Finishing the interrupted package configuration (dpkg --configure -a)" dpkg --force-confold --configure -a; then
+        apt_busy && die "Another package manager started while dpkg --configure -a was about to run; nothing was repaired: run the installer again"
+        die "dpkg --configure -a failed: finish the package configuration by hand (journal: $LOG_FILE)"
+    fi
+    _audit=$(dpkg --audit 2>/dev/null) || :
+    if [ -n "$_audit" ]; then
+        printf '%s\n' "$_audit" | sed 's/^/dpkg --audit: /' >>"$LOG_FILE" 2>/dev/null
+        die "dpkg still lists unfinished packages after dpkg --configure -a: repair them by hand (dpkg --audit; journal: $LOG_FILE)"
+    fi
+    ok "The interrupted package configuration is finished"
+}
+# apt_step "description" COMMAND...: an apt command (apt_get or apt_run) after apt_ready, with the screen of run_cmd.
+apt_step() { _as=$1; shift; apt_ready; run_cmd "$_as" "$@"; }
+
 has_vendor_apt_repo() { [ -f "$R/etc/apt/sources.list.d/docker.list" ] || [ -f "$R/etc/apt/sources.list.d/nginx.list" ]; }
 apt_update_checked() { apt-get -o DPkg::Lock::Timeout=600 -o APT::Update::Error-Mode=any update; }
 apt_get() {
-    apt_wait
     if has_vendor_apt_repo; then
         secure_apt_repos || return 1
         # APT may otherwise keep using old indices on a partial update, even after the unsafe keyring was replaced.
@@ -936,12 +1018,11 @@ apt_get() {
     apt-get -o DPkg::Lock::Timeout=600 "$@"
 }
 apt_run() {
-    apt_wait
     if has_vendor_apt_repo; then secure_apt_repos && apt_update_checked || return 1; fi
     "$@"
 }
 
-apt_install() { run_cmd "Installing packages: $*" apt_get install -y -o Dpkg::Options::=--force-confold "$@" || die "Could not install: $*"; }
+apt_install() { apt_step "Installing packages: $*" apt_get install -y -o Dpkg::Options::=--force-confold "$@" || die "Could not install: $*"; }
 
 # After a kernel update (the base step) the server needs a reboot.
 reboot_hint() {
@@ -1067,9 +1148,9 @@ step_preflight() {
 
 step_base() {
     title "Base packages and system upgrade"
-    run_cmd "Updating the package lists" apt_get update || die "apt-get update failed"
+    apt_step "Updating the package lists" apt_get update || die "apt-get update failed"
     if [ "$BASE_UPGRADE" = yes ]; then
-        run_cmd "Upgrading the installed packages (apt upgrade)" apt_get -y -o Dpkg::Options::=--force-confold upgrade || die "apt-get upgrade failed"
+        apt_step "Upgrading the installed packages (apt upgrade)" apt_get -y -o Dpkg::Options::=--force-confold upgrade || die "apt-get upgrade failed"
     else
         note "BASE_UPGRADE=no: the installed packages are not upgraded"
     fi
@@ -1081,13 +1162,20 @@ step_base() {
 step_system() {
     title "System tuning: sysctl (BBR), journald, NTP"
     mkdir -p "$R/etc/systemd/journald.conf.d" "$R/etc/systemd/timesyncd.conf.d" "$R/etc/modules-load.d" "$R/etc/sysctl.d"
+    # A service is restarted only when this run changed its configuration (a rerun restarts nothing).
+    _sys_sig=$(files_sig "$R/etc/systemd/journald.conf.d/99-sw.conf")
+    config_begin systemd-journald || die "Cannot write $PENDING_DIR"
     printf '[Journal]\nSystemMaxUse=200M\nMaxRetentionSec=1month\n' | write_file "$R/etc/systemd/journald.conf.d/99-sw.conf"
-    q systemctl restart systemd-journald
+    _sys_ch=$(sig_changed "$_sys_sig" "$R/etc/systemd/journald.conf.d/99-sw.conf")
+    q service_apply systemd-journald "$_sys_ch" restart
     q journalctl --vacuum-size=200M
     # The Ubuntu NTP server is unreachable from some networks (UDP 123 filtered), so there are fallback servers.
+    _sys_sig=$(files_sig "$R/etc/systemd/timesyncd.conf.d/99-sw.conf")
+    config_begin systemd-timesyncd || die "Cannot write $PENDING_DIR"
     printf '[Time]\nNTP=time.cloudflare.com 0.pool.ntp.org 1.pool.ntp.org 2.pool.ntp.org\nFallbackNTP=ntp.ubuntu.com\n' \
         | write_file "$R/etc/systemd/timesyncd.conf.d/99-sw.conf"
-    q systemctl restart systemd-timesyncd
+    _sys_ch=$(sig_changed "$_sys_sig" "$R/etc/systemd/timesyncd.conf.d/99-sw.conf")
+    q service_apply systemd-timesyncd "$_sys_ch" restart
     echo tcp_bbr | write_file "$R/etc/modules-load.d/sw-bbr.conf"
     q modprobe tcp_bbr
     write_file "$R/etc/sysctl.d/99-sw-net.conf" <<'EOF'
@@ -1116,6 +1204,8 @@ step_fail2ban() {
     _ign="127.0.0.1/8 ::1"
     [ -z "${PANEL_ALLOW_IP:-}" ] || _ign="$_ign $PANEL_ALLOW_IP"
     [ -z "${FAIL2BAN_IGNORE_EXTRA:-}" ] || _ign="$_ign $FAIL2BAN_IGNORE_EXTRA"
+    _f2b_sig=$(files_sig "$R/etc/fail2ban/jail.d/sw-sshd.local")
+    config_begin fail2ban || die "Cannot write $PENDING_DIR"
     write_file "$R/etc/fail2ban/jail.d/sw-sshd.local" <<EOF
 [DEFAULT]
 ignoreip = $_ign
@@ -1129,7 +1219,7 @@ enabled = true
 port = $SSH_PORT
 EOF
     q systemctl enable fail2ban
-    systemctl restart fail2ban || die "fail2ban did not start"
+    service_apply fail2ban "$(sig_changed "$_f2b_sig" "$R/etc/fail2ban/jail.d/sw-sshd.local")" restart || die "fail2ban did not start"
     sleep 2
     fail2ban-client status sshd 2>&1 | head -n 8 | dimcat
 }
@@ -1235,7 +1325,12 @@ step_firewall() {
     q ufw allow 80/tcp && q ufw allow 443/tcp || die "UFW could not allow HTTP and HTTPS"
     # The node API port only for the panel: the panel's rules first, then an older rule that opened it to everyone is removed.
     if [ "${DEFER_PANEL_UFW:-0}" != 1 ]; then sync_ufw_panel_rules; fi
-    q ufw --force enable || die "UFW could not be enabled (see the journal $LOG_FILE)"
+    # Rules added to an active UFW take effect at once; enabling it again would reload every rule for nothing.
+    if LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active'; then
+        note "UFW is already on: not enabled again"
+    else
+        q ufw --force enable || die "UFW could not be enabled (see the journal $LOG_FILE)"
+    fi
     save_conf firewall
     if [ "${DEFER_PANEL_UFW:-0}" = 1 ]; then
         ok "UFW is on: SSH $SSH_PORT, 80, 443; node API rules left unchanged until apiacl"
@@ -1640,18 +1735,42 @@ step_docker() {
     kv "Docker Compose" "$(docker compose version)"
 }
 
+# self_signed DIR KEY KEY_MODE CERT DAYS SUBJECT [OWNER [openssl options]]: a new self-signed key and certificate, made next to
+# their names with their modes (and owner) and renamed into place, the certificate last. A run that is killed in between
+# leaves no certificate, so the next run makes the pair again instead of trusting half of one.
+self_signed() (
+    _ss_dir=$1; _ss_key=$2; _ss_kmode=$3; _ss_crt=$4; _ss_days=$5; _ss_subj=$6; _ss_owner=${7:-}
+    shift 6; [ $# -eq 0 ] || shift
+    _ss_k=; _ss_c=
+    trap 'rm -f "$_ss_k" "$_ss_c"' EXIT
+    trap 'exit 1' HUP INT TERM
+    mkdir -p "$_ss_dir" || exit 1
+    # Copies that a killed run left (one holds a private key).
+    for _ss_left in "$_ss_dir/.$_ss_key.sw-new."* "$_ss_dir/.$_ss_crt.sw-new."*; do
+        if [ -e "$_ss_left" ] || [ -L "$_ss_left" ]; then rm -f "$_ss_left" || exit 1; fi
+    done
+    _ss_k=$(umask 077; mktemp "$_ss_dir/.$_ss_key.sw-new.XXXXXX") || exit 1
+    _ss_c=$(mktemp "$_ss_dir/.$_ss_crt.sw-new.XXXXXX") || exit 1
+    openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -days "$_ss_days" -subj "$_ss_subj" "$@" \
+        -keyout "$_ss_k" -out "$_ss_c" >/dev/null 2>&1 || exit 1
+    [ -s "$_ss_k" ] && [ -s "$_ss_c" ] || exit 1
+    chmod "$_ss_kmode" "$_ss_k" && chmod 644 "$_ss_c" || exit 1
+    [ -z "$_ss_owner" ] || chown "$_ss_owner" "$_ss_k" "$_ss_c" || exit 1
+    rm -f "$_ss_dir/$_ss_crt" && mv -fT "$_ss_k" "$_ss_dir/$_ss_key" || exit 1
+    _ss_k=
+    mv -fT "$_ss_c" "$_ss_dir/$_ss_crt" || exit 1
+    _ss_c=
+)
+
 # A temporary self-signed certificate keeps nginx able to start until the real one is delivered to CERT_DIR.
 ensure_cert() {
     if [ -s "$R$CERT_DIR/$CERT_FILE" ] && [ -s "$R$CERT_DIR/$KEY_FILE" ]; then return 0; fi
     ask_domain
     warn "There is no certificate in $CERT_DIR yet: creating a temporary self-signed one (it is replaced when the real one is delivered)"
-    mkdir -p "$R$CERT_DIR"
-    openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -days 30 \
-        -subj "/CN=$NODE_DOMAIN" -keyout "$R$CERT_DIR/$KEY_FILE" -out "$R$CERT_DIR/$CERT_FILE" >/dev/null 2>&1 \
-        || die "Could not create the temporary certificate"
-    if id "$CERT_USER" >/dev/null 2>&1; then chown "$CERT_USER:" "$R$CERT_DIR/$CERT_FILE" "$R$CERT_DIR/$KEY_FILE"; fi
+    _ec_owner=; if id "$CERT_USER" >/dev/null 2>&1; then _ec_owner="$CERT_USER:"; fi
     # Only the root process of nginx (the master) reads the key; the sender keeps the same mode (rsync --chmod=D755,F640).
-    chmod 640 "$R$CERT_DIR/$KEY_FILE"
+    self_signed "$R$CERT_DIR" "$KEY_FILE" 640 "$CERT_FILE" 30 "/CN=$NODE_DOMAIN" "$_ec_owner" ||
+        die "Could not create the temporary certificate"
 }
 
 # The receiving end of certificate delivery: a user who can only write into CERT_DIR, through rrsync, with a restricted key.
@@ -1687,19 +1806,23 @@ step_nginx() {
     apt_install nginx
     kv "nginx" "$(nginx -v 2>&1)"
 
+    # What nginx reads: a change reloads it, an unchanged running nginx is left alone (the certificates only change together
+    # with their key, the key is never read into the installer).
+    _ngx_files="$R/etc/nginx/conf.d/default.conf $R/etc/nginx/conf.d/selfsni.conf $R/etc/nginx/conf.d/default-decoy.conf $R$CERT_DIR/$CERT_FILE $R/etc/nginx/ssl-default/default.crt"
+    # shellcheck disable=SC2086
+    _ngx_sig=$(files_sig $_ngx_files)
+    config_begin nginx || die "Cannot write $PENDING_DIR"
     ensure_cert
 
-    mkdir -p "$R/etc/nginx/ssl-default"
-    if [ ! -s "$R/etc/nginx/ssl-default/default.key" ]; then
-        openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -days 3650 -subj "/CN=localhost" \
-            -addext "subjectAltName=DNS:localhost" -keyout "$R/etc/nginx/ssl-default/default.key" \
-            -out "$R/etc/nginx/ssl-default/default.crt" >/dev/null 2>&1 || die "Could not create the certificate of the default site"
-        chmod 600 "$R/etc/nginx/ssl-default/default.key"; chmod 644 "$R/etc/nginx/ssl-default/default.crt"
+    if [ ! -s "$R/etc/nginx/ssl-default/default.key" ] || [ ! -s "$R/etc/nginx/ssl-default/default.crt" ]; then
+        self_signed "$R/etc/nginx/ssl-default" default.key 600 default.crt 3650 "/CN=localhost" "" \
+            -addext "subjectAltName=DNS:localhost" || die "Could not create the certificate of the default site"
     fi
     with_config_backup nginx_write_config "$R/etc/nginx/conf.d/default.conf" \
         "$R/etc/nginx/conf.d/selfsni.conf" "$R/etc/nginx/conf.d/default-decoy.conf" ||
         die "nginx configuration was not applied"
-    nginx_enable_services
+    # shellcheck disable=SC2086
+    nginx_enable_services "$(sig_changed "$_ngx_sig" $_ngx_files)"
 }
 
 nginx_write_config() {
@@ -1778,6 +1901,8 @@ nginx_enable_services() {
     fi
 
     # nginx does not notice a certificate that was replaced on disk: reload it when the files in CERT_DIR change.
+    _ngx_units=$(files_sig "$R/etc/systemd/system/sw-certs-reload.service" "$R/etc/systemd/system/sw-certs-reload.path")
+    config_begin sw-certs-reload.path || die "Cannot write $PENDING_DIR"
     write_file "$R/etc/systemd/system/sw-certs-reload.service" <<EOF
 [Unit]
 Description=Reload nginx after the certificate in $CERT_DIR changed
@@ -1798,11 +1923,17 @@ Unit=sw-certs-reload.service
 [Install]
 WantedBy=multi-user.target
 EOF
-    q systemctl daemon-reload
-    q systemctl enable --now sw-certs-reload.path
+    if [ "$(sig_changed "$_ngx_units" "$R/etc/systemd/system/sw-certs-reload.service" "$R/etc/systemd/system/sw-certs-reload.path")" = 1 ] ||
+       [ -s "$PENDING_DIR/sw-certs-reload.path" ]; then
+        q systemctl daemon-reload
+    fi
+    q systemctl enable --now sw-certs-reload.path && rm -f "$PENDING_DIR/sw-certs-reload.path"
 
     q systemctl enable nginx
-    systemctl restart nginx || die "nginx did not restart"
+    # A changed configuration is reloaded: nginx keeps its connections (a restart would cut every client of the node).
+    service_apply nginx "${1:-1}" reload || die "nginx did not take its configuration (start or reload failed)"
+    # A reload is asynchronous: give the new master a moment to create the socket.
+    for _ngx_try in 1 2 3; do [ ! -S "$R$NGINX_SOCK" ] || break; sleep 1; done
     if [ -S "$R$NGINX_SOCK" ]; then ok "SelfSNI socket exists: $NGINX_SOCK"; else warn "The socket $NGINX_SOCK did not appear"; fi
 }
 
@@ -1822,8 +1953,8 @@ step_haproxy() {
         [ "${ID:-}" = ubuntu ] || die "The HAProxy PPA is for Ubuntu: use HAPROXY_SOURCE=distro on ${ID:-this system}"
         if ! haproxy -v 2>/dev/null | grep -qF "version $HAPROXY_VERSION."; then
             command -v add-apt-repository >/dev/null 2>&1 || apt_install software-properties-common
-            run_cmd "Adding the HAProxy $HAPROXY_VERSION repository (PPA vbernat)" apt_run add-apt-repository -y "ppa:vbernat/haproxy-$HAPROXY_VERSION" || die "add-apt-repository failed"
-            run_cmd "Updating the package lists" apt_get update || die "apt-get update failed"
+            apt_step "Adding the HAProxy $HAPROXY_VERSION repository (PPA vbernat)" apt_run add-apt-repository -y "ppa:vbernat/haproxy-$HAPROXY_VERSION" || die "add-apt-repository failed"
+            apt_step "Updating the package lists" apt_get update || die "apt-get update failed"
             apt_install "haproxy=$HAPROXY_VERSION.*"
         fi
     else
@@ -1831,9 +1962,13 @@ step_haproxy() {
     fi
     kv "HAProxy" "$(haproxy -v | head -n1)"
 
+    _hap_sig=$(files_sig "$R/etc/haproxy/haproxy.cfg")
+    config_begin haproxy || die "Cannot write $PENDING_DIR"
     with_config_backup haproxy_write_config "$R/etc/haproxy/haproxy.cfg" || die "HAProxy configuration was not applied"
     q systemctl enable haproxy
-    systemctl restart haproxy || die "haproxy did not restart"
+    # A changed configuration is reloaded (open connections stay); an unchanged running HAProxy is left alone.
+    service_apply haproxy "$(sig_changed "$_hap_sig" "$R/etc/haproxy/haproxy.cfg")" reload ||
+        die "haproxy did not take its configuration (start or reload failed)"
 }
 
 haproxy_write_config() {
@@ -2015,7 +2150,7 @@ isolated_project() {
 
 case $mode in
     backend) supported_backend ;;
-    probe|retire)
+    probe|disarm|retire)
         find_node
         if [ -z "$cid" ]; then
             [ ! -e "$receipt" ] || fail "a stop receipt remains but the recorded node cannot be found"
@@ -2028,7 +2163,8 @@ case $mode in
         if [ "$mode" = probe ] && [ "$saved" != "$requested" ]; then
             fail "Changing the node API port is not supported"
         fi
-        if [ "$mode" = retire ]; then
+        # disarm: Docker no longer restarts the node by itself (it keeps running); retire: also stopped.
+        if [ "$mode" != probe ]; then
             if [ -e "$receipt" ]; then
                 read -r supervised <"$receipt" && [ "$supervised" = "$cid" ] ||
                     fail "the stop receipt does not identify the selected node"
@@ -2039,6 +2175,8 @@ case $mode in
                     [ "$(restart_policy)" = no ] || fail "the old node restart policy is still enabled"
                     ;;
             esac
+        fi
+        if [ "$mode" = retire ]; then
             if [ "$state" = running ]; then
                 d container stop "$cid" >/dev/null 2>&1 || fail "cannot stop the old node"
             fi
@@ -2119,6 +2257,9 @@ node_safe_path() (
     esac
 )
 
+# node_known_unit UNIT_PATH: 0 the unit is unknown to systemd and absent, or loaded from exactly a file the installer writes,
+# without drop-ins; 2 the file on disk is the installer's own but systemd has not loaded it yet (a run was killed between
+# writing the unit and daemon-reload); 1 anything else.
 node_known_unit() (
     _unit=$1
     _loaded=$(systemctl show -p LoadState -p FragmentPath -p DropInPaths -p NeedDaemonReload "${_unit##*/}" 2>/dev/null)
@@ -2130,25 +2271,27 @@ node_known_unit() (
         [ "$_load" = not-found ] && [ -z "$_fragment" ]
         return
     fi
-    [ "$_load" = loaded ] && [ "$_fragment" = "$_unit" ] &&
-        printf '%s\n' "$_loaded" | grep -qxF 'NeedDaemonReload=no' || return 1
     case $_unit in
         "$NODE_START_UNIT")
             node_service_unit | cmp -s "$R$_unit" - ||
-                node_service_unit | sed '/^RuntimeDirectoryPreserve=yes$/d' | cmp -s "$R$_unit" - ;;
+                node_service_unit | sed '/^RuntimeDirectoryPreserve=yes$/d' | cmp -s "$R$_unit" - || return 1 ;;
         "$API_ACL_UNIT")
             api_acl_service_unit | cmp -s "$R$_unit" - ||
                 api_acl_service_unit | sed 's/ reconcile$/ apply/; s/^WantedBy=docker.service$/WantedBy=multi-user.target/' |
-                    cmp -s "$R$_unit" - ;;
+                    cmp -s "$R$_unit" - || return 1 ;;
         *) return 1 ;;
     esac
+    printf '%s\n' "$_loaded" | grep -qxF 'NeedDaemonReload=no' && [ "$_load" = loaded ] && [ "$_fragment" = "$_unit" ] && return 0
+    # Not loaded at all yet, or loaded from this very file before it was replaced.
+    if [ "$_load" = not-found ] || { [ "$_load" = loaded ] && [ "$_fragment" = "$_unit" ]; }; then return 2; fi
+    return 1
 )
 
 node_host_paths() (
     for _dir in /opt "$NODE_DIR" /etc /etc/systemd /etc/systemd/system /usr /usr/local /usr/local/sbin /run /run/sw-node; do
         node_safe_path "$_dir" dir || { echo "Unsafe node path: $_dir" >&2; return 1; }
     done
-    for _file in "$NODE_DIR/docker-compose.yml" "$API_ACL_CONF" "$API_ACL_BIN" \
+    for _file in "$NODE_DIR/docker-compose.yml" "$NODE_PREVIOUS" "$NODE_CANDIDATE" "$API_ACL_CONF" "$API_ACL_BIN" \
         "$API_ACL_UNIT" "$NODE_START_BIN" "$NODE_START_UNIT" /run/sw-node/container /run/sw-node-api-acl.lock; do
         node_safe_path "$_file" file || { echo "Unsafe node path: $_file" >&2; return 1; }
     done
@@ -2156,9 +2299,21 @@ node_host_paths() (
         _file=${_backup#"$R"}
         node_safe_path "$_file" file || { echo "Unsafe node path: $_file" >&2; return 1; }
     done
+    # With the argument repair (a step that changes the node), a unit file of the installer's own that systemd has not loaded
+    # yet is loaded; read-only callers only report it. Nothing is loaded while any unit is unknown.
+    _unloaded=
     for _unit_file in "$API_ACL_UNIT" "$NODE_START_UNIT"; do
-        node_known_unit "$_unit_file" || { echo "Unknown node unit: ${_unit_file##*/}" >&2; return 1; }
+        node_known_unit "$_unit_file"; _known=$?
+        if [ "$_known" = 2 ] && [ "${1:-}" = repair ]; then _unloaded="$_unloaded ${_unit_file##*/}"; continue; fi
+        [ "$_known" = 0 ] || { echo "Unknown node unit: ${_unit_file##*/}" >&2; return 1; }
     done
+    if [ -n "$_unloaded" ]; then
+        echo "Loading$_unloaded: an earlier run wrote it but was stopped before systemd loaded it" >&2
+        systemctl daemon-reload >/dev/null 2>&1 || { echo "systemctl daemon-reload failed" >&2; return 1; }
+        for _unit_file in "$API_ACL_UNIT" "$NODE_START_UNIT"; do
+            node_known_unit "$_unit_file" || { echo "Unknown node unit: ${_unit_file##*/}" >&2; return 1; }
+        done
+    fi
     if { [ -f "$R$API_ACL_UNIT" ] && [ ! -x "$R$API_ACL_BIN" ]; } ||
        { [ -f "$R$NODE_START_UNIT" ] && [ ! -x "$R$NODE_START_BIN" ]; }; then
         echo "Cannot verify node units: an installed helper is missing or not executable" >&2
@@ -2167,14 +2322,14 @@ node_host_paths() (
 )
 
 node_state_on_disk() (
-    for _node_path in "$NODE_DIR/docker-compose.yml" "$API_ACL_CONF" "$API_ACL_UNIT" "$NODE_START_UNIT" /run/sw-node/container; do
+    for _node_path in "$NODE_DIR/docker-compose.yml" "$NODE_PREVIOUS" "$API_ACL_CONF" "$API_ACL_UNIT" "$NODE_START_UNIT" /run/sw-node/container; do
         if [ -e "$R$_node_path" ] || [ -L "$R$_node_path" ]; then return 0; fi
     done
     return 1
 )
 
 node_port_guard() {
-    node_host_paths || die "Could not verify node path and unit ownership; nothing was changed"
+    node_host_paths repair || die "Could not verify node path and unit ownership; nothing was changed"
     _saved_node_port=$(conf_get NODE_PORT)
     if node_state_on_disk; then
         [ -n "$_saved_node_port" ] || die "The existing node has no saved NODE_PORT; do not change the node configuration"
@@ -2192,28 +2347,243 @@ node_port_guard() {
     fi
 }
 
-quiesce_node() {
-    node_host_paths || die "Could not verify node path and unit ownership; nothing was changed"
-    if [ -e "$R$NODE_START_UNIT" ]; then
-        docker_service_active || die "docker.service is not active; the node service was not stopped"
-        # An earlier guarded unit would let systemd discard the receipt even if
-        # its stop hook failed. Install the verified stop contract before using it.
-        if ! grep -qxF 'RuntimeDirectoryPreserve=yes' "$R$NODE_START_UNIT"; then
-            write_node_service
-            q systemctl daemon-reload || die "Could not load the guarded stop contract"
-        fi
-        docker_service_active || die "docker.service is not active; the node service was not stopped"
-        q systemctl stop sw-node.service || die "Could not stop the guarded node service"
-    fi
-    if command -v docker >/dev/null 2>&1; then
-        node_lifecycle retire "$(conf_get NODE_PORT)" || die "Could not disarm the existing node; not starting a replacement"
-    fi
+# Before the package steps of full: an upgrade of Docker restarts it. A guarded node follows Docker through systemd and its
+# guard, which applies the ACL before the container is published again, so it keeps running. Only an older node that Docker
+# itself would restart (restart policy always or unless-stopped), before any ACL, loses that policy first; it keeps running
+# too. An existing guarded unit and its helper are brought up to date without a restart.
+node_prepare_for_packages() {
+    node_host_paths repair || die "Could not verify node path and unit ownership; nothing was changed"
+    command -v docker >/dev/null 2>&1 || return 0
+    [ ! -e "$R$NODE_START_UNIT" ] || node_install_service
+    node_lifecycle disarm "$(conf_get NODE_PORT)" || die "Could not disarm the existing node; nothing was changed"
 }
 
 node_compose() {
-    # Compose only pulls and prepares. Do not echo a parser error that could contain the node key.
+    # Compose only validates and creates. Do not echo a parser error that could contain the node key.
     node_docker compose -f "$R$NODE_DIR/docker-compose.yml" --env-file /dev/null \
         --project-name "$NODE_CONTAINER" "$@" >/dev/null 2>&1
+}
+# node_compose_hash FILE: the hash Compose gives the node service of FILE, which it records on the container it creates
+# (com.docker.compose.config-hash). A file Compose cannot read has none. Errors are not shown: they could contain the key.
+node_compose_hash() {
+    node_docker compose -f "$1" --env-file /dev/null --project-name "$NODE_CONTAINER" config --hash "$NODE_CONTAINER" 2>/dev/null |
+        awk -v s="$NODE_CONTAINER" '$1 == s && NF == 2 { h = $2 } END { if (h == "") exit 1; print h }'
+}
+node_cid() { node_docker ps -a --no-trunc --filter "name=^/$NODE_CONTAINER\$" --format '{{.ID}}' 2>/dev/null; }
+# node_ids CID: the image ID and the Compose hash of a container ("IMAGE HASH"), what a replacement compares.
+node_ids() { node_docker container inspect -f '{{.Image}} {{index .Config.Labels "com.docker.compose.config-hash"}}' "$1" 2>/dev/null; }
+node_image_id() { node_docker image inspect -f '{{.Id}}' "remnawave/node:$NODE_IMAGE_TAG" 2>/dev/null; }
+
+# The image comes from this server's image store when it is there, and from the registry only when it is not (the policy
+# "missing"): a rerun works without the registry, and never moves a node to whatever the tag points to today. A tag is not
+# a digest pin: to take a tag that was published again, pull it by hand (docker pull) and run node again.
+node_image_ready() {
+    if [ -n "$(node_image_id)" ]; then
+        ok "The image remnawave/node:$NODE_IMAGE_TAG is on this server: not pulled again"
+        return 0
+    fi
+    run_cmd "Pulling the image remnawave/node:$NODE_IMAGE_TAG" node_docker pull "remnawave/node:$NODE_IMAGE_TAG" ||
+        die "The image remnawave/node:$NODE_IMAGE_TAG could not be pulled; the running node was not changed"
+    [ -n "$(node_image_id)" ] || die "The image remnawave/node:$NODE_IMAGE_TAG is not on this server after the pull; the running node was not changed"
+}
+
+node_write_candidate() {
+    rm -f "$R$NODE_CANDIDATE" || return 1
+    (umask 077; cat >"$R$NODE_CANDIDATE") <<EOF
+services:
+  $NODE_CONTAINER:
+    container_name: $NODE_CONTAINER
+    hostname: $NODE_CONTAINER
+    image: remnawave/node:$NODE_IMAGE_TAG
+    restart: "no"
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    cap_add:
+      - NET_ADMIN
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    environment:
+      - NODE_PORT=$NODE_PORT
+      - SNI_VERIFICATION=true
+      - SECRET_KEY="$SECRET_KEY"
+    ports:
+      - "127.0.0.1:443:443"
+      - "0.0.0.0:$NODE_PORT:$NODE_PORT"
+    volumes:
+      - /dev/shm:/dev/shm
+EOF
+}
+
+node_publish_compose() {
+    write_file "$R$NODE_DIR/docker-compose.yml" 600 secret <"$R$NODE_CANDIDATE"
+    # Also when nothing changed: copies that an older installer left still hold a key.
+    secure_secret_backups "$R$NODE_DIR/docker-compose.yml"
+}
+
+# The new node counts only when it still runs under its guard a moment after its start: running, recorded by the service and
+# behind a verified ACL.
+node_settle() {
+    sleep "$NODE_SETTLE_SECONDS"
+    systemctl is-active --quiet sw-node.service >/dev/null 2>&1 && node_lifecycle verify "$(conf_get NODE_PORT)" >>"$LOG_FILE" 2>&1
+}
+
+node_stop_old() {
+    docker_service_active || die "docker.service is not active; the node was not stopped"
+    if [ -e "$R$NODE_START_UNIT" ]; then q systemctl stop sw-node.service || die "Could not stop the guarded node service"; fi
+    node_lifecycle retire "$(conf_get NODE_PORT)" || die "Could not disarm the existing node; not starting a replacement"
+}
+
+# node_apply: brings the node to the candidate, and touches nothing when it already runs it. Everything that can fail without
+# the old node (the image, the compose file, the hash, the unit) is done while the old node still runs; the old node is
+# stopped only for the replacement itself, and a failure or a signal after that brings the previous node back (node_restore).
+# Runs as a background job of step_node, which forwards a signal to it. The body is a brace group, not a subshell: the job
+# process itself has to hold the traps (with a subshell body the signal would end the job and leave the body running).
+node_apply() {
+    _na_phase=prepare; _na_keep=; _na_start=0; _na_ran=0; _na_t0=; _na_prev_hash=; _na_prev_mine=0
+    trap 'node_apply_exit' EXIT
+    trap 'exit 1' HUP INT TERM
+    _na_cid=$(node_cid) || die "Cannot read the node container; nothing was changed"
+    if [ -f "$R$NODE_PREVIOUS" ]; then
+        _na_prev_hash=$(node_compose_hash "$R$NODE_PREVIOUS") ||
+            die "Compose cannot read $NODE_PREVIOUS, which an interrupted run left; nothing was changed"
+        note "An earlier run was stopped while it replaced the node: if this run cannot start the new node, the node of $NODE_PREVIOUS comes back"
+        _na_start=1
+    fi
+    node_write_candidate || die "Could not stage the node compose file; nothing was changed"
+    node_image_ready
+    _na_img=$(node_image_id)
+    _na_hash=$(node_compose_hash "$R$NODE_CANDIDATE") || die "Compose refused the node configuration; the running node was not changed"
+    _na_want="$_na_img $_na_hash"
+    node_install_service
+    _na_ids=; [ -z "$_na_cid" ] || _na_ids=$(node_ids "$_na_cid")
+    if [ "$_na_ids" = "$_na_want" ] && systemctl is-active --quiet sw-node.service >/dev/null 2>&1 &&
+       node_lifecycle verify "$(conf_get NODE_PORT)" >/dev/null 2>&1; then
+        node_publish_compose
+        rm -f "$R$NODE_PREVIOUS"
+        ok "The node already runs remnawave/node:$NODE_IMAGE_TAG with this configuration under its guard: not restarted"
+        _na_phase=finished
+        exit 0
+    fi
+    if [ -n "$_na_cid" ]; then
+        if [ -z "$_na_prev_hash" ]; then
+            [ "$(node_docker container inspect -f '{{.State.Status}}' "$_na_cid" 2>/dev/null)" != running ] || { _na_start=1; _na_ran=1; }
+            # What creates the old node again if its container is gone: its compose file, when Compose gives it the hash of
+            # that container.
+            if [ -f "$R$NODE_DIR/docker-compose.yml" ] && [ -n "${_na_ids#* }" ] &&
+               [ "$(node_compose_hash "$R$NODE_DIR/docker-compose.yml")" = "${_na_ids#* }" ]; then
+                # With the image ID of the old container: a tag can be moved to another image (a pull by hand) in the meantime.
+                rm -f "$R$NODE_PREVIOUS.tmp" &&
+                    (umask 077; { printf '# sw-previous-image: %s\n' "${_na_ids%% *}"; cat "$R$NODE_DIR/docker-compose.yml"; } >"$R$NODE_PREVIOUS.tmp") &&
+                    mv -fT "$R$NODE_PREVIOUS.tmp" "$R$NODE_PREVIOUS" || die "Could not keep the compose file of the old node; nothing was changed"
+                _na_prev_hash=${_na_ids#* }; _na_prev_mine=1
+            else
+                warn "The compose file does not describe the existing node container: if the new node does not start, the old one can be started again only while its container exists"
+            fi
+            _na_keep=$_na_cid
+        elif [ "${_na_ids#* }" = "$_na_prev_hash" ]; then
+            _na_keep=$_na_cid
+        fi
+    fi
+
+    # The old node does not read its compose file: publishing the new one first keeps the stop short.
+    node_publish_compose
+    _na_phase=cutover
+    _na_t0=$(date +%s)
+    node_stop_old
+    if [ -n "$_na_cid" ] && [ "$_na_ids" != "$_na_want" ]; then
+        q node_docker container rm "$_na_cid" || die "Could not remove the old node container"
+        _na_cid=
+    fi
+    if [ -z "$_na_cid" ]; then
+        run_cmd "Creating the node container (stopped)" node_compose create --pull never --no-build "$NODE_CONTAINER" ||
+            die "docker compose create failed"
+    fi
+    docker_service_active || die "docker.service is not active; the node service was not started"
+    systemctl start sw-node.service || die "Guarded node startup failed (journalctl -u sw-node.service)"
+    _na_t1=$(date +%s)
+    node_settle || die "The new node did not keep running under its guard (journalctl -u sw-node.service)"
+    _na_phase=finished
+    rm -f "$R$NODE_PREVIOUS"
+    if [ "$_na_ran" = 1 ]; then
+        ok "The node runs remnawave/node:$NODE_IMAGE_TAG; the node was down for about $(fmt_dur $((_na_t1 - _na_t0)))"
+    else
+        ok "The node runs remnawave/node:$NODE_IMAGE_TAG"
+    fi
+    exit 0
+}
+
+node_apply_exit() {
+    _nae=$?
+    trap '' HUP INT TERM
+    rm -f "$R$NODE_CANDIDATE" "$R$NODE_PREVIOUS.tmp"
+    # Before the cutover nothing changed: the copy of the old compose file this run made is not needed.
+    if [ "$_na_phase" = prepare ] && [ "$_na_prev_mine" = 1 ]; then rm -f "$R$NODE_PREVIOUS"; fi
+    if [ "$_na_phase" = cutover ]; then
+        node_restore
+        [ "$_nae" != 0 ] || _nae=1
+    fi
+    exit "$_nae"
+}
+
+# node_restore: after a failed replacement, the node from before it: its container when it still exists, else a container
+# created again from the compose file kept in NODE_PREVIOUS; started through the guard when it ran before. Never stops the
+# run on an error (it runs on the way out); it says what it could not do.
+node_restore() {
+    wait 2>/dev/null
+    warn "The new node did not start: bringing the previous node back"
+    _nr=ok
+    if [ -e "$R$NODE_START_UNIT" ]; then q systemctl stop sw-node.service || _nr=fail; fi
+    _nr_cid=$(node_cid)
+    if [ -n "$_na_keep" ] && [ "$_nr_cid" = "$_na_keep" ]; then
+        if [ -f "$R$NODE_PREVIOUS" ]; then node_previous_back || _nr=fail; fi
+    elif [ -f "$R$NODE_PREVIOUS" ]; then
+        if [ "$_nr" = ok ] && [ -n "$_nr_cid" ]; then
+            q node_lifecycle retire "$(conf_get NODE_PORT)" && q node_docker container rm "$_nr_cid" || _nr=fail
+        fi
+        if [ "$_nr" = ok ]; then
+            node_previous_image
+            node_previous_back && q node_compose create --pull never --no-build "$NODE_CONTAINER" &&
+                q node_lifecycle retire "$(conf_get NODE_PORT)" || _nr=fail
+        fi
+    elif [ -n "$_na_keep" ]; then
+        warn "The old node container is gone and no compose file described it: it cannot be brought back. Fix the cause, then run node again"
+        return 0
+    else
+        warn "There is no previous node to bring back: the new container stays stopped. Fix the cause, then run node again"
+        return 0
+    fi
+    if [ "$_nr" = ok ] && [ "$_na_start" = 1 ]; then
+        q systemctl start sw-node.service && node_settle || _nr=fail
+    fi
+    if [ "$_nr" = fail ]; then
+        warn "The previous node could not be brought back: see journalctl -u sw-node.service and $LOG_FILE, then run node again at the same port"
+    elif [ "$_na_start" = 1 ]; then
+        warn "The previous node runs again; the new one was not kept"
+    else
+        warn "The previous node is back, stopped as it was; the new one was not kept"
+    fi
+}
+
+# node_previous_image: the tag of the previous compose file names the image of the old container again. A pull by hand can
+# have moved the tag to another image; the old image stays in the image store (untagged) until somebody prunes it.
+node_previous_image() {
+    _npi_id=$(sed -n '1s/^# sw-previous-image: \(sha256:[0-9A-Za-z_]*\)$/\1/p' "$R$NODE_PREVIOUS")
+    _npi_ref=$(sed -n 's/^    image: \(remnawave\/node:[0-9A-Za-z_.-]*\)$/\1/p' "$R$NODE_PREVIOUS")
+    [ -n "$_npi_id" ] && [ -n "$_npi_ref" ] || return 0
+    [ "$(node_docker image inspect -f '{{.Id}}' "$_npi_ref" 2>/dev/null)" != "$_npi_id" ] || return 0
+    warn "$_npi_ref names another image now: it names the image of the previous node again"
+    q node_docker tag "$_npi_id" "$_npi_ref" || warn "The image of the previous node is gone: $_npi_ref is used as it is"
+}
+# node_previous_back: the previous compose file (without the line of the image ID) is the compose file again.
+node_previous_back() {
+    rm -f "$R$NODE_PREVIOUS.tmp" &&
+        (umask 077; sed '1{/^# sw-previous-image: /d}' "$R$NODE_PREVIOUS" >"$R$NODE_PREVIOUS.tmp") &&
+        mv -fT "$R$NODE_PREVIOUS.tmp" "$R$NODE_DIR/docker-compose.yml" && rm -f "$R$NODE_PREVIOUS"
 }
 
 node_service_unit() {
@@ -2242,14 +2612,16 @@ WantedBy=docker.service
 EOF
 }
 
-write_node_service() {
+# The helper and the unit are replaced by a rename, so a running guard keeps the helper it started with; systemd loads a
+# changed unit at once (a run stopped before that is repaired by node_host_paths). Neither restarts the node.
+node_install_service() {
+    _nis=$(files_sig "$R$NODE_START_UNIT")
     node_lifecycle_script | write_file "$R$NODE_START_BIN" 755 || die "Could not install the guarded startup helper"
     node_service_unit | write_file "$R$NODE_START_UNIT" 644 || die "Could not install the guarded startup unit"
-}
-
-install_node_service() {
-    write_node_service
-    q systemctl daemon-reload && q systemctl enable sw-node.service || die "Could not register guarded node startup"
+    if [ "$(sig_changed "$_nis" "$R$NODE_START_UNIT")" = 1 ]; then
+        q systemctl daemon-reload || die "Could not load the guarded node unit"
+    fi
+    q systemctl enable sw-node.service || die "Could not register guarded node startup"
 }
 
 step_node() {
@@ -2267,49 +2639,23 @@ step_node() {
     "$R$API_ACL_BIN" config "$NODE_PORT" "$_confirmed_panel" ||
         die "The saved node ACL does not match; run the apiacl step"
     node_lifecycle backend || die "The Docker firewall backend is not supported"
-    quiesce_node
     save_conf node
 
     (umask 077; mkdir -p "$R$NODE_DIR") || die "Could not create the private node directory"
     secure_secret_backups "$R$NODE_DIR/docker-compose.yml"
-    write_file "$R$NODE_DIR/docker-compose.yml" 600 secret <<EOF
-services:
-  $NODE_CONTAINER:
-    container_name: $NODE_CONTAINER
-    hostname: $NODE_CONTAINER
-    image: remnawave/node:$NODE_IMAGE_TAG
-    restart: "no"
-    logging:
-      driver: json-file
-      options:
-        max-size: "20m"
-        max-file: "3"
-    cap_add:
-      - NET_ADMIN
-    ulimits:
-      nofile:
-        soft: 1048576
-        hard: 1048576
-    environment:
-      - NODE_PORT=$NODE_PORT
-      - SNI_VERIFICATION=true
-      - SECRET_KEY="$SECRET_KEY"
-    ports:
-      - "127.0.0.1:443:443"
-      - "0.0.0.0:$NODE_PORT:$NODE_PORT"
-    volumes:
-      - /dev/shm:/dev/shm
-EOF
-    # Also when nothing changed: copies that an older installer left still hold a key.
-    secure_secret_backups "$R$NODE_DIR/docker-compose.yml"
-
-    run_cmd "Pulling the image remnawave/node:$NODE_IMAGE_TAG" node_compose pull "$NODE_CONTAINER" || die "docker compose pull failed"
-    run_cmd "Preparing the stopped node container" node_compose create --no-build "$NODE_CONTAINER" ||
-        die "docker compose create failed (no container was started)"
-    install_node_service
-    docker_service_active || die "docker.service is not active; the node service was not started"
-    systemctl restart sw-node.service ||
-        die "Guarded node startup failed; see journalctl -u sw-node.service, then retry node at the same port"
+    # The replacement runs as a background job so that a signal to this process (TERM, or INT and HUP from the terminal) is
+    # passed on to it: it then brings the previous node back before it ends. This process waits for it in any case.
+    _sn_stop=0
+    node_apply &
+    _sn_pid=$!
+    trap '_sn_stop=1; kill -TERM "$_sn_pid" 2>/dev/null' HUP INT TERM
+    while :; do
+        wait "$_sn_pid"; _sn_rc=$?
+        [ "$_sn_rc" -gt 128 ] && kill -0 "$_sn_pid" 2>/dev/null || break
+    done
+    trap - HUP INT TERM
+    [ "$_sn_stop" = 0 ] || die "Interrupted by a signal: the lines above say which node runs now"
+    [ "$_sn_rc" = 0 ] || exit 1
     kv "Container" "$(node_docker ps --filter "name=$NODE_CONTAINER" --format '{{.Names}}  {{.Image}}  {{.Status}}')"
 }
 
@@ -3386,6 +3732,9 @@ step_rename() {
     kv "Was" "$_from"
     kv "Now" "$_names"
 
+    _rn_ngx=$(files_sig "$R/etc/nginx/conf.d/default.conf" "$R/etc/nginx/conf.d/selfsni.conf")
+    _rn_hap=$(files_sig "$R/etc/haproxy/haproxy.cfg")
+    config_begin nginx && config_begin haproxy || die "Cannot write $PENDING_DIR"
     with_config_backup rename_write_config "$R/etc/nginx/conf.d/default.conf" \
         "$R/etc/nginx/conf.d/selfsni.conf" "$R/etc/haproxy/haproxy.cfg" ||
         die "The rename configuration was not applied"
@@ -3402,7 +3751,7 @@ step_rename() {
             note "/etc/hosts already has $_new"
         else
             backup_file "$R/etc/hosts"
-            cat "$_tmp" >"$R/etc/hosts"
+            replace_with "$_tmp" "$R/etc/hosts" || { rm -f "$_tmp"; die "Could not write /etc/hosts"; }
             ok "/etc/hosts: $_from -> $_new"
         fi
         rm -f "$_tmp"
@@ -3412,9 +3761,12 @@ step_rename() {
         ok "added to /etc/hosts: $NODE_IP $_new $_short"
     fi
 
-    q systemctl reload nginx || systemctl restart nginx || die "nginx did not reload its configuration"
-    q systemctl reload haproxy || systemctl restart haproxy || die "haproxy did not reload its configuration"
-    ok "nginx and HAProxy reloaded their configuration (connections were not cut)"
+    # Only a changed configuration is reloaded, and never by a restart, which would cut every connection of the node.
+    q service_apply nginx "$(sig_changed "$_rn_ngx" "$R/etc/nginx/conf.d/default.conf" "$R/etc/nginx/conf.d/selfsni.conf")" reload ||
+        die "nginx did not reload its configuration"
+    q service_apply haproxy "$(sig_changed "$_rn_hap" "$R/etc/haproxy/haproxy.cfg")" reload ||
+        die "haproxy did not reload its configuration"
+    ok "nginx and HAProxy run the configuration (a change is reloaded: connections are not cut)"
     NODE_DOMAIN=$_new
     save_conf
     kv "hostname" "$(hostname)"
@@ -3553,14 +3905,18 @@ step_full() {
     step_preflight || warn "The preflight checks found problems (see above)"
     _n=0; for _ph in $_phases; do _n=$((_n + 1)); done
     confirm "Start the installation ($_n steps)?" y || { warn "Cancelled"; return 0; }
-    # Package upgrades can restart Docker. Disarm an old node before the first package step.
-    quiesce_node
+    # Package upgrades can restart Docker: a node that Docker would restart by itself loses that policy first (it keeps running).
+    node_prepare_for_packages
     save_conf full
     _rf=$(mktemp) || die "mktemp failed"
     VERIFY_STAT=$(mktemp) || die "mktemp failed"
     _t_all=$(date +%s)
     STEP_TOTAL=$_n; STEP_N=0
+    # A signal ends the run after the step that is running has dealt with it (the node step brings a replaced node back).
+    _full_stop=0
+    trap '_full_stop=1' HUP INT TERM
     for _ph in $_phases; do
+        if [ "$_full_stop" = 1 ]; then warn "Interrupted by a signal: the remaining steps were not run"; break; fi
         STEP_N=$((STEP_N + 1))
         _t0=$(date +%s)
         (
@@ -3574,9 +3930,11 @@ step_full() {
         printf '%s|%s|%s\n' "$_ph" "$_rc" "$(($(date +%s) - _t0))" >>"$_rf"
         if [ "$_rc" -ne 0 ] && [ "$_ph" != verify ]; then break; fi
     done
+    trap - HUP INT TERM
     STEP_TOTAL=; STEP_N=0
     final_report "$_rf" "$(($(date +%s) - _t_all))"
     _frc=$?
+    [ "$_full_stop" = 0 ] || [ "$_frc" != 0 ] || _frc=1
     rm -f "$_rf" "$VERIFY_STAT"
     return "$_frc"
 }
@@ -3741,6 +4099,25 @@ menu() {
 # Tests source this file for its functions.
 [ "${SW_SOURCE_ONLY:-0}" = 1 ] && return 0
 
+# Who holds the installer lock. The lock is the kernel's (flock): it ends with the last process that holds the file open, so the
+# file itself is never stale and is never removed. The holder is a run of the installer, or a command that an interrupted run
+# started and that still runs (it inherited the lock); either ends by itself.
+lock_holders() {
+    if ! command -v fuser >/dev/null 2>&1; then
+        printf 'the lock %s is held by a live process (install psmisc for fuser to see which)' "$LOCK_FILE"
+        return 0
+    fi
+    _lh_list=
+    for _lh in $(fuser "$LOCK_FILE" 2>/dev/null); do
+        _lh=${_lh%%[!0-9]*}
+        [ -n "$_lh" ] && [ "$_lh" != "$$" ] || continue
+        _lh_name=$(cat "/proc/$_lh/comm" 2>/dev/null) || _lh_name=unknown
+        _lh_list="$_lh_list${_lh_list:+, }PID $_lh ($_lh_name)"
+    done
+    printf 'the lock %s is held by %s; when that is not an installer run, it is a command an interrupted run left: wait for it to end' \
+        "$LOCK_FILE" "${_lh_list:-a process that has just ended (try again)}"
+}
+
 main() {
     ACTION=
     SW_ENV_FILE=${SW_ENV_FILE:-}
@@ -3797,7 +4174,7 @@ main() {
     # One installer at a time: two runs would write the same files.
     if command -v flock >/dev/null 2>&1; then
         exec 9>"$LOCK_FILE" || die "Cannot open the lock file $LOCK_FILE"
-        flock -n 9 || die "Another run of the installer is in progress"
+        flock -n 9 || die "Another run of the installer is in progress: $(lock_holders)"
     fi
     if [ -r "$R/etc/os-release" ]; then
         case "${ID:-}" in ubuntu|debian) ;; *) warn "Written for Debian and Ubuntu, found: ${PRETTY_NAME:-unknown}" ;; esac

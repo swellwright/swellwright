@@ -54,8 +54,26 @@ assert_order_like() {
 
 # assert_mode_recorded MODE FILE: the installer asked for this mode (install -m MODE, or chmod MODE). Modes cannot be read back
 # on every file system the suite runs on, so the calls are what is checked.
+# assert_only_files DIR PATTERN...: every entry of DIR (hidden ones included) matches one of the shell patterns: no temporary,
+# staging or partial file was left.
+assert_only_files() {
+    _aof_dir=$1; shift
+    for _aof in "$_aof_dir"/* "$_aof_dir"/.*; do
+        [ -e "$_aof" ] || [ -L "$_aof" ] || continue
+        _aof_n=${_aof##*/}
+        case $_aof_n in .|..) continue ;; esac
+        _aof_ok=0
+        for _aof_p do
+            # shellcheck disable=SC2254
+            case $_aof_n in $_aof_p) _aof_ok=1 ;; esac
+        done
+        [ "$_aof_ok" = 1 ] || fail "an unexpected file was left in ${_aof_dir#"$R"}: $_aof_n"
+    done
+}
+# A file is written next to its name (.NAME.sw-new.XXXXXX) with its mode and renamed over it; either name counts.
 assert_mode_recorded() {
-    grep -qE -- "^(install -m $1 .* $2|chmod $1 $2)\$" "$STUB_LOG" || fail "no install -m / chmod $1 for $2"
+    _amr="($2|${2%/*}/\\.${2##*/}\\.sw-new\\.[A-Za-z0-9]+)"
+    grep -qE -- "^(install -m $1 .* $_amr|chmod $1 $_amr)\$" "$STUB_LOG" || fail "no install -m / chmod $1 for $2"
 }
 
 # assert_no_secret VALUE: the value appears in no output, no journal and no stub argument.
@@ -92,6 +110,8 @@ fail_on() { printf '%s\n' "$1" >>"$STATE/fail"; }
 
 make_stubs() {
     mkdir -p "$STATE/stubs"
+    # The real sleep, for a stub that has to wait for the test (the sleep stub only records).
+    command -v sleep >"$STATE/real_sleep"
     # Commands that only record.
     for _c in hostnamectl modprobe journalctl chown add-apt-repository rsync python3 sleep sync systemd-notify; do
         mkstub "$_c" <<'EOF'
@@ -99,6 +119,8 @@ exit 0
 EOF
     done
     mkstub flock <<'EOF'
+# installer_lock_busy: another process holds the lock of the installer.
+if [ "$*" = "-n 9" ] && [ -f "$STUB_STATE/installer_lock_busy" ]; then exit 1; fi
 if [ "$*" = "-u 8" ]; then
     if [ -f "$STUB_STATE/interrupt_before_confirmation" ]; then
         kill -KILL "$PPID"
@@ -117,7 +139,13 @@ EOF
 "$_real_chmod" "\$@" 2>/dev/null
 exit 0
 EOF
+    # install_breaks: the write stops half way (a full disk, a killed run): the target gets the first line only.
     mkstub install <<EOF
+if [ -f "\$STUB_STATE/install_breaks" ]; then
+    for _a in "\$@"; do _src=\$_dst; _dst=\$_a; done
+    head -n 1 "\$_src" >"\$_dst"
+    exit 1
+fi
 exec "$_real_install" "\$@"
 EOF
     # stat [-L] -c FORMAT FILE reports the mode written in FILE.mode when there is one (file systems that cannot hold a mode, and
@@ -229,6 +257,8 @@ deactivate() {
     fi
 }
 activate() { deactivate "$1"; echo "$1" >>"$_active"; }
+# The services whose start, restart and reload this stub only records as running.
+plain_unit() { case "$1" in nginx|haproxy|fail2ban|systemd-journald|systemd-timesyncd|sw-certs-reload.path) return 0 ;; esac; return 1; }
 node_stop() {
     _stop_rc=0
     if grep -qxF sw-node.service "$_active" 2>/dev/null &&
@@ -325,6 +355,10 @@ case "$1" in
             echo "$3" >>"$STUB_STATE/active_units"
         elif [ "$1" = start ] && [ "${2:-}" = sw-ssh-rollback.timer ]; then
             echo "$2" >>"$STUB_STATE/active_units"
+        elif [ "$1" = start ] && plain_unit "${2:-}"; then
+            activate "$2"
+        elif [ "${2:-}" = --now ] && plain_unit "${3:-}"; then
+            activate "$3"
         fi ;;
     restart)
         if [ "${2:-}" = sw-node-api-acl.service ] && [ -f "$_acl_helper" ]; then
@@ -332,7 +366,11 @@ case "$1" in
         elif [ "${2:-}" = sw-node.service ] ||
              { [ "${2:-}" = docker.service ] && [ -f "$STUB_STATE/node_enabled" ]; }; then
             node_stop && node_start || exit 1
+        elif plain_unit "${2:-}"; then
+            activate "$2"
         fi ;;
+    # A unit file written by the installer is loaded (see node_unit_stale above).
+    daemon-reload) rm -f "$STUB_STATE/node_unit_stale" ;;
 esac
 exit 0
 EOF
@@ -390,13 +428,15 @@ exit 0
 EOF
     mkstub docker <<'EOF'
 [ -z "${SECRET_KEY+x}${NEW_USER_PASSWORD+x}" ] || { echo 'secret parameter inherited by Docker' >&2; exit 1; }
-_id=abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234
+# The first container created has the ID below; every later one gets a new ID (container_id), as with Docker.
+_id=$(cat "$STUB_STATE/container_id" 2>/dev/null || echo abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234)
 [ "$1" != --host ] || shift 2
 inspect_node() {
     [ -f "$STUB_STATE/container" ] || return 1
     _port=$(sed -n 's/^NODE_PORT=//p' "$STUB_STATE/container_env" 2>/dev/null)
     _state=$(cat "$STUB_STATE/node_state" 2>/dev/null || echo running)
     case "$*" in
+        *config-hash*) printf '%s %s\n' "$(cat "$STUB_STATE/image_id" 2>/dev/null)" "$(cat "$STUB_STATE/config_hash" 2>/dev/null)" ;;
         *State.Status*) printf '%s\n' "$_state" ;;
         *Config.Image*) cat "$STUB_STATE/container" ;;
         *SNI_VERIFICATION*) if grep -qxF 'SNI_VERIFICATION=true' "$STUB_STATE/container_env"; then echo true; fi ;;
@@ -428,16 +468,45 @@ case "$1" in
                 if [ -f "$STUB_STATE/node_members" ]; then cat "$STUB_STATE/node_members"; fi ;;
             *) cat "$STUB_STATE/node_network" 2>/dev/null || echo 'bridge|local|false|false|{}|remnanode|default' ;;
         esac ;;
+    # The image store is "$STUB_STATE/images", one "REFERENCE ID" line per image. A pull adds the image; Compose's service hash
+    # is the checksum of the compose file without its comments. A container records the ID of its image and that hash, as Compose's label does.
+    image)
+        [ "$2" = inspect ] || exit 1
+        _l=$(grep -F "$5 " "$STUB_STATE/images" 2>/dev/null | head -n1)
+        [ -n "$_l" ] || { echo "No such image: $5" >&2; exit 1; }
+        printf '%s\n' "${_l#* }" ;;
+    # docker tag SOURCE_ID TARGET: the reference names that image now.
+    tag)
+        { grep -vF "$3 " "$STUB_STATE/images" 2>/dev/null; printf '%s %s\n' "$3" "$2"; } >"$STUB_STATE/images.new"
+        mv -f "$STUB_STATE/images.new" "$STUB_STATE/images" ;;
+    pull)
+        grep -qF "$2 " "$STUB_STATE/images" 2>/dev/null ||
+            printf '%s sha256:%s\n' "$2" "$(printf '%s' "$2" | tr -c 'A-Za-z0-9' '_')" >>"$STUB_STATE/images" ;;
     compose)
         case "$*" in
             'compose version') echo "Docker Compose version v2.40.0" ;;
-            *' pull remnanode')
-                for _staging in "$STUB_R"/run/.sw-write.*; do [ ! -e "$_staging" ] || exit 1; done ;;
-            *' create --no-build remnanode')
-                sed -n 's/^    image: //p' "$3" >"$STUB_STATE/container"
+            *' config --hash remnanode')
+                [ -f "$3" ] || exit 1
+                for _staging in "$STUB_R"/run/.sw-write.*; do [ ! -e "$_staging" ] || exit 1; done
+                printf 'remnanode %s\n' "$(grep -v '^#' "$3" | cksum | cut -d' ' -f1)" ;;
+            *' create --pull never --no-build remnanode')
+                _img=$(sed -n 's/^    image: //p' "$3")
+                _l=$(grep -F "$_img " "$STUB_STATE/images" 2>/dev/null | head -n1)
+                [ -n "$_l" ] || { echo "the image $_img is not here and the registry is not reachable" >&2; exit 1; }
+                # hold_create: the create waits (create_reached) until the test creates release_create.
+                if [ -f "$STUB_STATE/hold_create" ]; then
+                    rm -f "$STUB_STATE/hold_create"; : >"$STUB_STATE/create_reached"; _w=0
+                    while [ ! -f "$STUB_STATE/release_create" ] && [ "$_w" -lt 600 ]; do "$(cat "$STUB_STATE/real_sleep")" 0.1; _w=$((_w + 1)); done
+                fi
+                _n=$(($(cat "$STUB_STATE/create_count" 2>/dev/null || echo 0) + 1)); echo "$_n" >"$STUB_STATE/create_count"
+                [ "$_n" = 1 ] || printf 'abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234%08d\n' "$_n" >"$STUB_STATE/container_id"
+                printf '%s\n' "$_img" >"$STUB_STATE/container"
                 sed -n 's/^      - \(NODE_PORT=.*\|SNI_VERIFICATION=.*\)$/\1/p' "$3" >"$STUB_STATE/container_env"
+                printf '%s\n' "${_l#* }" >"$STUB_STATE/image_id"
+                grep -v '^#' "$3" | cksum | cut -d' ' -f1 >"$STUB_STATE/config_hash"
+                sed -n 's/^    restart: "*\([a-z-]*\)"*$/\1/p' "$3" >"$STUB_STATE/restart_policy"
+                [ -s "$STUB_STATE/restart_policy" ] || echo no >"$STUB_STATE/restart_policy"
                 echo created >"$STUB_STATE/node_state"
-                echo no >"$STUB_STATE/restart_policy"
                 ;;
         esac ;;
     ps)
@@ -455,8 +524,19 @@ case "$1" in
         case "$2" in
             inspect) [ "$5" = "$_id" ] && inspect_node "$@" || exit 1 ;;
             stop|start|wait)
-                [ "$3" = "$_id" ] || exit 1
-                case "$2" in stop) echo exited >"$STUB_STATE/node_state" ;; start) echo running >"$STUB_STATE/node_state" ;; esac ;;
+                [ "$3" = "$_id" ] && [ -f "$STUB_STATE/container" ] || exit 1
+                case "$2" in
+                    stop) echo exited >"$STUB_STATE/node_state" ;;
+                    # crash_image: a container of this image (its reference or its ID) exits right after its start.
+                    start) if grep -qxF -e "$(cat "$STUB_STATE/container")" -e "$(cat "$STUB_STATE/image_id" 2>/dev/null || echo none)" "$STUB_STATE/crash_image" 2>/dev/null; then
+                               echo exited >"$STUB_STATE/node_state"
+                           else echo running >"$STUB_STATE/node_state"; fi ;;
+                esac ;;
+            rm)
+                [ "$3" = "$_id" ] && [ -f "$STUB_STATE/container" ] || exit 1
+                [ "$(cat "$STUB_STATE/node_state" 2>/dev/null || echo running)" != running ] || exit 1
+                rm -f "$STUB_STATE/container" "$STUB_STATE/container_env" "$STUB_STATE/node_state" "$STUB_STATE/restart_policy" \
+                    "$STUB_STATE/image_id" "$STUB_STATE/config_hash" ;;
             *) exit 1 ;;
         esac ;;
 esac
@@ -571,11 +651,18 @@ done <"$STUB_STATE/processes"
 exit 1
 EOF
     # fuser (psmisc): the lock files are busy while "$STUB_STATE/locked" exists. Not installed unless a test says `have fuser`.
+    # lock_holders: the PIDs fuser names for the lock of the installer.
     mkstub fuser <<'EOF'
+case "$1" in *swellwright-node-installer.lock) cat "$STUB_STATE/lock_holders" 2>/dev/null; exit 0 ;; esac
 [ -f "$STUB_STATE/locked" ]
 EOF
+    # dpkg_audit: what dpkg --audit reports (an interrupted run); dpkg --configure -a finishes it unless dpkg_unfixable exists.
     mkstub dpkg <<'EOF'
-[ "${1:-}" = --print-architecture ] && echo amd64
+case "$*" in
+    --print-architecture) echo amd64 ;;
+    --audit) cat "$STUB_STATE/dpkg_audit" 2>/dev/null ;;
+    *'--configure -a') [ -f "$STUB_STATE/dpkg_unfixable" ] || rm -f "$STUB_STATE/dpkg_audit" ;;
+esac
 exit 0
 EOF
     mkstub ip <<'EOF'

@@ -942,14 +942,16 @@ t_full_installation_runs_every_step_in_order() {
     # The order matters: the firewall before Docker, the API restriction after Docker, nginx before HAProxy, the node last.
     _c="$R/opt/remnanode/docker-compose.yml"
     assert_order "hostnamectl set-hostname node1.example.com" "ufw --force enable"
-    assert_order "ufw --force enable" "systemctl restart fail2ban"
-    assert_order "systemctl restart fail2ban" "systemctl enable --now docker"
+    # A fresh server: every service is started, none restarted.
+    assert_order "ufw --force enable" "systemctl start fail2ban"
+    assert_order "systemctl start fail2ban" "systemctl enable --now docker"
     assert_order "systemctl enable --now docker" "systemctl start sw-node-api-acl.service"
     assert_order "systemctl start sw-node-api-acl.service" "useradd -r -m -s /bin/bash certsync"
-    assert_order "useradd -r -m -s /bin/bash certsync" "systemctl restart nginx"
-    assert_order "systemctl restart nginx" "systemctl restart haproxy"
-    assert_order "systemctl restart haproxy" "systemctl restart sw-node.service"
-    assert_order_like '^systemctl restart sw-node\.service$' '^docker .* container start '
+    assert_order "useradd -r -m -s /bin/bash certsync" "systemctl start nginx"
+    assert_order "systemctl start nginx" "systemctl start haproxy"
+    assert_order "systemctl start haproxy" "systemctl start sw-node.service"
+    assert_order_like '^systemctl start sw-node\.service$' '^docker .* container start '
+    assert_not_called_like '^systemctl restart (fail2ban|nginx|haproxy|sw-node\.service)$'
     assert_order_like '^docker .* container start ' '^docker .* inspect -f \{\{\.State.Status\}\} remnanode$'
     # The report and the checklist.
     assert_out "Node installation: result"
@@ -963,6 +965,9 @@ t_full_installation_runs_every_step_in_order() {
     assert_contains "$_c" "SECRET_KEY=\"$SECRET\""
 }
 
+# An older node that Docker restarts by itself (restart policy always) would come back after a Docker upgrade before its ACL:
+# it loses that policy before the first package step, and keeps running (it used to be stopped, and stayed down when a later
+# step failed; found on a real server).
 t_full_disarms_the_old_node_before_package_upgrades() {
     node_acl_ready
     printf 'remnawave/node:3.4.6\n' >"$STATE/container"
@@ -972,10 +977,10 @@ t_full_disarms_the_old_node_before_package_upgrades() {
     : >"$STUB_LOG"
     run_inst full $NODE_ARGS PANEL_ALLOW_IP=192.0.2.21
     assert_rc 1
-    assert_order_like '^docker .* update --restart=no ' '^docker .* container stop '
-    assert_order_like '^docker .* container stop ' '^apt-get .*update'
+    assert_order_like '^docker .* update --restart=no ' '^apt-get .*update'
     assert_line "$STATE/restart_policy" no
-    assert_line "$STATE/node_state" exited
+    assert_not_called_like '^docker .* container (stop|rm) '
+    assert_no_file "$STATE/node_state"
     assert_not_called_like '^docker .* (up|start) '
     assert_not_called_like '^systemctl (restart|stop) (docker|ssh)'
     assert_line "$R/etc/swellwright-node-installer.conf" "PANEL_ALLOW_IP='192.0.2.20'"
@@ -984,7 +989,7 @@ t_full_disarms_the_old_node_before_package_upgrades() {
 
 t_full_preserves_panel_ufw_rules_before_reaching_apiacl() {
     node_acl_ready
-    fail_on 'systemctl restart fail2ban'
+    fail_on 'systemctl start fail2ban'
     : >"$STUB_LOG"
     run_inst full $NODE_ARGS PANEL_ALLOW_IP=192.0.2.21
     assert_rc 1
@@ -1063,7 +1068,7 @@ t_full_stops_at_the_first_failed_step() {
     run_inst full $NODE_ARGS
     assert_rc 1
     assert_out "The installation stopped at an error"
-    assert_called_like '^systemctl restart haproxy$'
+    assert_called_like '^systemctl start haproxy$'
     # verify is the last step and was never reached.
     assert_not_called_like '^docker .* inspect -f \{\{\.State.Status\}\} remnanode$'
     assert_no_secret "$SECRET"
