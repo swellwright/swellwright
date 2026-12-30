@@ -1,0 +1,865 @@
+# Tests of uninstall --plan and uninstall --apply: the record made before the installation changes anything, and the way back
+# to the server as it was before it (D5).
+
+# un_env: the fake system models what uninstall compares: units that are enabled, disabled and loaded, UFW rules, the kernel
+# settings, the installed packages, the host key and the machine ID.
+un_env() {
+    : >"$STATE/units_stateful"; : >"$STATE/ufw_stateful"
+    printf 'cubic\n' >"$STATE/sysctl.net.ipv4.tcp_congestion_control"
+    printf 'fq_codel\n' >"$STATE/sysctl.net.core.default_qdisc"
+    printf 'base-files\nopenssh-server\n' >"$STATE/packages"
+    have dpkg-query
+    printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHOSTKEYHOSTKEYHOSTKEYHOSTKEYHOSTKEYHOSTK root@node1\n' >"$R/etc/ssh/ssh_host_ed25519_key.pub"
+    printf '0123456789abcdef0123456789abcdef\n' >"$R/etc/machine-id"
+    printf '%s' "$SSHD_DEFAULT" >"$R/etc/ssh/sshd_config"
+}
+
+# un_snapshot NAME: what uninstall must give back, compared by un_same: the files of the fake root (content and mode), the
+# units that run, Docker, the UFW rules and state, DOCKER-USER, the kernel settings, the accounts, the node container and network.
+un_snapshot() {
+    {
+        # /proc: what the docker stub gives a running container. The journal and the installer state are compared apart.
+        ( cd "$R" && find . -path ./var/log -prune -o -path ./run -prune -o -path ./proc -prune -o -path ./var/lib/swellwright-node-installer -prune -o \
+            \( -type f -o -type l -o -type d \) -print | LC_ALL=C sort | while IFS= read -r _f; do
+                if [ -f "$_f" ] && [ ! -L "$_f" ]; then printf '%s %s\n' "$_f" "$(cksum <"$_f")"; else printf '%s\n' "$_f"; fi
+            done )
+        echo "== active"; sed 's/\.service$//' "$STATE/active_units" 2>/dev/null | LC_ALL=C sort -u
+        echo "== node enabled"; [ ! -f "$STATE/node_enabled" ] || echo yes
+        echo "== docker"; [ -f "$STATE/docker_inactive" ] || [ ! -x "$BIN/docker" ] || echo "docker active"
+        echo "== ufw"; if [ -f "$STATE/ufw_status" ]; then head -n 1 "$STATE/ufw_status"; else echo "Status: inactive"; fi
+        LC_ALL=C sort "$STATE/ufw_added" 2>/dev/null
+        echo "== DOCKER-USER"; cat "$STATE/iptables_rules"
+        echo "== sysctl"; cat "$STATE"/sysctl.* 2>/dev/null
+        echo "== users"; LC_ALL=C sort "$STATE/users"; echo "== sudo"; LC_ALL=C sort "$STATE/sudo_members"
+        echo "== container"; cat "$STATE/container" 2>/dev/null; [ ! -f "$STATE/network_exists" ] || echo network
+    } >"$T/snap.$1"
+    # The units that are loaded, and whether they start at boot.
+    for _u in docker.service docker.socket containerd.service nginx.service haproxy.service fail2ban.service ufw.service sw-node.service \
+        sw-node-api-acl.service sw-certs-reload.path sw-certs-reload.service; do
+        [ "$(env -i PATH="$SUT_PATH" systemctl show -p LoadState --value "$_u")" = loaded ] || continue
+        printf '%s %s\n' "$_u" "$(env -i PATH="$SUT_PATH" systemctl is-enabled "$_u")"
+    done >"$T/snap.$1.units"
+}
+# un_same A B: the snapshots are equal; a unit that was not loaded in A (its package came with the installation and stays) must
+# not start at boot in B.
+un_same() {
+    diff "$T/snap.$1" "$T/snap.$2" >"$T/snap.diff" || { cat "$T/snap.diff" >&2; fail "the server is not as before (snapshot $1 against $2)"; }
+    while read -r _u _e; do
+        _b=$(awk -v u="$_u" '$1 == u { print $2 }' "$T/snap.$1.units")
+        if [ -n "$_b" ]; then [ "$_b" = "$_e" ] || fail "$_u: $_e, before: $_b"
+        # ufw.service of a ufw package that came with the installation stays as the package set it: with UFW off (ENABLED=no)
+        # it changes nothing at boot (a declared exception).
+        elif [ "$_u" != ufw.service ]; then [ "$_e" != enabled ] || fail "$_u starts at boot, and was not there before"; fi
+    done <"$T/snap.$2.units"
+}
+
+# run_un ARGUMENT...: the installer with these arguments and no terminal; UN_CONN: its SSH_CONNECTION (none when empty).
+run_un() {
+    env -i PATH="$SUT_PATH" ${SYSTEMROOT:+"SYSTEMROOT=$SYSTEMROOT"} HOME="$T" TMPDIR="$T/tmp" SW_TEST_ROOT="$R" SW_NONINTERACTIVE=1 NO_COLOR=1 TERM=dumb \
+        ${UN_CONN:+"SSH_CONNECTION=$UN_CONN"} "$SHELL_UNDER_TEST" "$INSTALLER" "$@" >"$T/out" 2>"$T/err" </dev/null
+    RC=$?
+}
+# un_login [IP PORT]: sshd accepted a new login of root with the password from another computer (its journal), and the next
+# run_un runs in that session.
+un_login() {
+    printf 'Accepted password for root from %s port %s ssh2\n' "${1:-198.51.100.7}" "${2:-50022}" >>"$STATE/journal_sshd"
+    UN_CONN="${1:-198.51.100.7} ${2:-50022} 192.0.2.10 22"
+}
+# un_start_docker: the operator starts a Docker that an uninstall left installed and stopped (nothing when it runs or is not
+# installed).
+un_start_docker() {
+    [ -f "$STATE/docker_inactive" ] || return 0
+    env -i PATH="$SUT_PATH" systemctl start docker.service >/dev/null 2>&1
+}
+# un_fire_rollback: the rollback timer fires.
+un_fire_rollback() {
+    env -i PATH="$SUT_PATH" "$SHELL_UNDER_TEST" "$R/var/lib/swellwright-ssh-rollback/rollback.sh" automatic >/dev/null 2>&1
+}
+
+# un_full: a full installation of a fresh server (recorded).
+un_full() {
+    run_inst full $NODE_ARGS CERTSYNC_PUBKEY="$KEY1"
+    assert_rc 0
+    assert_file "$SWS/undo/meta"
+}
+# un_mutations: the stub calls that change something.
+un_mutations() {
+    grep -E '^(systemctl (start|stop|restart|reload|enable|disable|daemon-reload)|ufw (allow|delete|disable|--force)|docker .*(update|stop|rm|create)|iptables-restore|userdel|gpasswd|useradd|adduser|sysctl -q -w|hostnamectl|chpasswd)' "$STUB_LOG"
+}
+
+# ---------------------------------------------------------------- the whole way back
+
+# D5: after a full installation, uninstall --apply gives back the server as it was (files, units, UFW, DOCKER-USER, kernel
+# settings, accounts, the node), the node first, its ACL only after it; a second run does nothing.
+t_uninstall_after_a_full_installation_restores_the_server() {
+    un_env
+    un_snapshot before
+    un_full
+    ! grep -rqF -- "$SECRET" "$SWS/undo" || fail "the record holds the node secret"
+    # Docker would restart the node by itself.
+    printf 'always\n' >"$STATE/restart_policy"
+    run_un uninstall --plan
+    assert_rc 0
+    assert_out "would put the server back"
+    assert_no_secret "$SECRET"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 0
+    assert_out "The server is as it was before the installation"
+    assert_no_secret "$SECRET"
+    # Every way the node could start again ends before its container goes, and the ACL only after that.
+    assert_order_like '^systemctl disable sw-node\.service$' '^docker .* update --restart=no '
+    assert_order_like '^docker .* update --restart=no ' '^docker .* container rm '
+    assert_order_like '^docker .* container rm ' '^iptables-restore '
+    assert_order_like '^docker .* container rm ' '^systemctl stop sw-node-api-acl\.service$'
+    assert_not_called_like '^docker .* (image rm|rmi|system prune|compose down)'
+    assert_not_called_like '^journalctl --vacuum'
+    un_snapshot after
+    un_same before after
+    assert_no_file "$SWS/undo"
+    assert_file "$SWS/receipt"
+    assert_not_contains "$SWS/receipt" "$SECRET"
+    # Done means done: the next run changes nothing, not even the journal.
+    : >"$STUB_LOG"
+    cp "$R/var/log/swellwright-node-installer.log" "$T/journal.before"
+    run_un uninstall --apply --non-interactive
+    cmp -s "$R/var/log/swellwright-node-installer.log" "$T/journal.before" || fail "a second uninstall wrote the journal"
+    assert_rc 0
+    assert_out "removed already"
+    [ -z "$(un_mutations)" ] || fail "a second uninstall changed something: $(un_mutations)"
+}
+
+# --plan reads only: no journal, no lock, no record, no stub call that changes anything, the same files.
+t_uninstall_plan_changes_nothing() {
+    un_env
+    run_inst system
+    assert_rc 0
+    un_snapshot installed
+    _log=$(cksum <"$R/var/log/swellwright-node-installer.log")
+    _rec=$(cd "$SWS" && find . -type f | LC_ALL=C sort | while read -r _f; do cksum <"$_f"; done)
+    : >"$STUB_LOG"
+    run_un uninstall --plan
+    assert_rc 0
+    assert_out "Uninstall plan (nothing is changed)"
+    assert_out "remove /etc/sysctl.d/99-sw-net.conf"
+    assert_out "net.ipv4.tcp_congestion_control back to cubic"
+    [ -z "$(un_mutations)" ] || fail "--plan changed something: $(un_mutations)"
+    assert_not_called_like '^(flock|sync)'
+    [ "$(cksum <"$R/var/log/swellwright-node-installer.log")" = "$_log" ] || fail "--plan wrote the journal"
+    [ "$(cd "$SWS" && find . -type f | LC_ALL=C sort | while read -r _f; do cksum <"$_f"; done)" = "$_rec" ] || fail "--plan changed the installer state"
+    un_snapshot planned
+    un_same installed planned
+    # The options that do not belong to it.
+    run_un uninstall --plan --access-confirmed
+    assert_rc 1
+    run_un uninstall
+    assert_rc 1
+    assert_out "needs --plan"
+    run_un system --apply
+    assert_rc 1
+}
+
+# ---------------------------------------------------------------- what is not the installer's
+
+# An older installer (1.1.0, 1.2.0) left no record: --plan says so, --apply refuses, and nothing is changed or recorded later.
+t_uninstall_of_a_legacy_installation_is_refused_without_changes() {
+    un_env
+    printf "NODE_DOMAIN='node1.example.com'\n" >"$R/etc/swellwright-node-installer.conf"
+    mkdir -p "$R/etc/sysctl.d"; printf 'net.ipv4.tcp_congestion_control = bbr\n' >"$R/etc/sysctl.d/99-sw-net.conf"
+    un_snapshot before
+    run_un uninstall --plan
+    assert_rc 1
+    assert_out "A version of the installer before 1.3.0"
+    assert_out "/etc/swellwright-node-installer.conf"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 1
+    assert_out "nothing was changed"
+    [ -z "$(un_mutations)" ] || fail "uninstall of a legacy installation changed something: $(un_mutations)"
+    un_snapshot after
+    un_same before after
+    # A later run of the installer does not make a record of what it cannot call "before".
+    run_inst system
+    assert_rc 0
+    assert_out "left no record"
+    assert_no_file "$SWS/undo/meta"
+}
+
+# Something else changed a file after the installer wrote it: the next run of the step refuses to overwrite it, and uninstall
+# keeps it (partial, named) while it gives back everything else; the record stays for the next run.
+t_uninstall_keeps_a_foreign_change_and_says_partial() {
+    un_env
+    un_snapshot before
+    run_inst system
+    assert_rc 0
+    printf 'net.ipv4.tcp_congestion_control = cubic # local\n' >"$R/etc/sysctl.d/99-sw-net.conf"
+    run_inst system
+    assert_rc 1
+    assert_out "changed by something else after this installation had written it"
+    assert_contains "$R/etc/sysctl.d/99-sw-net.conf" "# local"
+    run_un uninstall --plan
+    assert_rc 0
+    assert_out "stays: /etc/sysctl.d/99-sw-net.conf"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_out "Uninstall is partial"
+    assert_contains "$R/etc/sysctl.d/99-sw-net.conf" "# local"
+    assert_no_file "$R/etc/systemd/journald.conf.d/99-sw.conf"
+    assert_file "$SWS/undo/meta"
+    # Once the change is gone, the same command finishes.
+    rm -f "$R/etc/sysctl.d/99-sw-net.conf"
+    run_un uninstall --apply --non-interactive
+    assert_rc 0
+    un_snapshot after
+    un_same before after
+}
+
+# A container named like the node that the installation did not create (another label, another ID) is not touched, and while
+# it publishes the node API port, the ACL stays.
+t_uninstall_does_not_touch_a_foreign_node_container() {
+    un_env
+    un_full
+    printf 'abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234ffffffff\n' >"$STATE/container_id"
+    printf 'another-installation\n' >"$STATE/container_label"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_out "is not the one the installation created: not touched"
+    assert_out "publishes the port"
+    assert_not_called_like '^docker .* container (stop|rm) '
+    assert_not_called_like '^docker .* update '
+    assert_not_called_like '^iptables-restore'
+    assert_file "$STATE/container"
+    assert_contains "$STATE/iptables_rules" "--ctorigdstport 62050"
+    # S1: the second run keeps the ACL as well (its port comes from the record, not from the saved parameters), and so does every
+    # file it needs after a reboot.
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_out "publishes the port"
+    assert_not_called_like '^iptables-restore'
+    for _f in /usr/local/sbin/sw-node-api-acl.sh /etc/sw-node-api-allow.conf /etc/systemd/system/sw-node-api-acl.service \
+        /etc/swellwright-node-installer.conf; do
+        assert_file "$R$_f"
+    done
+    # A reboot: the rules are gone from the kernel, and the unit of the ACL puts them back.
+    grep -vF -- '--ctorigdstport 62050' "$STATE/iptables_rules" >"$T/rules"; cp "$T/rules" "$STATE/iptables_rules"
+    env -i PATH="$SUT_PATH" ${SYSTEMROOT:+"SYSTEMROOT=$SYSTEMROOT"} TMPDIR="$T/tmp" "$SHELL_UNDER_TEST" \
+        "$R/usr/local/sbin/sw-node-api-acl.sh" reconcile >"$T/out" 2>"$T/err" || { cat "$T/err" >&2; fail "the ACL did not come back after a reboot"; }
+    assert_contains "$STATE/iptables_rules" "--ctorigdstport 62050 --ctdir ORIGINAL -j DROP"
+    # A listing that fails is no proof that nothing publishes the port.
+    : >"$STATE/docker_ps_fails"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_out "the containers that publish it cannot be listed"
+    assert_not_called_like '^iptables-restore'
+    assert_file "$R/usr/local/sbin/sw-node-api-acl.sh"
+}
+
+# A record made on another server (another machine ID) or before other host keys is refused before anything changes.
+t_uninstall_refuses_a_record_of_another_server() {
+    un_env
+    run_inst system
+    assert_rc 0
+    printf 'fedcba9876543210fedcba9876543210\n' >"$R/etc/machine-id"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 1
+    assert_out "another server"
+    [ -z "$(un_mutations)" ] || fail "a refused uninstall changed something: $(un_mutations)"
+    printf '0123456789abcdef0123456789abcdef\n' >"$R/etc/machine-id"
+    printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOTHERKEYOTHERKEYOTHERKEYOTHERKEYOTHERKEYOT root@x\n' >"$R/etc/ssh/ssh_host_ed25519_key.pub"
+    run_un uninstall --apply --non-interactive
+    assert_rc 1
+    assert_out "host keys"
+    [ -z "$(un_mutations)" ] || fail "a refused uninstall changed something: $(un_mutations)"
+    assert_file "$R/etc/sysctl.d/99-sw-net.conf"
+}
+
+# ---------------------------------------------------------------- interruptions, a full disk, a stopped Docker
+
+# A full disk while the record is made: the run stops before its first change; the next run makes the record again.
+t_uninstall_record_on_a_full_disk_stops_before_any_change() {
+    un_env
+    un_snapshot before
+    fail_on 'sync'
+    run_inst system
+    assert_rc 1
+    assert_out "Could not"
+    assert_no_file "$R/etc/sysctl.d/99-sw-net.conf"
+    assert_no_file "$SWS/undo/meta"
+    assert_not_called_like '^sysctl -q -w|^systemctl (start|restart)'
+    : >"$STATE/fail"
+    run_inst system
+    assert_rc 0
+    assert_file "$SWS/undo/meta"
+    run_un uninstall --apply --non-interactive
+    assert_rc 0
+    un_snapshot after
+    un_same before after
+}
+
+# A run killed at a line of the record (the line is on disk, its change has not happened; everything before it has): uninstall
+# gives back the server, and an interrupted run that is run again completes and can be undone as well.
+t_uninstall_after_a_killed_installation_restores_the_server() {
+    un_env
+    for _budget in 40 75; do
+        # After an uninstall Docker is installed and stopped: the operator starts it before installing again (README), and that is
+        # the server before the next installation.
+        un_start_docker
+        un_snapshot "before$_budget"
+        printf '%s\n' "$_budget" >"$STATE/sync_budget"; : >"$STATE/sync_budget_kill"
+        run_inst full $NODE_ARGS CERTSYNC_PUBKEY="$KEY1"
+        [ "$RC" -ge 128 ] || { cat "$T/err" >&2; fail "the run was not killed at sync $_budget (exit code $RC)"; }
+        rm -f "$STATE/sync_budget" "$STATE/sync_budget_kill"
+        assert_file "$SWS/undo/meta"
+        run_un uninstall --apply --non-interactive
+        [ "$RC" = 0 ] || { cat "$T/out" "$T/err" >&2; fail "uninstall after a run killed at sync $_budget: exit code $RC"; }
+        un_snapshot "after$_budget"
+        un_same "before$_budget" "after$_budget"
+    done
+    un_start_docker
+    un_snapshot before60
+    printf '60\n' >"$STATE/sync_budget"; : >"$STATE/sync_budget_kill"
+    run_inst full $NODE_ARGS CERTSYNC_PUBKEY="$KEY1"
+    [ "$RC" -ge 128 ] || { cat "$T/err" >&2; fail "the run was not killed at sync 60 (exit code $RC)"; }
+    rm -f "$STATE/sync_budget" "$STATE/sync_budget_kill"
+    un_full
+    run_un uninstall --apply --non-interactive
+    assert_rc 0
+    un_snapshot again
+    un_same before60 again
+}
+
+# Docker is stopped: the node can no longer start (its unit goes first), but its container cannot be checked, so uninstall stops
+# with the ACL in place; meanwhile no installing step runs; once Docker runs, the same command goes on and finishes.
+t_uninstall_with_docker_stopped_stops_before_the_acl_and_resumes() {
+    un_env
+    un_snapshot before
+    un_full
+    : >"$STATE/docker_inactive"
+    run_un uninstall --plan
+    assert_rc 1
+    assert_out "docker.service is not active"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 1
+    assert_out "docker.service is not active"
+    assert_called 'systemctl disable sw-node.service'
+    assert_no_file "$R/etc/systemd/system/sw-node.service"
+    assert_not_called_like '^iptables-restore'
+    assert_contains "$STATE/iptables_rules" "--ctorigdstport 62050"
+    assert_file "$SWS/undo/uninstalling"
+    run_inst system
+    assert_rc 1
+    assert_out "being removed"
+    rm -f "$STATE/docker_inactive"
+    run_un uninstall --apply --non-interactive
+    assert_rc 0
+    un_snapshot after
+    un_same before after
+}
+
+# ---------------------------------------------------------------- the access
+
+# The ssh step closed root login: uninstall puts the SSH configuration back under the rollback timer and waits for a new login
+# of root with the password from another computer, read from the journal of sshd; a flag alone or the old session is not
+# enough. The administrator the installation did not create stays.
+t_uninstall_of_the_ssh_step_waits_for_a_new_login() {
+    un_env
+    add_admin admin
+    un_snapshot before
+    run_ssh_confirmed root NEW_USER=admin NEW_USER_PUBKEY="$KEY1"
+    assert_rc 0
+    assert_file "$R/etc/ssh/sshd_config.d/00-sw-hardening.conf"
+    run_un uninstall --plan
+    assert_rc 0
+    assert_out "rollback timer"
+    run_un uninstall --apply --non-interactive
+    assert_rc 3
+    assert_out "a new login has to show it"
+    assert_no_file "$R/etc/ssh/sshd_config.d/00-sw-hardening.conf"
+    assert_file "$R/etc/systemd/system/sw-ssh-rollback.timer"
+    assert_file "$SWS/undo/meta"
+    # The flag without a login, or a login of the session that is not this one, shows nothing: the timer stays.
+    run_un uninstall --apply --access-confirmed
+    assert_rc 3
+    assert_out "does not run in an SSH session"
+    UN_CONN="198.51.100.7 50022 192.0.2.10 22"
+    run_un uninstall --apply --access-confirmed
+    assert_rc 3
+    assert_out "shows no such login"
+    printf 'Accepted password for root from 127.0.0.1 port 50022 ssh2\nAccepted publickey for root from 198.51.100.7 port 50022 ssh2\n' >>"$STATE/journal_sshd"
+    UN_CONN="127.0.0.1 50022 127.0.0.1 22"
+    run_un uninstall --apply --access-confirmed
+    assert_rc 3
+    UN_CONN="198.51.100.7 50022 192.0.2.10 22"
+    run_un uninstall --apply --access-confirmed
+    assert_rc 3
+    assert_file "$R/etc/systemd/system/sw-ssh-rollback.timer"
+    un_login
+    run_un uninstall --apply --access-confirmed
+    assert_rc 0
+    assert_out "The new login is shown"
+    UN_CONN=
+    assert_no_file "$R/etc/systemd/system/sw-ssh-rollback.timer"
+    un_snapshot after
+    un_same before after
+}
+
+# No new login in time: the timer brings the access of before the uninstall back; uninstall --apply then changes it again, and
+# finishes once a new login shows it.
+t_uninstall_without_a_new_login_gets_the_access_back() {
+    un_env
+    add_admin admin
+    un_snapshot before
+    run_ssh_confirmed root NEW_USER=admin NEW_USER_PUBKEY="$KEY1"
+    assert_rc 0
+    run_un uninstall --apply --non-interactive
+    assert_rc 3
+    assert_no_file "$R/etc/ssh/sshd_config.d/00-sw-hardening.conf"
+    # The timer fires.
+    un_fire_rollback
+    assert_line "$R/etc/ssh/sshd_config.d/00-sw-hardening.conf" "PermitRootLogin no"
+    run_un uninstall --apply --non-interactive
+    assert_rc 3
+    assert_out "brought the access of before the uninstall back"
+    assert_no_file "$R/etc/ssh/sshd_config.d/00-sw-hardening.conf"
+    un_login
+    run_un uninstall --apply --access-confirmed
+    assert_rc 0
+    UN_CONN=
+    un_snapshot after
+    un_same before after
+}
+
+# An account the installation created goes (its keys after the access is shown), and its password was set by the installer
+# only because it created it; an existing account without a password does not get one.
+t_uninstall_removes_the_administrator_it_created() {
+    un_env
+    add_admin admin
+    un_snapshot before
+    run_ssh_confirmed all NEW_USER=admin2 NEW_USER_PUBKEY="$KEY1" NEW_USER_PASSWORD=SENTINELadminPASSWORD9
+    assert_rc 0
+    grep -qx admin2 "$STATE/users" || fail "admin2 was not created"
+    ! grep -rqF SENTINELadminPASSWORD9 "$SWS/undo" || fail "the record holds the password"
+    run_un uninstall --apply --non-interactive
+    assert_rc 3
+    assert_file "$R/home/admin2/.ssh/authorized_keys"
+    un_login
+    run_un uninstall --apply --access-confirmed
+    assert_rc 0
+    UN_CONN=
+    assert_called 'userdel admin2'
+    assert_not_called 'userdel admin'
+    assert_no_secret SENTINELadminPASSWORD9
+    un_snapshot after
+    un_same before after
+}
+
+# One SSH file the installation wrote was changed by something else: the access stays whole (no other SSH file goes back, no
+# rollback timer, no restart of sshd), the result is partial, and the keys of the administrator stay with it.
+t_uninstall_keeps_the_whole_access_when_one_ssh_file_is_foreign() {
+    un_env
+    add_admin admin
+    run_ssh_confirmed root NEW_USER=admin NEW_USER_PUBKEY="$KEY1" SSH_DISABLE_PASSWORD=yes
+    assert_rc 0
+    assert_file "$R/etc/ssh/sshd_config.d/01-sw-keys-only.conf"
+    printf 'PermitRootLogin no # local\n' >"$R/etc/ssh/sshd_config.d/00-sw-hardening.conf"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_out "the access (SSH and UFW) stays as it is"
+    assert_contains "$R/etc/ssh/sshd_config.d/00-sw-hardening.conf" "# local"
+    assert_file "$R/etc/ssh/sshd_config.d/01-sw-keys-only.conf"
+    assert_no_file "$R/etc/systemd/system/sw-ssh-rollback.timer"
+    assert_not_called_like '^systemctl (restart|reload) (ssh|sshd)'
+    assert_file "$SWS/undo/meta"
+}
+
+# S2: UFW the installation switched on goes off before its rules go, and no rule goes while it is not shown to be off (the
+# rules for SSH would close new logins). A rule somebody added after UFW was switched on keeps UFW on.
+t_uninstall_deletes_no_ufw_rule_until_ufw_is_off() {
+    un_env
+    un_full
+    fail_on 'ufw disable'
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_out "UFW off (it was off before the installation): failed"
+    assert_not_called_like '^ufw delete'
+    assert_line "$STATE/ufw_added" "ufw allow 22/tcp"
+    : >"$STATE/fail"
+    printf 'ufw allow 8080/tcp\n' >>"$STATE/ufw_added"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_out "UFW stays on (the installation switched it on): it keeps closed what came after it: rule ufw allow 8080/tcp"
+    assert_not_called 'ufw disable'
+    assert_not_called_like '^ufw delete'
+    # Once that rule is gone, UFW goes off, then its rules; not while ufw status fails (an error is no proof that it is off).
+    grep -vxF 'ufw allow 8080/tcp' "$STATE/ufw_added" >"$T/ufw"; cp "$T/ufw" "$STATE/ufw_added"
+    : >"$STATE/ufw_status_fails"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_out "ufw status cannot be read, so it is not shown to be off"
+    assert_not_called_like '^ufw (delete|disable)'
+    rm -f "$STATE/ufw_status_fails"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 0
+    assert_order_like '^ufw disable$' '^ufw delete allow 22/tcp$'
+}
+
+# S3: when the access stays (one SSH file the installation wrote was changed by something else), the keys and the sudo
+# membership the installation gave an account that was there before stay too: they may be the only administrative login.
+t_uninstall_keeps_the_key_and_sudo_of_an_existing_account_when_the_access_stays() {
+    un_env
+    add_admin admin
+    echo admin2 >>"$STATE/users"; echo admin2 >>"$STATE/haspw"
+    mkdir -p "$R/home/admin2"; chmod 755 "$R/home/admin2"
+    run_ssh_confirmed all NEW_USER=admin2 NEW_USER_PUBKEY="$KEY2"
+    assert_rc 0
+    grep -qx admin2 "$STATE/sudo_members" || fail "admin2 was not added to sudo"
+    assert_contains "$R/home/admin2/.ssh/authorized_keys" "$KEY2"
+    printf 'PermitRootLogin no # local\n' >"$R/etc/ssh/sshd_config.d/00-sw-hardening.conf"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_out "the access (SSH and UFW) stays as it is"
+    grep -qx admin2 "$STATE/sudo_members" || fail "admin2 lost sudo although the access stays"
+    assert_contains "$R/home/admin2/.ssh/authorized_keys" "$KEY2"
+    assert_not_called_like '^(gpasswd|userdel)'
+}
+
+# S4: the mode and owner of a directory that was there (~/.ssh of an account that was there) go back only on that directory: one
+# that was replaced meanwhile (or a link) is not changed, by root, through its path.
+t_uninstall_changes_back_only_the_directory_it_changed() {
+    mkdir "$T/modes"; chmod 700 "$T/modes"
+    [ "$(stat -c %a "$T/modes")" = 700 ] || skip "this file system does not keep the mode of a directory"
+    un_env
+    echo admin2 >>"$STATE/users"; echo admin2 >>"$STATE/haspw"
+    mkdir -p "$R/home/admin2/.ssh"; chmod 755 "$R/home/admin2" "$R/home/admin2/.ssh"
+    run_inst ssh SSH_PHASE=user NEW_USER=admin2 NEW_USER_PUBKEY="$KEY2"
+    assert_rc 0
+    [ "$(stat -c %a "$R/home/admin2/.ssh")" = 700 ] || fail "the installer did not change the mode of ~/.ssh"
+    mv "$R/home/admin2/.ssh" "$T/old-ssh"; mkdir "$R/home/admin2/.ssh"; chmod 700 "$R/home/admin2/.ssh"
+    cp "$T/old-ssh/authorized_keys" "$R/home/admin2/.ssh/"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_out "/home/admin2/.ssh: not the directory whose mode and owner the installation changed"
+    [ "$(stat -c %a "$R/home/admin2/.ssh")" = 700 ] || fail "uninstall changed the mode of a directory it did not change"
+    assert_not_called_like "^chown .*/home/admin2/\\.ssh"
+}
+
+# S5: the state of a service before the installation is no proof that the installation set it up: nginx installed later for
+# something else, after an installation that only ran system, is not stopped or disabled.
+t_uninstall_leaves_a_service_the_installation_did_not_set_up() {
+    un_env
+    run_inst system
+    assert_rc 0
+    have nginx
+    printf 'nginx\n' >>"$STATE/active_units"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 0
+    assert_out "nginx.service: the installation did not set it up"
+    assert_not_called_like '^systemctl (stop|disable) nginx'
+    grep -qx nginx "$STATE/active_units" || fail "uninstall stopped nginx"
+}
+
+# S6: full and ssh, then uninstall: the first run removes the node and the Docker it brought and waits for a new login; the run
+# that confirms it does not need Docker again (the record says the node is gone) and finishes, without a start of Docker.
+t_uninstall_after_full_and_ssh_finishes_with_the_new_login() {
+    un_env
+    add_admin admin
+    un_snapshot before
+    un_full
+    run_ssh_confirmed root NEW_USER=admin NEW_USER_PUBKEY="$KEY1"
+    assert_rc 0
+    run_un uninstall --apply --non-interactive
+    assert_rc 3
+    assert_file "$STATE/docker_inactive"
+    un_login
+    : >"$STUB_LOG"
+    run_un uninstall --apply --access-confirmed
+    [ "$RC" = 0 ] || { cat "$T/out" "$T/err" >&2; fail "the confirming run: exit code $RC"; }
+    UN_CONN=
+    assert_out "were removed by an earlier run of this uninstall"
+    assert_not_called 'systemctl start docker.service'
+    un_snapshot after
+    un_same before after
+}
+
+# S7: an apt source of a private mirror with credentials in its address is neither replaced nor copied (record, backup): the
+# step stops before anything changes.
+t_docker_refuses_an_apt_source_with_credentials_before_any_change() {
+    un_env
+    mkdir -p "$R/etc/apt/sources.list.d"
+    # The address is put together, so that no line of this file reads as an e-mail address.
+    printf 'deb https://%s@%s/docker noble stable\n' mirroruser:SENTINELmirrorPW7 mirror.example.com >"$R/etc/apt/sources.list.d/docker.list"
+    cp "$R/etc/apt/sources.list.d/docker.list" "$T/list-before"
+    : >"$STUB_LOG"
+    run_inst docker
+    assert_rc 1
+    cmp -s "$T/list-before" "$R/etc/apt/sources.list.d/docker.list" || fail "the source with credentials was changed"
+    ! grep -rqF SENTINELmirrorPW7 "$SWS" || fail "the installer state holds the credential"
+    for _b in "$R"/etc/apt/sources.list.d/docker.list.bak.*; do [ ! -e "$_b" ] || fail "a backup of the source was made: $_b"; done
+    assert_no_file "$R/etc/apt/keyrings/docker.asc"
+    assert_not_called_like '^apt-get (install|update)'
+    assert_contains "$R/var/log/swellwright-node-installer.log" "holds an address with credentials"
+}
+
+# F4: ufw allow would replace a limit (or deny, reject) rule for the same traffic, which uninstall could not give back: the step
+# stops before it.
+t_firewall_refuses_to_replace_a_limit_rule() {
+    un_env
+    have ufw
+    printf 'Added user rules (see ufw status for running firewall):\nufw limit 22/tcp\n' >"$STATE/ufw_added"
+    : >"$STUB_LOG"
+    run_inst firewall PANEL_ALLOW_IP=192.0.2.20
+    assert_rc 1
+    assert_out "which ufw allow would replace"
+    assert_not_called 'ufw allow 22/tcp'
+    assert_not_called_like '^ufw --force enable'
+    assert_line "$STATE/ufw_added" "ufw limit 22/tcp"
+    # Rules that cannot be read show no such thing either.
+    : >"$STATE/ufw_added"; : >"$STATE/ufw_show_fails"
+    : >"$STUB_LOG"
+    run_inst firewall PANEL_ALLOW_IP=192.0.2.20
+    assert_rc 1
+    assert_out "Cannot read the rules of UFW (ufw show added)"
+    assert_not_called_like '^ufw (allow|--force)'
+}
+
+# F5: the files of a service that ran before go back and the service must take them; when that fails (or the run is killed
+# between the two), the next run restarts it although no file changes any more, and only then says the server is as before.
+t_uninstall_restarts_a_service_on_the_rerun_after_its_files_went_back() {
+    un_env
+    have fail2ban-client
+    printf 'fail2ban\n' >>"$STATE/active_units"
+    run_inst fail2ban PANEL_ALLOW_IP=192.0.2.20
+    assert_rc 0
+    assert_file "$R/etc/fail2ban/jail.d/sw-sshd.local"
+    fail_on 'systemctl restart fail2ban.service'
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_no_file "$R/etc/fail2ban/jail.d/sw-sshd.local"
+    : >"$STATE/fail"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 0
+    assert_called 'systemctl restart fail2ban.service'
+}
+
+# F6: the host name step leaves the pretty host name untouched (set-hostname without a selection changes it); --plan names the journal archives that
+# the size limit of the system step may have removed (a declared loss).
+t_hostname_keeps_the_pretty_name_and_plan_names_the_journal_loss() {
+    un_env
+    printf 'Edge node in Frankfurt\n' >"$STATE/pretty_hostname"
+    run_inst hostname NODE_DOMAIN=node1.example.com NODE_IP=192.0.2.10
+    assert_rc 0
+    assert_line "$STATE/pretty_hostname" "Edge node in Frankfurt"
+    run_inst system
+    assert_rc 0
+    run_un uninstall --plan
+    assert_rc 0
+    assert_out "journal archives that journald removed under the size limit of the installation"
+}
+
+# F8: /opt/certs that was there with a certificate pair in it, before this installation first set it up, is not given to the
+# receiver. A rerun after deliveries, and an installation of an earlier version (no record), go on as before.
+t_certsync_refuses_a_certificate_directory_of_somebody_else() {
+    un_env
+    mkdir -p "$R/opt/certs"; printf 'CERT\n' >"$R/opt/certs/fullchain.pem"; printf 'KEY\n' >"$R/opt/certs/privkey.pem"
+    : >"$STUB_LOG"
+    run_inst certsync NODE_DOMAIN=node1.example.com CERTSYNC_PUBKEY="$KEY1"
+    assert_rc 1
+    assert_out "/opt/certs was there before this installation and holds files"
+    assert_not_called_like '^chown certsync'
+    assert_not_called_like '^useradd'
+    # A rerun of this installation after a delivery goes on.
+    rm -rf "$R/opt/certs"
+    run_inst certsync NODE_DOMAIN=node1.example.com CERTSYNC_PUBKEY="$KEY1"
+    assert_rc 0
+    printf 'CERT\n' >"$R/opt/certs/fullchain.pem"; printf 'KEY\n' >"$R/opt/certs/privkey.pem"
+    run_inst certsync NODE_DOMAIN=node1.example.com CERTSYNC_PUBKEY="$KEY1"
+    assert_rc 0
+}
+# F8, the other side: a server an earlier version set up, whose receiver already gets its deliveries there, upgrades in place.
+t_certsync_rerun_of_an_earlier_installation_keeps_working() {
+    un_env
+    legacy_server
+    run_inst certsync NODE_DOMAIN=node1.example.com CERTSYNC_PUBKEY="$KEY1"
+    assert_rc 0
+    printf 'CERT\n' >"$R/opt/certs/fullchain.pem"; printf 'KEY\n' >"$R/opt/certs/privkey.pem"
+    run_inst certsync NODE_DOMAIN=node1.example.com CERTSYNC_PUBKEY="$KEY1"
+    assert_rc 0
+    assert_no_file "$SWS/undo/meta"
+}
+
+# F9: a run killed between an effect and its line. The receiver account without the line of its user ID is the installation's
+# only by the mark of this installation in its comment (a rerun goes on, uninstall removes it). The node network without a
+# container is named, not touched, and the result is not "as before" (a name or a Compose label is no identity). An apt
+# command that was interrupted before it changed anything leaves no "partial"; one that changed something is named.
+t_uninstall_after_a_kill_between_an_effect_and_its_line() {
+    un_env
+    run_inst certsync NODE_DOMAIN=node1.example.com CERTSYNC_PUBKEY="$KEY1"
+    assert_rc 0
+    grep -q '^uid certsync ' "$SWS/undo/log" || fail "the user ID of the receiver is not recorded"
+    grep -v '^uid certsync ' "$SWS/undo/log" >"$T/log"; cp "$T/log" "$SWS/undo/log"
+    run_inst certsync NODE_DOMAIN=node1.example.com CERTSYNC_PUBKEY="$KEY1"
+    assert_rc 0
+    grep -q '^uid certsync ' "$SWS/undo/log" || fail "the rerun did not record the user ID of the marked account"
+    grep -v '^uid certsync ' "$SWS/undo/log" >"$T/log"; cp "$T/log" "$SWS/undo/log"
+    have docker
+    printf 'create remnanode .\nnetcreate remnanode_default .\n' >>"$SWS/undo/log"
+    : >"$STATE/network_exists"
+    mkdir -p "$R/etc/apt/sources.list.d"
+    [ -z "$(ls -A "$R/etc/apt/sources.list.d")" ] || fail "the fixture has apt sources already"
+    printf 'p *vbernat*haproxy*\nd - /etc/apt/sources.list.d\n' >"$SWS/undo/data/w.killed"
+    printf 'watch ppa w.killed .\n' >>"$SWS/undo/log"
+    run_un uninstall --plan
+    assert_out "an interrupted run of the installation may have created it"
+    assert_not_out "was interrupted"
+    printf 'deb http://ppa.invalid/ noble main\n' >"$R/etc/apt/sources.list.d/vbernat-haproxy.list"
+    run_un uninstall --plan
+    assert_out "an apt command of the installation (ppa) was interrupted"
+    rm -f "$R/etc/apt/sources.list.d/vbernat-haproxy.list"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_called 'userdel certsync'
+    assert_not_called_like 'network rm'
+    assert_file "$STATE/network_exists"
+    rm -f "$STATE/network_exists"
+    run_un uninstall --apply --non-interactive
+    assert_rc 0
+}
+# F9, the other side: an account of the same name without the mark (somebody made it after the run was killed) is not taken.
+t_uninstall_does_not_take_an_unmarked_account_after_a_kill() {
+    un_env
+    run_inst certsync NODE_DOMAIN=node1.example.com CERTSYNC_PUBKEY="$KEY1"
+    assert_rc 0
+    grep -v '^uid certsync ' "$SWS/undo/log" >"$T/log"; cp "$T/log" "$SWS/undo/log"
+    : >"$STATE/gecos_certsync"
+    run_inst certsync NODE_DOMAIN=node1.example.com CERTSYNC_PUBKEY="$KEY1"
+    assert_rc 1
+    assert_out "cannot be shown to be the one this installation created"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_not_called_like '^userdel'
+    assert_out "not shown to be the one the installation created"
+}
+
+# F10: on a server without a record and without a receipt (never installed, or an installation whose traces are not known)
+# uninstall cannot show that the server is as before: exit code 1, and nothing is written (no journal, no state, no lock).
+t_uninstall_without_a_record_or_a_receipt_fails_and_writes_nothing() {
+    un_env
+    un_snapshot before
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 1
+    assert_out "No record of an installation by this installer"
+    assert_no_file "$R/var/log/swellwright-node-installer.log"
+    assert_no_file "$SWS"
+    assert_no_file "$R/run/swellwright-node-installer.lock"
+    [ -z "$(un_mutations)" ] || fail "uninstall changed something: $(un_mutations)"
+    run_un uninstall --plan
+    assert_rc 1
+    un_snapshot after
+    un_same before after
+}
+# S5, the other side: a step that stopped before it changed its service (HAProxy in use with a configuration of somebody else)
+# leaves that service somebody else's: uninstall neither stops, disables nor reloads it.
+t_uninstall_leaves_a_service_whose_step_stopped_before_any_change() {
+    un_env
+    have haproxy
+    printf 'haproxy\n' >>"$STATE/active_units"
+    mkdir -p "$R/etc/haproxy"; printf 'global\n# somebody else\n' >"$R/etc/haproxy/haproxy.cfg"
+    run_inst haproxy NODE_DOMAIN=node1.example.com NODE_IP=192.0.2.10 HAPROXY_SOURCE=distro
+    assert_rc 1
+    assert_out "the installer does not replace it"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 0
+    assert_out "haproxy.service: the installation did not set it up"
+    assert_not_called_like '^systemctl (stop|disable|restart|reload) haproxy'
+    assert_line "$R/etc/haproxy/haproxy.cfg" "# somebody else"
+}
+# S5: Docker that the installation set up does not stop while it has a container that is not the installer's, nor while its
+# containers cannot be listed; once neither holds, it goes back to not running.
+t_uninstall_keeps_docker_running_with_a_container_of_somebody_else() {
+    un_env
+    run_inst docker
+    assert_rc 0
+    printf 'feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface\n' >"$STATE/foreign_containers"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_out "it has containers that are not the installer's"
+    assert_not_called_like '^systemctl (stop|disable) docker'
+    rm -f "$STATE/foreign_containers"; : >"$STATE/docker_ps_all_fails"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_out "its containers cannot be listed"
+    assert_not_called_like '^systemctl (stop|disable) docker'
+    rm -f "$STATE/docker_ps_all_fails"
+    run_un uninstall --apply --non-interactive
+    assert_rc 0
+    assert_called_like '^systemctl (stop|disable) docker'
+}
+# S1: a container of somebody else whose host port is the node API port (inside it listens on another one) keeps the ACL: the
+# publish= filter of Docker matches the port inside a container and would not have found it. Once it is gone, the ACL goes.
+t_uninstall_keeps_the_acl_while_another_container_publishes_its_host_port() {
+    un_env
+    un_full
+    _fc=feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface
+    printf '%s\n' "$_fc" >"$STATE/foreign_containers"
+    printf '8080/tcp|0.0.0.0|62050\n' >"$STATE/bindings_$_fc"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_out "a container that is not the installer's publishes the port"
+    assert_not_called_like '^iptables-restore'
+    assert_contains "$STATE/iptables_rules" "--ctorigdstport 62050"
+    rm -f "$STATE/foreign_containers"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 0
+    assert_called_like '^iptables-restore'
+    assert_not_contains "$STATE/iptables_rules" "--ctorigdstport 62050"
+}
+# Compatibility with the release before: the exact bytes of 1.2.0 (from the history of the repository, checked against
+# releases.json) set up a server; 1.3.0 then runs over it in place (full again after a delivery of the certificate, then the
+# certsync step alone), starts no record there, and uninstall refuses it without a change.
+t_upgrade_in_place_from_the_released_1_2_0() {
+    command -v git >/dev/null 2>&1 || skip "git is not installed"
+    _old=$T/install-1.2.0.sh
+    git -C "$REPO" show 8fb1f8b90d7a6940af09ff0688c4f8fb95578e75:artifacts/node-installer/install.sh >"$_old" 2>/dev/null ||
+        skip "the history of the repository is not there (a shallow clone)"
+    _want=$(sed -n '/"1\.2\.0"/,/}/s/.*"sha256": "\([0-9a-f]*\)".*/\1/p' "$REPO/artifacts/node-installer/releases.json")
+    [ -n "$_want" ] && [ "$(sha256sum "$_old" | cut -d' ' -f1)" = "$_want" ] || fail "the bytes of 1.2.0 are not the released ones"
+    un_env
+    _new=$INSTALLER
+    INSTALLER=$_old
+    run_inst full $NODE_ARGS CERTSYNC_PUBKEY="$KEY1"
+    [ "$RC" = 0 ] || { tail -n 20 "$T/out" "$T/err" >&2; fail "1.2.0 full: exit code $RC"; }
+    INSTALLER=$_new
+    printf 'CERT\n' >"$R/opt/certs/fullchain.pem"; printf 'KEY\n' >"$R/opt/certs/privkey.pem"
+    run_inst full $NODE_ARGS CERTSYNC_PUBKEY="$KEY1"
+    [ "$RC" = 0 ] || { tail -n 20 "$T/out" "$T/err" >&2; fail "1.3.0 full over 1.2.0: exit code $RC"; }
+    assert_out "An older version of the installer worked on this server"
+    assert_no_file "$SWS/undo/meta"
+    run_inst certsync NODE_DOMAIN=node1.example.com CERTSYNC_PUBKEY="$KEY1"
+    assert_rc 0
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 1
+    assert_out "before 1.3.0 worked on this server"
+    [ -z "$(un_mutations)" ] || fail "uninstall changed something: $(un_mutations)"
+}

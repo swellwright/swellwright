@@ -114,12 +114,72 @@ make_stubs() {
     mkdir -p "$STATE/stubs"
     # The real sleep, for a stub that has to wait for the test (the sleep stub only records).
     command -v sleep >"$STATE/real_sleep"
+    # The real timeout (coreutils), which bounds the node service the systemctl stub runs in the foreground (node_start).
+    command -v timeout >"$STATE/real_timeout" 2>/dev/null || :
     # Commands that only record.
-    for _c in hostnamectl modprobe journalctl chown add-apt-repository rsync python3 sleep sync systemd-notify; do
+    for _c in modprobe chown add-apt-repository rsync python3 sleep systemd-notify; do
         mkstub "$_c" <<'EOF'
 exit 0
 EOF
     done
+    # hostnamectl: the pretty name is "$STUB_STATE/pretty_hostname". As hostnamectl(1) says, set-hostname NAME without a selection
+    # changes all three names (the pretty one too); with --static and/or --transient only those change.
+    mkstub hostnamectl <<'EOF'
+case "$*" in
+    --pretty) cat "$STUB_STATE/pretty_hostname" 2>/dev/null; exit 0 ;;
+    "set-hostname --pretty "*) printf '%s\n' "$3" >"$STUB_STATE/pretty_hostname" ;;
+    "set-hostname --"*) ;;
+    "set-hostname "*) printf '%s\n' "$2" >"$STUB_STATE/pretty_hostname" ;;
+esac
+exit 0
+EOF
+    # sync: sync_budget, when it is there, is how many more syncs succeed (then each fails: a full disk, or the moment a run is
+    # killed). With sync_budget_kill the run is killed instead of seeing the failure (kill -9 of the shell that called it).
+    mkstub sync <<'EOF'
+if [ -f "$STUB_STATE/sync_budget" ]; then
+    _b=$(cat "$STUB_STATE/sync_budget")
+    if [ "$_b" -le 0 ]; then
+        if [ -f "$STUB_STATE/sync_budget_kill" ]; then
+            rm -f "$STUB_STATE/sync_budget" "$STUB_STATE/sync_budget_kill"
+            # The installer and every subshell of it between here and its top (their command line names install.sh).
+            _p=$PPID; _k=
+            while [ -n "$_p" ] && [ "$_p" -gt 1 ] && tr '\0' ' ' <"/proc/$_p/cmdline" 2>/dev/null | grep -q 'install\.sh'; do
+                _k="$_k $_p"
+                if [ -r "/proc/$_p/ppid" ]; then _p=$(cat "/proc/$_p/ppid"); else _p=$(sed 's/^.*) //' "/proc/$_p/stat" | cut -d' ' -f2); fi
+            done
+            # shellcheck disable=SC2086
+            [ -z "$_k" ] || kill -KILL $_k
+            exit 1
+        fi
+        exit 1
+    fi
+    echo $((_b - 1)) >"$STUB_STATE/sync_budget"
+fi
+exit 0
+EOF
+    # journalctl ... SYSLOG_IDENTIFIER=sshd: the messages of sshd are journal_sshd (the time filter is not modelled).
+    mkstub journalctl <<'EOF'
+case " $* " in *' SYSLOG_IDENTIFIER=sshd '*) cat "$STUB_STATE/journal_sshd" 2>/dev/null ;; esac
+exit 0
+EOF
+    # userdel NAME: the account goes. gpasswd -d NAME GROUP: it leaves the group (sudo: sudo_members).
+    mkstub userdel <<'EOF'
+for _a in "$@"; do _u=$_a; done
+grep -vx "$_u" "$STUB_STATE/users" >"$STUB_STATE/users.new"; mv "$STUB_STATE/users.new" "$STUB_STATE/users"
+# Like userdel, which takes the account out of every group of /etc/group as well.
+grep -vx "$_u" "$STUB_STATE/sudo_members" >"$STUB_STATE/sudo.new"; mv "$STUB_STATE/sudo.new" "$STUB_STATE/sudo_members"
+exit 0
+EOF
+    mkstub gpasswd <<'EOF'
+[ "$1" = -d ] || exit 1
+if [ "$3" = sudo ]; then grep -vx "$2" "$STUB_STATE/sudo_members" >"$STUB_STATE/sudo.new"; mv "$STUB_STATE/sudo.new" "$STUB_STATE/sudo_members"; fi
+exit 0
+EOF
+    # dpkg-query: the installed packages are the lines of "$STUB_STATE/packages".
+    mkstub dpkg-query <<'EOF'
+[ -f "$STUB_STATE/packages" ] && sed 's/^/ii  /' "$STUB_STATE/packages"
+exit 0
+EOF
     mkstub flock <<'EOF'
 # installer_lock_busy: another process holds the lock of the installer.
 if [ "$*" = "-n 9" ] && [ -f "$STUB_STATE/installer_lock_busy" ]; then exit 1; fi
@@ -205,7 +265,8 @@ _pw_line() {
     _u=1000; [ -f "$STUB_STATE/uid_$1" ] && _u=$(cat "$STUB_STATE/uid_$1")
     _g=$_u; [ -f "$STUB_STATE/gid_$1" ] && _g=$(cat "$STUB_STATE/gid_$1")
     _s=$STUB_R/bin/bash; [ -f "$STUB_STATE/shell_$1" ] && _s=$(cat "$STUB_STATE/shell_$1")
-    printf '%s:x:%s:%s::%s/home/%s:%s\n' "$1" "$_u" "$_g" "$STUB_R" "$1" "$_s"
+    _c=; [ -f "$STUB_STATE/gecos_$1" ] && _c=$(cat "$STUB_STATE/gecos_$1")
+    printf '%s:x:%s:%s:%s:%s/home/%s:%s\n' "$1" "$_u" "$_g" "$_c" "$STUB_R" "$1" "$_s"
 }
 case "$1" in
     passwd)
@@ -225,9 +286,11 @@ case "$1" in
     *) exit 2 ;;
 esac
 EOF
+    # useradd/adduser: the comment (-c, --gecos) of the account is gecos_NAME.
     mkstub useradd <<'EOF'
-for _a in "$@"; do _u=$_a; done
+_c=; _n=; for _a in "$@"; do [ "$_n" != 1 ] || _c=$_a; _n=; [ "$_a" != -c ] || _n=1; _u=$_a; done
 echo "$_u" >>"$STUB_STATE/users"
+printf '%s' "$_c" >"$STUB_STATE/gecos_$_u"
 mkdir -p "$STUB_R/home/$_u"
 chmod 755 "$STUB_R/home/$_u"
 exit 0
@@ -239,8 +302,9 @@ shift 3
 exec "$@"
 EOF
     mkstub adduser <<'EOF'
-for _a in "$@"; do _u=$_a; done
+_c=; _n=; for _a in "$@"; do [ "$_n" != 1 ] || _c=$_a; _n=; [ "$_a" != --gecos ] || _n=1; _u=$_a; done
 echo "$_u" >>"$STUB_STATE/users"
+printf '%s' "$_c" >"$STUB_STATE/gecos_$_u"
 mkdir -p "$STUB_R/home/$_u"
 chmod 755 "$STUB_R/home/$_u"
 exit 0
@@ -303,7 +367,22 @@ node_start() {
         acl_start || :
     fi
     mkdir -p "$STUB_R/run/sw-node"
-    "$STUB_SHELL" "$_node_helper" start "$STUB_R" || return 1
+    # The helper is the main process of the unit: under systemd it waits in `docker container wait` for as long as the node
+    # runs, and systemctl start returns at its READY (or after TimeoutStartSec). Here it runs in the foreground and the docker
+    # stub's wait returns at once, so the helper ends right after its start. Its `wait` for that background client was seen to
+    # block for good under load in Git Bash (the shell is not woken although the client has exited; not reproduced on Linux),
+    # which held the installer and the whole suite: the helper gets 120 s, and a stall is a failure that says so.
+    _ns_to=$(cat "$STUB_STATE/real_timeout" 2>/dev/null)
+    if [ -n "$_ns_to" ]; then
+        "$_ns_to" -k 5 120 "$STUB_SHELL" "$_node_helper" start "$STUB_R"; _ns_rc=$?
+        if [ "$_ns_rc" = 124 ] || [ "$_ns_rc" = 137 ]; then
+            echo "harness: sw-node-lifecycle.sh start did not return within 120 s and was stopped" | tee -a "$STUB_STATE/stalls" >&2
+            return 1
+        fi
+        [ "$_ns_rc" = 0 ] || return 1
+    else
+        "$STUB_SHELL" "$_node_helper" start "$STUB_R" || return 1
+    fi
     activate sw-node.service
 }
 case "$1" in
@@ -312,6 +391,8 @@ case "$1" in
         if [ "$2" = docker.service ] && [ ! -f "$STUB_STATE/docker_inactive" ]; then echo active; exit 0; fi
         if [ "$2" = docker.service ]; then echo inactive; exit 3; fi
         if grep -qx "$2" "$STUB_STATE/active_units" 2>/dev/null; then echo active; exit 0; fi
+        # units_stateful: NAME.service is the unit NAME.
+        if [ -f "$STUB_STATE/units_stateful" ] && grep -qx "${2%.service}" "$STUB_STATE/active_units" 2>/dev/null; then echo active; exit 0; fi
         case "$2" in ssh|sshd) [ -f "$STUB_STATE/ssh_down" ] || { echo active; exit 0; } ;; esac
         echo inactive; exit 3 ;;
     show)
@@ -322,6 +403,15 @@ case "$1" in
                 else echo '{ path=/usr/bin/dockerd ; argv[]=/usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock ; ignore_errors=no }'; fi ;;
             'show -p LoadState --value docker.service')
                 if [ -x "$STUB_BIN/docker" ]; then echo loaded; else echo not-found; fi ;;
+            # A unit is loaded when its package is installed (its command is in BIN), its unit file is in /etc/systemd/system,
+            # or loaded_UNIT says so (its content is the state).
+            'show -p LoadState --value '*)
+                _u=$5; _c=
+                case $_u in docker.socket|containerd.service) _c=docker ;; nginx.service) _c=nginx ;; haproxy.service) _c=haproxy ;;
+                    fail2ban.service) _c=fail2ban-client ;; ufw.service) _c=ufw ;; systemd-*) _c=systemd ;; esac
+                if [ -f "$STUB_STATE/loaded_$_u" ]; then cat "$STUB_STATE/loaded_$_u"
+                elif [ "$_c" = systemd ] || { [ -n "$_c" ] && [ -x "$STUB_BIN/$_c" ]; } || [ -f "$STUB_R/etc/systemd/system/$_u" ]; then echo loaded
+                else echo not-found; fi ;;
             # node_active_state: what the guard is doing when it is not active (activating: the pause of RestartSec).
             'show -p ActiveState --value sw-node.service')
                 if grep -qxF sw-node.service "$_active" 2>/dev/null; then echo active
@@ -347,8 +437,17 @@ case "$1" in
         esac ;;
     is-enabled)
         if [ "$2" = sw-node.service ] && [ ! -f "$STUB_STATE/node_enabled" ]; then echo disabled; exit 1; fi
+        # units_stateful: enable and disable are remembered (disabled_units), and a unit that is not loaded has no state.
+        if [ -f "$STUB_STATE/units_stateful" ]; then
+            [ "$("$0" show -p LoadState --value "$2")" = loaded ] || exit 1
+            if grep -qxF "$2" "$STUB_STATE/disabled_units" 2>/dev/null; then echo disabled; exit 1; fi
+        fi
         echo enabled; exit 0 ;;
     disable)
+        if [ -f "$STUB_STATE/units_stateful" ]; then
+            [ "${2:-}" != sw-node.service ] || rm -f "$STUB_STATE/node_enabled"
+            for _u in "$@"; do case $_u in disable|--now) ;; *) grep -qxF "$_u" "$STUB_STATE/disabled_units" 2>/dev/null || echo "$_u" >>"$STUB_STATE/disabled_units" ;; esac; done
+        fi
         if [ "${2:-}" = sw-ssh-rollback.timer ] && [ -f "$STUB_STATE/interrupt_disable" ]; then
             rm -f "$STUB_STATE/interrupt_disable"
             kill -KILL "$PPID"
@@ -359,6 +458,7 @@ case "$1" in
             if [ -f "$STUB_STATE/node_enabled" ]; then node_stop || exit 1; fi
             if grep -qxF 'PartOf=docker.service' "$_acl_unit" 2>/dev/null; then deactivate sw-node-api-acl.service; fi
             deactivate docker.service
+            [ ! -f "$STUB_STATE/units_stateful" ] || : >"$STUB_STATE/docker_inactive"
             exit 0
         fi
         if [ "${2:-}" = sw-node.service ]; then node_stop; exit $?; fi
@@ -370,8 +470,15 @@ case "$1" in
         if [ -f "$STUB_STATE/active_units" ]; then
             grep -vx "$2" "$STUB_STATE/active_units" >"$STUB_STATE/active_units.new"
             mv "$STUB_STATE/active_units.new" "$STUB_STATE/active_units"
+            if [ -f "$STUB_STATE/units_stateful" ]; then
+                grep -vx "${2%.service}" "$STUB_STATE/active_units" >"$STUB_STATE/active_units.new"
+                mv "$STUB_STATE/active_units.new" "$STUB_STATE/active_units"
+            fi
         fi ;;
     enable|start)
+        if [ "$1" = enable ] && [ -f "$STUB_STATE/units_stateful" ] && [ -f "$STUB_STATE/disabled_units" ]; then
+            for _u in "$@"; do grep -vxF "$_u" "$STUB_STATE/disabled_units" >"$STUB_STATE/disabled_units.new"; mv "$STUB_STATE/disabled_units.new" "$STUB_STATE/disabled_units"; done
+        fi
         if [ "$*" = "enable sw-node.service" ]; then
             : >"$STUB_STATE/node_enabled"
         elif [ "$*" = "enable sw-node-api-acl.service" ]; then
@@ -418,9 +525,19 @@ esac
 exit 0
 EOF
     mkstub ufw <<'EOF'
+# ufw_stateful: allow and delete allow change the rules that "ufw show added" lists, disable switches UFW off.
+if [ -f "$STUB_STATE/ufw_stateful" ]; then
+    case "$1" in
+        allow) shift; grep -qxF "ufw allow $*" "$STUB_STATE/ufw_added" 2>/dev/null || echo "ufw allow $*" >>"$STUB_STATE/ufw_added"; exit 0 ;;
+        delete) shift 2; grep -vxF "ufw allow $*" "$STUB_STATE/ufw_added" >"$STUB_STATE/ufw_added.new" 2>/dev/null; mv "$STUB_STATE/ufw_added.new" "$STUB_STATE/ufw_added"; exit 0 ;;
+        disable) echo "Status: inactive" >"$STUB_STATE/ufw_status"; exit 0 ;;
+    esac
+fi
 case "$1" in
-    status) if [ -f "$STUB_STATE/ufw_status" ]; then cat "$STUB_STATE/ufw_status"; else echo "Status: inactive"; fi ;;
-    show) if [ -f "$STUB_STATE/ufw_added" ]; then cat "$STUB_STATE/ufw_added"; fi ;;
+    # ufw_status_fails: ufw status fails (says nothing).
+    status) [ ! -f "$STUB_STATE/ufw_status_fails" ] || exit 1; if [ -f "$STUB_STATE/ufw_status" ]; then cat "$STUB_STATE/ufw_status"; else echo "Status: inactive"; fi ;;
+    # ufw_show_fails: ufw show added fails.
+    show) [ ! -f "$STUB_STATE/ufw_show_fails" ] || exit 1; if [ -f "$STUB_STATE/ufw_added" ]; then cat "$STUB_STATE/ufw_added"; fi ;;
     --force) [ "${2:-}" = enable ] && printf 'Status: active\n\nTo   Action   From\n62050/tcp   ALLOW   192.0.2.20\n' >"$STUB_STATE/ufw_status" ;;
 esac
 exit 0
@@ -479,6 +596,9 @@ inspect_node() {
     _port=$(sed -n 's/^NODE_PORT=//p' "$STUB_STATE/container_env" 2>/dev/null)
     _state=$(cat "$STUB_STATE/node_state" 2>/dev/null || echo running)
     case "$*" in
+        # The label of the installation (Compose gave it from the compose file), and the ID of the node network.
+        *com.swellwright.installation*) cat "$STUB_STATE/container_label" 2>/dev/null ;;
+        *NetworkID*) cat "$STUB_STATE/network_id" 2>/dev/null || echo 5e7f0000000000000000000000000000000000000000000000000000000000aa ;;
         *config-hash*) printf '%s %s\n' "$(cat "$STUB_STATE/image_id" 2>/dev/null)" "$(cat "$STUB_STATE/config_hash" 2>/dev/null)" ;;
         # The readiness probe. slow_crash_image (see start): the node exits at the third look.
         *State.Pid*)
@@ -518,9 +638,16 @@ case "$1" in
     network)
         case "$*" in
             'network ls '*)
-                if [ -f "$STUB_STATE/container" ] || [ -f "$STUB_STATE/node_network" ]; then echo remnanode_default; fi ;;
+                if [ -f "$STUB_STATE/container" ] || [ -f "$STUB_STATE/node_network" ] || [ -f "$STUB_STATE/network_exists" ]; then echo remnanode_default; fi ;;
             *' .Containers'*)
                 if [ -f "$STUB_STATE/node_members" ]; then cat "$STUB_STATE/node_members"; fi ;;
+            # network_exists: the node network is there (Compose creates it with the container); its ID is network_id.
+            *'{{.Id}}'*)
+                [ -f "$STUB_STATE/network_exists" ] || exit 1
+                cat "$STUB_STATE/network_id" 2>/dev/null || echo 5e7f0000000000000000000000000000000000000000000000000000000000aa ;;
+            'network rm '*)
+                [ -f "$STUB_STATE/network_exists" ] || exit 1
+                rm -f "$STUB_STATE/network_exists" ;;
             *) cat "$STUB_STATE/node_network" 2>/dev/null || echo 'bridge|local|false|false|{}|remnanode|default' ;;
         esac ;;
     # The image store is "$STUB_STATE/images", one "REFERENCE ID" line per image. A pull adds the image; Compose's service hash
@@ -573,10 +700,19 @@ case "$1" in
                 grep -v '^#' "$3" | cksum | cut -d' ' -f1 >"$STUB_STATE/config_hash"
                 sed -n 's/^    restart: "*\([a-z-]*\)"*$/\1/p' "$3" >"$STUB_STATE/restart_policy"
                 [ -s "$STUB_STATE/restart_policy" ] || echo no >"$STUB_STATE/restart_policy"
+                sed -n 's/^      com\.swellwright\.installation: "\(.*\)"$/\1/p' "$3" >"$STUB_STATE/container_label"
+                : >"$STUB_STATE/network_exists"
                 echo created >"$STUB_STATE/node_state"
                 ;;
         esac ;;
     ps)
+        if [ "$*" = 'ps -aq --no-trunc' ]; then
+            # foreign_containers: containers that are not the node; docker_ps_all_fails or docker_ps_fails: the list of all fails.
+            [ ! -f "$STUB_STATE/docker_ps_all_fails" ] && [ ! -f "$STUB_STATE/docker_ps_fails" ] || exit 1
+            [ ! -f "$STUB_STATE/container" ] || echo "$_id"
+            cat "$STUB_STATE/foreign_containers" 2>/dev/null
+            exit 0
+        fi
         if [ -f "$STUB_STATE/container" ]; then
             case "$*" in *'{{.ID}}'*) echo "$_id" ;; *) echo remnanode ;; esac
         fi
@@ -589,7 +725,12 @@ case "$1" in
         printf 'no\n' >"$STUB_STATE/restart_policy" ;;
     container)
         case "$2" in
-            inspect) [ "$5" = "$_id" ] && inspect_node "$@" || exit 1 ;;
+            # A container of foreign_containers: its bindings (PORT/PROTO|IP|HOSTPORT lines) are bindings_ID.
+            inspect)
+                if [ "$5" != "$_id" ] && grep -qxF -- "$5" "$STUB_STATE/foreign_containers" 2>/dev/null; then
+                    case "$4" in *PortBindings*|*NetworkSettings.Ports*) cat "$STUB_STATE/bindings_$5" 2>/dev/null; exit 0 ;; *) exit 1 ;; esac
+                fi
+                [ "$5" = "$_id" ] && inspect_node "$@" || exit 1 ;;
             stop|start|wait)
                 [ "$3" = "$_id" ] && [ -f "$STUB_STATE/container" ] || exit 1
                 case "$2" in
@@ -642,6 +783,9 @@ fi
 _cf() { if [ "$1" = DOCKER-USER ]; then echo "$STUB_STATE/iptables_rules"; else echo "$STUB_STATE/ipt.$1"; fi; }
 case "$1" in
     -S)
+        # Without a chain: every chain (iptables_fails: iptables cannot be read at all).
+        [ ! -f "$STUB_STATE/iptables_fails" ] || exit 1
+        if [ -z "${2:-}" ]; then cat "$STUB_STATE/iptables_rules" 2>/dev/null; exit 0; fi
         _f=$(_cf "$2"); [ -f "$_f" ] || exit 1
         if [ "$2" = DOCKER-USER ] && [ -s "$STUB_STATE/fail_acl_readback" ] &&
            grep -qF -- "$(cat "$STUB_STATE/fail_acl_readback")" "$_f"; then
@@ -711,6 +855,16 @@ echo yes
 exit 0
 EOF
     mkstub sysctl <<'EOF'
+# sysctl.KEY: the value of KEY (sysctl -q -w KEY=VALUE writes it), when the file is there.
+case "$*" in
+    "-q -w "*=*) _k=${3%%=*}; [ ! -f "$STUB_STATE/sysctl.$_k" ] || printf '%s\n' "${3#*=}" >"$STUB_STATE/sysctl.$_k"; exit 0 ;;
+    "-q -p "*)
+        sed -n 's/^[[:space:]]*\([a-z0-9_.]*\)[[:space:]]*=[[:space:]]*\([^[:space:]]*\).*$/\1 \2/p' "$3" | while read -r _k _v; do
+            [ ! -f "$STUB_STATE/sysctl.$_k" ] || printf '%s\n' "$_v" >"$STUB_STATE/sysctl.$_k"
+        done
+        exit 0 ;;
+    "-n "*) [ ! -f "$STUB_STATE/sysctl.$2" ] || { cat "$STUB_STATE/sysctl.$2"; exit 0; } ;;
+esac
 case "$*" in
     *tcp_congestion_control*) echo bbr ;;
     *default_qdisc*) echo fq ;;
@@ -939,6 +1093,14 @@ healthy_state() {
     have docker nginx haproxy fail2ban-client ufw
 }
 
+# legacy_server: a server an installer before 1.3.0 worked on (its saved parameters are there, it left no record). A test
+# whose fixture is what such an installer left (old rules, an existing node, an older helper or unit, a pair of a killed run, a
+# replacement killed at a point the test builds by hand) starts with it: 1.3.0 then records nothing and keeps the behaviour of
+# before. Kills of a recorded run at real points are in t-uninstall.sh (sync_budget).
+legacy_server() {
+    printf '# saved by an earlier version of the installer\n' >"$R/etc/swellwright-node-installer.conf"
+}
+
 # add_admin NAME [KEY LINE]: an administrator that counts: in the sudo group, with a password, a home only it can write, a
 # ~/.ssh and a key, and sudo installed. A test breaks one thing at a time.
 add_admin() {
@@ -969,7 +1131,7 @@ setup_env() {
     set_os ubuntu
     make_stubs
     have hostnamectl modprobe journalctl chown add-apt-repository rsync python3 sleep sync flock chmod install id getent useradd runuser adduser usermod passwd chpasswd systemctl systemd-notify sshd
-    have iptables iptables-restore openssl gpg curl apt-get hostname pgrep dpkg ip ss sysctl timedatectl rrsync stat ssh-keygen
+    have iptables iptables-restore openssl gpg curl apt-get hostname pgrep dpkg ip ss sysctl timedatectl rrsync stat ssh-keygen userdel gpasswd
     # The login shell of the fake accounts.
     mkdir -p "$R/bin"
     printf '#!/bin/sh\n' >"$R/bin/bash"

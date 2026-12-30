@@ -302,7 +302,8 @@ t_system_step() {
     assert_not_contains "$R/etc/sysctl.d/99-sw-net.conf" "tcp_fastopen ="
     assert_called "modprobe tcp_bbr"
     assert_called "sysctl -q -p $R/etc/sysctl.d/99-sw-net.conf"
-    assert_called "journalctl --vacuum-size=200M"
+    # D5: a forced vacuum deletes journals of before the installation that uninstall could not give back.
+    assert_not_called_like '^journalctl --vacuum'
     # Nothing is written twice, and nothing restarted (found on a real server: every rerun restarted the services).
     : >"$STUB_LOG"
     run_inst system
@@ -334,7 +335,7 @@ t_an_interrupted_write_leaves_the_previous_file() {
 t_hostname_step() {
     run_inst hostname NODE_DOMAIN=node1.example.com NODE_IP=192.0.2.10
     assert_rc 0
-    assert_called "hostnamectl set-hostname node1.example.com"
+    assert_called "hostnamectl set-hostname --static --transient node1.example.com"
     assert_line "$R/etc/hosts" "192.0.2.10 node1.example.com node1"
     assert_line "$R/etc/hosts" "127.0.0.1 localhost"
     ls "$R/etc/hosts.bak."* >/dev/null 2>&1 || fail "the old /etc/hosts was not kept"
@@ -556,6 +557,7 @@ legacy_acl() {
 # deleted or inserted on its own. The allowed sources RETURN straight from DOCKER-USER (a later DROP in the chain cannot catch
 # them), and the rules for another port (NODE_PORT changed, the container may still publish it) stay.
 t_apiacl_switches_to_the_new_rules_in_one_transaction() {
+    legacy_server
     have docker
     legacy_acl
     printf -- '-A DOCKER-USER -s 192.0.2.20/32 -p tcp -m conntrack --ctorigdstport 3000 --ctdir ORIGINAL -j RETURN\n-A DOCKER-USER -p tcp -m conntrack --ctorigdstport 3000 --ctdir ORIGINAL -j DROP\n' >>"$STATE/iptables_rules"
@@ -593,6 +595,7 @@ t_apiacl_switches_to_the_new_rules_in_one_transaction() {
 # A switch that fails (iptables-restore refuses, or the run is killed before it) leaves the previous rules in force: the port
 # is never without its DROP. The old helper deleted the old rules first and could stop with the port open.
 t_apiacl_failed_switch_keeps_the_previous_rules() {
+    legacy_server
     have docker
     legacy_acl
     cp "$STATE/iptables_rules" "$T/before"
@@ -607,6 +610,7 @@ t_apiacl_failed_switch_keeps_the_previous_rules() {
 }
 
 t_apiacl_interrupted_switch_keeps_the_previous_rules() {
+    legacy_server
     have docker
     legacy_acl
     cp "$STATE/iptables_rules" "$T/before"
@@ -624,6 +628,7 @@ EOF
 }
 
 t_apiacl_keeps_unmanaged_rules_for_the_same_port() {
+    legacy_server
     have docker
     legacy_acl
     _rule='-A DOCKER-USER -p tcp -m conntrack --ctorigdstport 62050 --ctdir ORIGINAL -m comment --comment custom -j DROP'
@@ -643,6 +648,7 @@ t_apiacl_refuses_before_changing_an_ssh_port() {
 }
 
 t_apiacl_replaces_old_panel_ufw_rules_without_removing_new_ones() {
+    legacy_server
     have docker ufw
     legacy_acl
     printf 'Status: active\n' >"$STATE/ufw_status"
@@ -986,7 +992,7 @@ t_docker_refuses_a_missing_release_before_preparing_apt() {
 t_certsync_step() {
     run_inst certsync NODE_DOMAIN=node1.example.com CERTSYNC_PUBKEY="$KEY1"
     assert_rc 0
-    assert_called "useradd -r -m -s /bin/bash certsync"
+    assert_called_like '^useradd -r -m -c .* -s /bin/bash certsync$'
     _ak="$R/home/certsync/.ssh/authorized_keys"
     # One line: the forced command rrsync limited to the certificate directory, restrict, then the key as given.
     assert_line "$_ak" "command=\"rrsync /opt/certs/\",restrict $KEY1"
@@ -1147,6 +1153,7 @@ t_nginx_reloads_a_changed_configuration_and_leaves_an_unchanged_one() {
 # A run killed after the key of the default site was written left a key without a certificate; nginx cannot start with it.
 # The pair is made again, the certificate last.
 t_nginx_makes_a_missing_default_certificate_again() {
+    legacy_server
     mkdir -p "$R/etc/nginx/ssl-default"
     printf 'KEY\n' >"$R/etc/nginx/ssl-default/default.key"
     # The staging copies of the killed run (one is a private key).
@@ -1348,6 +1355,7 @@ t_haproxy_right_version_installed_is_kept() {
 }
 
 t_haproxy_stops_on_a_configuration_error() {
+    legacy_server
     mkdir -p "$R/etc/haproxy"
     printf 'previous HAProxy configuration\n' >"$R/etc/haproxy/haproxy.cfg"
     have haproxy
@@ -1488,6 +1496,7 @@ t_node_guard_refuses_unexpected_bindings_state_and_backend() {
 }
 
 t_node_guard_migration_disarms_old_restart_before_stop_and_recovers() {
+    legacy_server
     node_acl_ready
     legacy_node
     fail_on 'iptables-restore'
@@ -1640,6 +1649,7 @@ t_node_loads_its_own_unit_after_an_interrupted_registration() {
 }
 
 t_node_upgrade_preserves_the_old_unit_receipt_if_stop_fails() {
+    legacy_server
     node_acl_ready
     run_inst node $NODE_ARGS
     assert_rc 0
@@ -1767,6 +1777,7 @@ t_node_image_tag_is_a_parameter() {
 }
 
 t_node_keeps_the_secret_of_an_existing_node() {
+    legacy_server
     node_acl_ready
     mkdir -p "$R/opt/remnanode"
     printf 'services:\n  remnanode:\n    environment:\n      - SECRET_KEY="OLDSECRETKEY0123456789abcdefghij"\n' >"$R/opt/remnanode/docker-compose.yml"
@@ -1779,6 +1790,7 @@ t_node_keeps_the_secret_of_an_existing_node() {
 # The old versions of the compose file hold no key: a new copy is made with SECRET_KEY removed and mode 600, copies an older
 # installer left are cleaned the same way, and only the newest three stay.
 t_node_backups_of_the_compose_file_hold_no_secret() {
+    legacy_server
     node_acl_ready
     _c="$R/opt/remnanode/docker-compose.yml"
     mkdir -p "$R/opt/remnanode"
@@ -1809,6 +1821,7 @@ t_node_backups_of_the_compose_file_hold_no_secret() {
 }
 
 t_node_discards_backups_with_an_unrecognized_secret_layout() {
+    legacy_server
     node_acl_ready
     _c="$R/opt/remnanode/docker-compose.yml"
     mkdir -p "$(dirname "$_c")"
@@ -1850,6 +1863,7 @@ t_node_stops_when_the_image_cannot_be_pulled() {
 # A rerun with nothing to change leaves a running node alone: no stop, no pull, no new container (it used to restart the node).
 # A newer guard (helper, unit) is installed without a restart.
 t_node_rerun_without_changes_leaves_the_node_running() {
+    legacy_server
     node_acl_ready
     run_inst node $NODE_ARGS
     assert_rc 0
@@ -2039,6 +2053,7 @@ t_node_a_node_that_crashes_after_its_start_is_not_kept() {
 # R5 on the short path: a run killed after it started the new node left its way back; the rerun keeps the new node only when
 # it is ready, else brings the old one back (it used to see a running node and stop there).
 t_node_rerun_after_a_kill_keeps_the_new_node_only_when_it_is_ready() {
+    legacy_server
     node_acl_ready
     run_inst node $NODE_ARGS
     assert_rc 0
@@ -2218,6 +2233,7 @@ t_node_signal_during_the_replacement_brings_the_previous_node_back() {
 
 # kill -9 cannot be trapped. What it leaves, and what a reboot and a plain rerun make of it.
 t_node_after_a_killed_replacement_reboot_and_rerun_recover() {
+    legacy_server
     node_acl_ready
     run_inst node $NODE_ARGS
     assert_rc 0
@@ -2256,6 +2272,7 @@ t_node_after_a_killed_replacement_reboot_and_rerun_recover() {
 # Killed after the new container was created: the rerun starts that container, it does not create another one; and if it is
 # not ready, the node from before the killed run comes back.
 t_node_rerun_after_a_kill_starts_the_created_node_or_restores_the_old_one() {
+    legacy_server
     node_acl_ready
     run_inst node $NODE_ARGS
     assert_rc 0

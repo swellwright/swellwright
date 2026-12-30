@@ -1,12 +1,12 @@
 {
   "manifestVersion": 1,
   "name": "node-installer",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Installs and hardens a Remnawave node: firewall, Docker, HAProxy SNI routing, nginx default site, the node container and the checks.",
   "file": "install.sh",
   "interpreter": "sh",
-  "sha256": "ac150aebef561f6dee35c40406b62ed14ec16906163dcafc23cb5baf7e25b146",
-  "size": 260380,
+  "sha256": "1220da0385f7937ecdf74a969eb557b7f306af6fcc46bdb2645db7305d4dcf58",
+  "size": 369679,
   "minOs": "debian 12 / ubuntu 22.04",
   "steps": [
     {
@@ -218,6 +218,15 @@
       "requires": [
         "NODE_DOMAIN"
       ]
+    },
+    {
+      "id": "uninstall",
+      "title": "Uninstall: the server as before this installation (--plan reads only, --apply changes)",
+      "readOnly": false,
+      "needsRoot": true,
+      "inFull": false,
+      "params": [],
+      "requires": []
     }
   ],
   "params": {
