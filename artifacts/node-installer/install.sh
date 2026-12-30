@@ -2909,10 +2909,13 @@ undo_service_pre() {
     fi
     undo_foreign_guard "$1" "$2"
 }
-# undo_web_list NAME: the files and links in /etc/NAME, a line each: the path and its checksum (or L:target), sorted.
+# undo_web_list NAME: the files and links in /etc/NAME, a line each: the path and its checksum (or L:target), sorted. Fails when
+# they cannot be listed (that shows nothing about them).
 undo_web_list() {
     [ -d "$R/etc/$1" ] || return 0
-    find "$R/etc/$1" \( -type f -o -type l \) -print 2>/dev/null | LC_ALL=C sort | while IFS= read -r _uwl; do
+    _uwll=$(find "$R/etc/$1" \( -type f -o -type l \) -print) || return 1
+    printf '%s\n' "$_uwll" | LC_ALL=C sort | while IFS= read -r _uwl; do
+        [ -n "$_uwl" ] || continue
         if [ -L "$_uwl" ]; then printf '%s L:%s\n' "${_uwl#"$R"}" "$(readlink "$_uwl")"
         else printf '%s %s\n' "${_uwl#"$R"}" "$(cksum <"$_uwl" | tr ' ' _)"; fi
     done
@@ -2940,7 +2943,8 @@ undo_web_foreign() {
         undo_fate "$_uwfa"
         case $UF in keep|bad) echo "unknown: $_uwfa, which the installation wrote, was changed by something else"; return 0 ;; esac
     done
-    undo_web_list "$1" | grep -vxF -f "$UNDO_DATA/$_uwfb" | while read -r _uwfp _uwfs; do
+    _uwfl=$(undo_web_list "$1") || { echo "unknown: the files in /etc/$1 cannot be listed"; return 0; }
+    printf '%s\n' "$_uwfl" | grep . | grep -vxF -f "$UNDO_DATA/$_uwfb" | while read -r _uwfp _uwfs; do
         undo_has after "$_uwfp" || printf ' %s' "$_uwfp"
     done
 }
@@ -5703,7 +5707,8 @@ undo_node_back() {
                 elif [ "$UNDO_RUN" = apply ] && [ -n "$(node_docker network inspect -f '{{range $id, $_ := .Containers}}{{println $id}}{{end}}' "$_unn" 2>/dev/null | grep .)" ]; then
                     undo_left "the network ${NODE_CONTAINER}_default: containers that are not the installer's use it"
                 else
-                    undo_do "remove the network ${NODE_CONTAINER}_default (created by the installation)" node_docker network rm "$_unn"
+                    # Docker keeps running until the removal is shown (it is needed for docker network rm).
+                    undo_do "remove the network ${NODE_CONTAINER}_default (created by the installation)" node_docker network rm "$_unn" || UNDO_NET_WAIT=1
                 fi
             fi
         fi
@@ -5848,17 +5853,31 @@ undo_conf_back() {
 # undo_keep_used DIR: a file of the installation in DIR that somebody else changed stays (undo_file_back keeps it), and so does
 # every file of the installation it names (a certificate, a key): what uses them still works after a restart or a reboot.
 undo_keep_used() {
-    for _ukk in $(undo_lines after | awk -v d="$1/" 'index($1, d) == 1 { print $1 }' | LC_ALL=C sort -u); do
-        [ -f "$R$_ukk" ] && [ ! -L "$R$_ukk" ] || continue
-        undo_fate "$_ukk"; [ "$UF" = keep ] || continue
-        for _uku in $(undo_lines after | awk '{ print $1 }' | LC_ALL=C sort -u); do
-            [ "$_uku" != "$_ukk" ] || continue
-            case " $UNDO_SEEN " in *" $_uku "*) continue ;; esac
-            grep -qF -- "$_uku" "$R$_ukk" 2>/dev/null || continue
+    [ -d "$R$1" ] || return 0
+    # Every file in DIR that stays: one of somebody else (never in the record), or one of the installation changed since.
+    if ! _ukl=$(find "$R$1" -type f); then
+        # Not shown what in DIR uses them: the files of the installation in DIR and in CERT_DIR stay as they are.
+        for _uku in $(undo_lines after | awk -v d="$1/" -v c="$CERT_DIR/" 'index($1, d) == 1 || index($1, c) == 1 { print $1 }' | LC_ALL=C sort -u); do
             UNDO_SEEN="$UNDO_SEEN $_uku"
-            undo_left "$_uku: it stays, since $_ukk (changed by something else, kept) uses it"
         done
-    done
+        undo_left "$1: its files cannot be listed, so the files of the installation there and in $CERT_DIR stay"
+        return 0
+    fi
+    _ukl=$(printf '%s\n' "$_ukl" | LC_ALL=C sort)
+    while IFS= read -r _ukk; do
+        [ -n "$_ukk" ] && [ ! -L "$_ukk" ] || continue
+        _ukp=${_ukk#"$R"}
+        if undo_has after "$_ukp"; then undo_fate "$_ukp"; [ "$UF" = keep ] || continue; fi
+        for _uku in $(undo_lines after | awk '{ print $1 }' | LC_ALL=C sort -u); do
+            [ "$_uku" != "$_ukp" ] || continue
+            case " $UNDO_SEEN " in *" $_uku "*) continue ;; esac
+            grep -qF -- "$_uku" "$_ukk" 2>/dev/null || continue
+            UNDO_SEEN="$UNDO_SEEN $_uku"
+            undo_left "$_uku: it stays, since $_ukp (not the installer's, kept) uses it"
+        done
+    done <<EOF
+$_ukl
+EOF
 }
 undo_web_back() {
     sect "nginx, HAProxy and the certificates"
@@ -6099,6 +6118,13 @@ undo_admin_goes() {
         case $_uag in "/home/$CERT_USER/"*) continue ;; esac
         [ ! -e "$R$_uag" ] || return 0
     done
+    # The mode or owner of a login path (~/.ssh, the home above it) that goes back: with StrictModes it may close that login.
+    while read -r _uag _uagm _uagu _uagg _; do
+        case $_uag in ''|"/home/$CERT_USER"|"/home/$CERT_USER/"*) continue ;; */.ssh) ;; *) [ -d "$R$_uag/.ssh" ] || continue ;; esac
+        [ ! -d "$R$_uag" ] || [ "$(stat -c '%a %u %g' "$R$_uag" 2>/dev/null)" = "$_uagm $_uagu $_uagg" ] || return 0
+    done <<EOF
+$(undo_lines dirmeta)
+EOF
     return 1
 }
 # undo_access_settle: nothing of the access changes under a rollback. When an administrative way in of the installation goes

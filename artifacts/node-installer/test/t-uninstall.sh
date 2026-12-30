@@ -1008,17 +1008,19 @@ t_uninstall_of_the_user_phase_waits_for_a_new_login() {
     assert_called 'userdel admin2'
     assert_no_secret SENTINELadminPASSWORD9
 }
-# R3: the access that stays (keys changed by somebody else) keeps the mode and owner of the way to its keys (~/.ssh).
+# R3: the access that stays (an SSH file of the installation changed by somebody else) keeps the mode and owner of the way to
+# its keys (~/.ssh). A changed key file alone is no such conflict: the access is not kept for it.
 t_uninstall_keeps_the_mode_of_ssh_while_the_access_stays() {
     mkdir "$T/modes"; chmod 700 "$T/modes"
     [ "$(stat -c %a "$T/modes")" = 700 ] || skip "this file system does not keep the mode of a directory"
     un_env
+    add_admin admin
     echo admin2 >>"$STATE/users"; echo admin2 >>"$STATE/haspw"
     mkdir -p "$R/home/admin2/.ssh"; chmod 755 "$R/home/admin2" "$R/home/admin2/.ssh"
-    run_inst ssh SSH_PHASE=user NEW_USER=admin2 NEW_USER_PUBKEY="$KEY2"
+    run_ssh_confirmed all NEW_USER=admin2 NEW_USER_PUBKEY="$KEY2"
     assert_rc 0
     [ "$(stat -c %a "$R/home/admin2/.ssh")" = 700 ] || fail "the installer did not change the mode of ~/.ssh"
-    printf '%s\n' "$KEY1" >>"$R/home/admin2/.ssh/authorized_keys"
+    printf 'PermitRootLogin no # local\n' >"$R/etc/ssh/sshd_config.d/00-sw-hardening.conf"
     : >"$STUB_LOG"
     run_un uninstall --apply --non-interactive
     assert_rc 4
@@ -1283,6 +1285,83 @@ t_uninstall_keeps_docker_running_for_a_network_left_to_remove() {
     run_un uninstall --apply --non-interactive
     assert_rc 4
     rm -f "$STATE/network_exists"
+    run_un uninstall --apply --non-interactive
+    assert_rc 0
+    assert_called_like '^systemctl (stop|disable) docker'
+}
+
+# K1b: SSH_PHASE=user changed only the mode of ~/.ssh of a sudo user that was there with its key: that mode goes back only after
+# a new login shows the access of before (root may have been closed meanwhile, and StrictModes refuses the old mode).
+t_uninstall_waits_for_a_login_before_the_mode_of_ssh_goes_back() {
+    un_env
+    add_admin admin2 "$KEY2"
+    run_inst ssh SSH_PHASE=user NEW_USER=admin2 NEW_USER_PUBKEY="$KEY2"
+    assert_rc 0
+    ! grep -qE '^(after /home/admin2/|user admin2 |group admin2 )' "$SWS/undo/log" || fail "the fixture changed more than the mode of ~/.ssh"
+    grep -q '^dirmeta /home/admin2/\.ssh ' "$SWS/undo/log" || fail "the mode of ~/.ssh is not recorded"
+    # The mode of before, group-writable (also where the file system of the suite does not keep the mode of a directory).
+    sed 's|^dirmeta /home/admin2/\.ssh [0-7]* |dirmeta /home/admin2/.ssh 775 |' "$SWS/undo/log" >"$T/log"; cp "$T/log" "$SWS/undo/log"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 3
+    assert_not_called_like '^chmod 775 '
+    un_login
+    run_un uninstall --apply --access-confirmed
+    UN_CONN=
+    assert_rc 0
+    assert_called_like '^chmod 775 '
+}
+
+# L3: the files of /etc/nginx cannot be listed (find fails): nothing shows that nginx serves only the installer's configuration,
+# so nginx is neither stopped nor disabled, its pair stays, and the result is not "as before".
+t_uninstall_keeps_nginx_when_its_files_cannot_be_listed() {
+    un_env
+    # The directories of the package of nginx (the stub of apt-get makes none).
+    mkdir -p "$R/etc/nginx/conf.d"
+    un_full
+    printf 'server { listen 127.0.0.1:8081; }\n' >"$R/etc/nginx/conf.d/shop.conf"
+    printf 'always\n' >"$STATE/restart_policy"
+    printf '#!/bin/sh\nexit 1\n' >"$BIN/find"; chmod +x "$BIN/find"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_not_called_like '^systemctl (stop|disable) nginx'
+    assert_out "nginx.service is not stopped"
+    assert_file "$R/etc/nginx/ssl-default/default.key"
+    assert_not_out "The server is as it was before the installation"
+}
+
+# K3b: a configuration that somebody else added (never in the record) and that names the default certificate pair keeps it.
+t_uninstall_keeps_the_pair_an_added_nginx_configuration_uses() {
+    un_env
+    # The directories of the package of nginx (the stub of apt-get makes none).
+    mkdir -p "$R/etc/nginx/conf.d"
+    un_full
+    printf 'server {\n    ssl_certificate /etc/nginx/ssl-default/default.crt;\n    ssl_certificate_key /etc/nginx/ssl-default/default.key;\n}\n' >"$R/etc/nginx/conf.d/shop.conf"
+    printf 'always\n' >"$STATE/restart_policy"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_file "$R/etc/nginx/conf.d/shop.conf"
+    assert_file "$R/etc/nginx/ssl-default/default.crt"
+    assert_file "$R/etc/nginx/ssl-default/default.key"
+    assert_out "/etc/nginx/ssl-default/default.key: it stays"
+}
+
+# K4b: the removal of the node network failed: Docker keeps running until it is shown to be gone.
+t_uninstall_keeps_docker_running_while_the_network_removal_failed() {
+    un_env
+    run_inst docker
+    assert_rc 0
+    printf 'create remnanode .\nnetcreate remnanode_default .\nnetwork 5e7f0000000000000000000000000000000000000000000000000000000000aa .\n' >>"$SWS/undo/log"
+    : >"$STATE/network_exists"
+    fail_on 'docker --host unix:///var/run/docker.sock network rm'
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_called_like '^docker --host [^ ]* network rm'
+    assert_not_called_like '^systemctl (stop|disable) docker'
+    : >"$STATE/fail"
     run_un uninstall --apply --non-interactive
     assert_rc 0
     assert_called_like '^systemctl (stop|disable) docker'
