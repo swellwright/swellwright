@@ -1532,10 +1532,27 @@ undo_ufw_new_exposure() {
 }
 # ufw_other_action RULE...: UFW has a deny, reject or limit rule for the same traffic, which ufw allow would replace.
 # Exit code 2 when the rules cannot be read (that is no proof that there is none).
+# Any deny, reject or limit rule that names the port of RULE in any form (with log, a direction, an address, a list, a range or
+# the name of the service) counts; one of an application profile, whose ports are not read, counts too.
 ufw_other_action() {
     _uoa=$(ufw_added) || return 2
-    printf '%s\n' "$_uoa" | awk -v s="$*" '{ a = $2; r = $0; sub(/^ufw [a-z]+ /, "", r)
-        if ((a == "deny" || a == "reject" || a == "limit") && r == s) f = 1 } END { exit !f }'
+    _uop=; case ${1:-} in [0-9]*/*) _uop=${1%%/*} ;; esac
+    [ -n "$_uop" ] || _uop=$(printf '%s\n' "$*" | awk '{ for (i = 1; i < NF; i++) if ($i == "port") { print $(i + 1); exit } }')
+    printf '%s\n' "$_uoa" | awk -v s="$*" -v p="$_uop" '
+        function names(t,   n, i, x, r) {
+            sub(/\/[a-z]+$/, "", t)
+            if ((t == "ssh" && p == 22) || (t == "http" && p == 80) || (t == "https" && p == 443)) return 1
+            n = split(t, x, ",")
+            for (i = 1; i <= n; i++) {
+                if (x[i] ~ /^[0-9]+$/ && x[i] + 0 == p + 0) return 1
+                if (x[i] ~ /^[0-9]+:[0-9]+$/) { split(x[i], r, ":"); if (p + 0 >= r[1] + 0 && p + 0 <= r[2] + 0) return 1 }
+            }
+            return 0
+        }
+        $1 == "ufw" && ($2 == "deny" || $2 == "reject" || $2 == "limit") {
+            r = $0; sub(/^ufw [a-z]+ /, "", r); if (r == s) f = 1
+            if (p != "") for (i = 3; i <= NF; i++) if ($i == "app" || $i ~ /["\047]/ || names($i)) f = 1
+        } END { exit !f }'
 }
 ufw_add() {
     if [ "$UNDO_MODE" = record ] && ufw_families_differ "$@"; then
@@ -5631,7 +5648,7 @@ undo_node_guard_off() {
 }
 undo_node_back() {
     sect "The node"
-    UNDO_NODE_GONE=0
+    UNDO_NODE_GONE=0; UNDO_NET_WAIT=0
     # What stays of the node from here on (its network too) keeps the record "gone" unwritten, so the next run looks again.
     UNDO_NODE_L0=$UNDO_LEFT
     if [ "$(cat "$UNDO_NODEDONE" 2>/dev/null)" = gone ]; then
@@ -5679,6 +5696,7 @@ undo_node_back() {
                     _unown=2
                 fi
                 if [ "$_unown" = 2 ]; then
+                    UNDO_NET_WAIT=1
                     undo_left "the network ${NODE_CONTAINER}_default: an interrupted run of the installation may have created it, but it is not shown to be the installation's, so it is not touched (docker network rm ${NODE_CONTAINER}_default when it is nobody's, then run uninstall again)"
                 elif [ "$_unown" = 0 ]; then
                     undo_keep "the network ${NODE_CONTAINER}_default is not the one the installation created: not touched"
@@ -5827,12 +5845,29 @@ undo_conf_back() {
     if [ "$UNDO_DONE" != "$_ucd" ] || [ "$_ucp" = 1 ]; then undo_unit_back "$_ucu" "$_uch" $_ucc; else undo_unit_back "$_ucu"; fi
     [ "$UNDO_RUN" != apply ] || [ "$UNDO_LEFT" != "$_ucl" ] || rm -f "$_ucn"
 }
+# undo_keep_used DIR: a file of the installation in DIR that somebody else changed stays (undo_file_back keeps it), and so does
+# every file of the installation it names (a certificate, a key): what uses them still works after a restart or a reboot.
+undo_keep_used() {
+    for _ukk in $(undo_lines after | awk -v d="$1/" 'index($1, d) == 1 { print $1 }' | LC_ALL=C sort -u); do
+        [ -f "$R$_ukk" ] && [ ! -L "$R$_ukk" ] || continue
+        undo_fate "$_ukk"; [ "$UF" = keep ] || continue
+        for _uku in $(undo_lines after | awk '{ print $1 }' | LC_ALL=C sort -u); do
+            [ "$_uku" != "$_ukk" ] || continue
+            case " $UNDO_SEEN " in *" $_uku "*) continue ;; esac
+            grep -qF -- "$_uku" "$R$_ukk" 2>/dev/null || continue
+            UNDO_SEEN="$UNDO_SEEN $_uku"
+            undo_left "$_uku: it stays, since $_ukk (changed by something else, kept) uses it"
+        done
+    done
+}
 undo_web_back() {
     sect "nginx, HAProxy and the certificates"
     # The watcher first: nothing reloads nginx while its configuration goes back.
     undo_unit_back sw-certs-reload.path
     undo_unit_back sw-certs-reload.service
     undo_files "/etc/systemd/system/sw-certs-reload.*"
+    undo_keep_used /etc/nginx
+    undo_keep_used /etc/haproxy
     undo_conf_back nginx.service reload nginx_check "/etc/nginx/*" "$SITE_ROOT/*"
     undo_conf_back haproxy.service reload haproxy_check "/etc/haproxy/*"
     undo_files "$CERT_DIR/*"
@@ -5883,6 +5918,11 @@ undo_docker_back() {
             undo_left "Docker keeps running (the installation set it up): it has containers that are not the installer's"
             return 0
         fi
+    fi
+    # A network that waits for its removal by hand (docker network rm) needs Docker running.
+    if [ "$UNDO_NET_WAIT" = 1 ] && docker_service_active; then
+        undo_left "Docker keeps running: the network ${NODE_CONTAINER}_default waits for its removal by hand"
+        return 0
     fi
     for _udu in docker.socket docker.service containerd.service; do undo_unit_back "$_udu"; done
 }
@@ -6303,9 +6343,9 @@ undo_dirs_back() {
     _udm=$(undo_lines dirmeta)
     while read -r _udd _udmm _udmu _udmg _udmi; do
         [ -n "$_udd" ] && { [ -e "$R$_udd" ] || [ -L "$R$_udd" ]; } || continue
-        # The way to keys that stay with the access that stays keeps its mode and owner (sshd with StrictModes would refuse
-        # them otherwise, and that may be the only administrative login).
-        if [ "$UNDO_ACCESS_KEPT" = 1 ] && undo_lines after | awk -v d="$_udd/" '$1 ~ /\/\.ssh\/authorized_keys$/ && index($1, d) == 1 { f = 1 } END { exit !f }'; then
+        # The way to the keys of the access that stays (~/.ssh and the home above it) keeps its mode and owner, whether or not
+        # the key file changed: sshd with StrictModes would refuse the keys otherwise, and that may be the only administrative login.
+        if [ "$UNDO_ACCESS_KEPT" = 1 ] && { case $_udd in */.ssh) true ;; *) [ -d "$R$_udd/.ssh" ] ;; esac; }; then
             undo_left "$_udd: its mode and owner stay with the keys of the access that stays"
             continue
         fi

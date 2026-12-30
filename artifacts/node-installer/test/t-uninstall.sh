@@ -1204,3 +1204,86 @@ t_system_limits_the_journal_by_size_only() {
     assert_line "$R/etc/systemd/journald.conf.d/99-sw.conf" "SystemMaxUse=200M"
     assert_not_contains "$R/etc/systemd/journald.conf.d/99-sw.conf" "MaxRetentionSec"
 }
+
+# ---------------------------------------------------------------- the final checks of D5
+
+# K1: the key of the administrator was in its key file already, so the ssh step wrote no key, but it set the mode of ~/.ssh:
+# while the access stays (an SSH file changed by somebody else), that mode stays as well (the one of before was group-writable,
+# which StrictModes refuses).
+t_uninstall_keeps_the_mode_of_ssh_of_an_unchanged_key_file_while_the_access_stays() {
+    un_env
+    add_admin admin
+    echo admin2 >>"$STATE/users"; echo admin2 >>"$STATE/haspw"
+    mkdir -p "$R/home/admin2/.ssh"; chmod 755 "$R/home/admin2"; chmod 775 "$R/home/admin2/.ssh"
+    printf '%s\n' "$KEY2" >"$R/home/admin2/.ssh/authorized_keys"
+    run_ssh_confirmed all NEW_USER=admin2 NEW_USER_PUBKEY="$KEY2"
+    assert_rc 0
+    ! grep -q '^after /home/admin2/\.ssh/authorized_keys ' "$SWS/undo/log" || fail "the fixture wrote the key file"
+    grep -q '^dirmeta /home/admin2/\.ssh ' "$SWS/undo/log" || fail "the mode of ~/.ssh is not recorded"
+    # The mode of before, group-writable (also where the file system of the suite does not keep the mode of a directory).
+    sed 's|^dirmeta /home/admin2/\.ssh [0-7]* |dirmeta /home/admin2/.ssh 775 |' "$SWS/undo/log" >"$T/log"; cp "$T/log" "$SWS/undo/log"
+    printf 'PermitRootLogin no # local\n' >"$R/etc/ssh/sshd_config.d/00-sw-hardening.conf"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_out "the access (SSH and UFW) stays as it is"
+    assert_out "/home/admin2/.ssh: its mode and owner stay"
+    assert_not_called_like '^chmod 775 '
+    assert_not_called_like '^chown [^ ]* \.$'
+}
+
+# K2: a deny, reject or limit rule that names the port in another form (with log, a direction, an address) is replaced by ufw
+# allow as well: the firewall step refuses it before any change of UFW.
+t_firewall_refuses_a_deny_rule_of_the_port_in_any_form() {
+    un_env
+    have ufw
+    for _rule in 'ufw deny log 443/tcp' 'ufw reject in to any port 80' 'ufw deny from 203.0.113.5 to any port 443 proto tcp'; do
+        _port=443; case $_rule in *' 80') _port=80 ;; esac
+        printf 'Added user rules (see ufw status for running firewall):\n%s\n' "$_rule" >"$STATE/ufw_added"
+        : >"$STUB_LOG"
+        run_inst firewall PANEL_ALLOW_IP=192.0.2.20
+        [ "$RC" = 1 ] || { cat "$T/out" "$T/err" >&2; fail "$_rule: exit code $RC, expected 1"; }
+        assert_out "which ufw allow would replace"
+        assert_not_called "ufw allow $_port/tcp"
+        assert_not_called_like '^ufw --force enable'
+    done
+}
+
+# K3: a configuration of the installation that the operator changed (kept) still names the default certificate pair: the pair
+# stays with it, so nginx with that configuration still starts after a reboot.
+t_uninstall_keeps_the_pair_a_kept_nginx_configuration_uses() {
+    un_env
+    # The directories of the package of nginx (the stub of apt-get makes none).
+    mkdir -p "$R/etc/nginx/conf.d"
+    un_full
+    printf '# changed by the operator\n' >>"$R/etc/nginx/conf.d/default-decoy.conf"
+    printf 'always\n' >"$STATE/restart_policy"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_file "$R/etc/nginx/conf.d/default-decoy.conf"
+    assert_file "$R/etc/nginx/ssl-default/default.crt"
+    assert_file "$R/etc/nginx/ssl-default/default.key"
+    assert_out "/etc/nginx/ssl-default/default.key: it stays"
+}
+
+# K4: Docker that the installation set up keeps running while a node network waits for its removal by hand (docker network rm
+# needs it): the rerun names the network again (partial, not stopped), and after the removal Docker goes back to not running.
+t_uninstall_keeps_docker_running_for_a_network_left_to_remove() {
+    un_env
+    run_inst docker
+    assert_rc 0
+    printf 'create remnanode .\nnetcreate remnanode_default .\n' >>"$SWS/undo/log"
+    : >"$STATE/network_exists"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_out "an interrupted run of the installation may have created it"
+    assert_not_called_like '^systemctl (stop|disable) docker'
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    rm -f "$STATE/network_exists"
+    run_un uninstall --apply --non-interactive
+    assert_rc 0
+    assert_called_like '^systemctl (stop|disable) docker'
+}
