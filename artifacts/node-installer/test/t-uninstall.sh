@@ -1366,3 +1366,76 @@ t_uninstall_keeps_docker_running_while_the_network_removal_failed() {
     assert_rc 0
     assert_called_like '^systemctl (stop|disable) docker'
 }
+
+# R1 (Ubuntu 24.04): adduser --gecos adds the empty other fields (",,,") to the mark. A run that stopped after it created the
+# account (user recorded, no user ID, no password, not in sudo) is taken over by the rerun, and uninstall removes the account.
+# A comment that only begins with the mark is not the mark.
+t_ssh_user_phase_takes_over_the_account_a_stopped_run_created() {
+    un_env
+    fail_on chpasswd
+    run_inst ssh SSH_PHASE=user NEW_USER=swadmin NEW_USER_PUBKEY="$KEY2" NEW_USER_PASSWORD=SENTINELadminPASSWORD9
+    assert_rc 1
+    : >"$STATE/fail"
+    grep -qx swadmin "$STATE/users" || fail "swadmin was not created"
+    case $(cat "$STATE/gecos_swadmin") in *',,,') ;; *) fail "the adduser stub does not add the empty fields" ;; esac
+    grep -v '^uid swadmin ' "$SWS/undo/log" >"$T/log"; cp "$T/log" "$SWS/undo/log"
+    ! grep -qx swadmin "$STATE/sudo_members" || fail "the fixture put swadmin in sudo"
+    ! grep -qx swadmin "$STATE/haspw" || fail "the fixture gave swadmin a password"
+    _g=$(cat "$STATE/gecos_swadmin")
+    printf '%s' "${_g%,,,}x,,," >"$STATE/gecos_swadmin"
+    run_inst ssh SSH_PHASE=user NEW_USER=swadmin NEW_USER_PUBKEY="$KEY2" NEW_USER_PASSWORD=SENTINELadminPASSWORD9
+    assert_rc 1
+    assert_out "does not carry its mark"
+    printf '%s' "$_g" >"$STATE/gecos_swadmin"
+    : >"$STUB_LOG"
+    run_inst ssh SSH_PHASE=user NEW_USER=swadmin NEW_USER_PUBKEY="$KEY2" NEW_USER_PASSWORD=SENTINELadminPASSWORD9
+    [ "$RC" = 0 ] || { tail -n 20 "$T/out" "$T/err" >&2; fail "the rerun: exit code $RC"; }
+    grep -q '^uid swadmin ' "$SWS/undo/log" || fail "the rerun did not record the user ID"
+    assert_called_like '^chpasswd'
+    grep -qx swadmin "$STATE/sudo_members" || fail "the rerun did not put swadmin in sudo"
+    run_un uninstall --apply --non-interactive
+    assert_rc 3
+    un_login
+    : >"$STUB_LOG"
+    run_un uninstall --apply --access-confirmed
+    UN_CONN=
+    [ "$RC" = 0 ] || { cat "$T/out" "$T/err" >&2; fail "uninstall: exit code $RC"; }
+    assert_called 'userdel swadmin'
+    assert_no_secret SENTINELadminPASSWORD9
+}
+
+# K3b: a configuration included through a symbolic link (sites-enabled style) that names the default pair keeps it.
+t_uninstall_keeps_the_pair_a_linked_nginx_configuration_uses() {
+    un_env
+    mkdir -p "$R/etc/nginx/conf.d" "$R/srv/shop"
+    printf 'x\n' >"$T/lt"; ln -s "$T/lt" "$T/ll" 2>/dev/null && [ -L "$T/ll" ] || skip "this file system has no symbolic links"
+    un_full
+    printf 'server {\n    ssl_certificate /etc/nginx/ssl-default/default.crt;\n    ssl_certificate_key /etc/nginx/ssl-default/default.key;\n}\n' >"$R/srv/shop/nginx.conf"
+    ln -s "$R/srv/shop/nginx.conf" "$R/etc/nginx/conf.d/shop.conf"
+    printf 'always\n' >"$STATE/restart_policy"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_file "$R/etc/nginx/ssl-default/default.crt"
+    assert_file "$R/etc/nginx/ssl-default/default.key"
+    assert_out "/etc/nginx/ssl-default/default.key: it stays"
+}
+
+# K4b: docker network inspect fails while the network is there: that is no proof it is gone, so Docker keeps running.
+t_uninstall_keeps_docker_running_while_the_network_cannot_be_inspected() {
+    un_env
+    run_inst docker
+    assert_rc 0
+    printf 'create remnanode .\nnetcreate remnanode_default .\nnetwork 5e7f0000000000000000000000000000000000000000000000000000000000aa .\n' >>"$SWS/undo/log"
+    : >"$STATE/network_exists"
+    fail_on 'docker --host unix:///var/run/docker.sock network inspect'
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_out "it cannot be inspected"
+    assert_not_called_like '^systemctl (stop|disable) docker'
+    : >"$STATE/fail"
+    run_un uninstall --apply --non-interactive
+    assert_rc 0
+    assert_called_like '^systemctl (stop|disable) docker'
+}

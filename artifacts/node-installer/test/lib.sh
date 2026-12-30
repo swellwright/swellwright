@@ -304,7 +304,8 @@ EOF
     mkstub adduser <<'EOF'
 _c=; _n=; for _a in "$@"; do [ "$_n" != 1 ] || _c=$_a; _n=; [ "$_a" != --gecos ] || _n=1; _u=$_a; done
 echo "$_u" >>"$STUB_STATE/users"
-printf '%s' "$_c" >"$STUB_STATE/gecos_$_u"
+# As adduser of Debian and Ubuntu: --gecos gives the full name, and the empty room, work and home phone follow (",,,").
+printf '%s,,,' "$_c" >"$STUB_STATE/gecos_$_u"
 mkdir -p "$STUB_R/home/$_u"
 chmod 755 "$STUB_R/home/$_u"
 exit 0

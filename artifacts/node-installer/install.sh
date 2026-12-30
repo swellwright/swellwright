@@ -1363,8 +1363,13 @@ undo_user_ours() {
 }
 # undo_account_mark: the comment (GECOS) of an account this installation creates; it names the ID of the installation.
 undo_account_mark() { [ -z "$UNDO_ID" ] || printf 'Swellwright installation %s' "$UNDO_ID"; }
-# undo_user_marked NAME: the account NAME carries the mark of this installation.
-undo_user_marked() { [ -n "$UNDO_ID" ] && [ "$(getent passwd "$1" | cut -d: -f5)" = "$(undo_account_mark)" ]; }
+# undo_user_marked NAME: the account NAME carries the mark of this installation: the comment is the mark, as useradd -c writes
+# it, or the mark with the empty other fields that adduser --gecos adds (",,,"). Nothing more after it.
+undo_user_marked() {
+    [ -n "$UNDO_ID" ] || return 1
+    case $(getent passwd "$1" | cut -d: -f5) in "$(undo_account_mark)"|"$(undo_account_mark),,,") return 0 ;; esac
+    return 1
+}
 
 # undo_unit_now UNIT: "LOAD ENABLED ACTIVE" of a unit now, a word each (- when systemd does not say).
 undo_unit_now() {
@@ -5689,7 +5694,12 @@ undo_node_back() {
             fi
         fi
         if undo_has netcreate "${NODE_CONTAINER}_default"; then
-            _unn=$(node_docker network inspect -f '{{.Id}}' "${NODE_CONTAINER}_default" 2>/dev/null) || _unn=
+            if ! _unn=$(node_docker network inspect -f '{{.Id}}' "${NODE_CONTAINER}_default" 2>/dev/null); then
+                # A failing inspect is no proof that the network is gone: only a listing without it is (Docker keeps running).
+                _unn=
+                _unl=$(node_docker network ls --filter "name=^${NODE_CONTAINER}_default\$" --format '{{.Name}}' 2>/dev/null) && [ -z "$_unl" ] ||
+                    { UNDO_NET_WAIT=1; undo_left "the network ${NODE_CONTAINER}_default: it cannot be inspected, so it is not shown to be gone"; }
+            fi
             if [ -n "$_unn" ]; then
                 _unown=0
                 if undo_has network "$_unn" || [ "$_unn" = "$(cat "$UNDO_NODENET" 2>/dev/null)" ] || [ "$_unn" = "${_unet:-}" ]; then
@@ -5855,7 +5865,8 @@ undo_conf_back() {
 undo_keep_used() {
     [ -d "$R$1" ] || return 0
     # Every file in DIR that stays: one of somebody else (never in the record), or one of the installation changed since.
-    if ! _ukl=$(find "$R$1" -type f); then
+    # -L: a configuration included through a symbolic link counts as well (with what it names).
+    if ! _ukl=$(find -L "$R$1" -type f); then
         # Not shown what in DIR uses them: the files of the installation in DIR and in CERT_DIR stay as they are.
         for _uku in $(undo_lines after | awk -v d="$1/" -v c="$CERT_DIR/" 'index($1, d) == 1 || index($1, c) == 1 { print $1 }' | LC_ALL=C sort -u); do
             UNDO_SEEN="$UNDO_SEEN $_uku"
@@ -5865,7 +5876,7 @@ undo_keep_used() {
     fi
     _ukl=$(printf '%s\n' "$_ukl" | LC_ALL=C sort)
     while IFS= read -r _ukk; do
-        [ -n "$_ukk" ] && [ ! -L "$_ukk" ] || continue
+        [ -n "$_ukk" ] || continue
         _ukp=${_ukk#"$R"}
         if undo_has after "$_ukp"; then undo_fate "$_ukp"; [ "$UF" = keep ] || continue; fi
         for _uku in $(undo_lines after | awk '{ print $1 }' | LC_ALL=C sort -u); do
