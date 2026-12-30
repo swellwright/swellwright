@@ -1481,9 +1481,10 @@ t_uninstall_keeps_docker_running_while_the_network_cannot_be_inspected() {
 }
 
 # R3 (Ubuntu 24.04): systemd-timesyncd holds a UDP client socket on a port of the local range (ip_local_port_range) that changes
-# after every restart; the ss stub shows it so by default. Such a socket of the system's own clients is no new listener, so UFW
-# that the installation switched on goes off again. A socket in that range whose holder is not the main process of such a unit
-# (a process may take any name), one held by another process as well, and one of those units outside the range still count.
+# after every restart; the ss stub shows it so by default. That client socket (timesyncd has no server mode) is no new listener,
+# so UFW that the installation switched on goes off again. A socket in that range whose holder is not the main process of
+# systemd-timesyncd (a process may take any name), one held by another process as well, one of timesyncd outside the range, and
+# one of systemd-resolved in the range (DNSStubListenerExtra can make it serve there) still count.
 un_ufw_on() {
     un_env
     have ufw
@@ -1510,6 +1511,8 @@ un_ufw_other() {
         forged) un_udp '0.0.0.0:40000 0.0.0.0:* users:(("systemd-timesyn",pid=999,fd=3))' ;;
         shared) un_udp '0.0.0.0:40000 0.0.0.0:* users:(("systemd-timesyn",pid=612,fd=13),("nc",pid=999,fd=3))' ;;
         outside) un_udp '0.0.0.0:5355 0.0.0.0:* users:(("systemd-timesyn",pid=612,fd=13))' ;;
+        resolved) echo 613 >"$STATE/mainpid_systemd-resolved"
+            un_udp '0.0.0.0:40053 0.0.0.0:* users:(("systemd-resolve",pid=613,fd=20))' ;;
     esac
     : >"$STUB_LOG"
     run_un uninstall --apply --non-interactive
@@ -1521,6 +1524,7 @@ un_ufw_other() {
 t_uninstall_keeps_ufw_on_for_a_socket_under_a_borrowed_name() { un_ufw_other forged; }
 t_uninstall_keeps_ufw_on_for_a_client_socket_shared_with_another_process() { un_ufw_other shared; }
 t_uninstall_keeps_ufw_on_for_a_system_socket_outside_the_local_range() { un_ufw_other outside; }
+t_uninstall_keeps_ufw_on_for_a_socket_of_resolved_in_the_local_range() { un_ufw_other resolved; }
 
 # R4 (SAFETY): the administrative access of the installation (an account, its keys, sudo) goes only after a new login shows the
 # access of before. While UFW the installation switched on cannot go off yet, no login can show that, so the access stays (exit

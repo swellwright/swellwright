@@ -422,7 +422,7 @@ case "$1" in
                 if grep -qxF sw-node.service "$_active" 2>/dev/null; then echo active
                 else cat "$STUB_STATE/node_active_state" 2>/dev/null || echo inactive; fi ;;
             # The main process of a running nginx or HAProxy (101, 102 unless mainpid_UNIT says otherwise).
-            # The clients of the system: systemd-timesyncd runs as 612 unless mainpid_UNIT says otherwise.
+            # The units of the system: systemd-timesyncd runs as 612 unless mainpid_UNIT says otherwise; the others do not run.
             'show -p MainPID --value systemd-'*)
                 _u=${5%.service}
                 if [ -f "$STUB_STATE/mainpid_$_u" ]; then cat "$STUB_STATE/mainpid_$_u"

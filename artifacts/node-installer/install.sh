@@ -1534,14 +1534,12 @@ ufw_exposure() {
     _uxl=$(ss -tln 2>/dev/null) || return 1
     # UDP too: a UDP listener that came later would be exposed by ufw disable as much as a TCP one ("port N/udp").
     _uxu=$(ss -ulnp 2>/dev/null) || return 1
-    # Except the client sockets of the system itself: systemd-timesyncd, -resolved and -networkd take a new port of the local
-    # range (ip_local_port_range) after every restart. Such a socket is not counted only when it is in that range and every
-    # process that holds it is the main process of one of these units (as systemd says: a process name can be anybody's).
-    _uxs=
-    for _uxn in systemd-timesyncd systemd-resolved systemd-networkd; do
-        _uxi=$(systemctl show -p MainPID --value "$_uxn.service" 2>/dev/null | head -n 1)
-        case $_uxi in ''|0|*[!0-9]*) ;; *) _uxs="$_uxs $_uxi" ;; esac
-    done
+    # Except the client socket of systemd-timesyncd: it takes a new port of the local range (ip_local_port_range) after every
+    # restart, and timesyncd has no server mode. Such a socket is not counted only when it is in that range and every process
+    # that holds it is the main process of that unit (as systemd says: a process name can be anybody's). Not systemd-resolved:
+    # DNSStubListenerExtra can make it serve on any port; nor networkd, whose DHCP client is on the fixed port 68.
+    _uxs=$(systemctl show -p MainPID --value systemd-timesyncd.service 2>/dev/null | head -n 1)
+    case $_uxs in ''|0|*[!0-9]*) _uxs= ;; esac
     _uxg=$(sysctl -n net.ipv4.ip_local_port_range 2>/dev/null | head -n 1)
     { printf '%s\n' "$_uxr" | sed -n 's/^\(ufw .*\)$/rule \1/p'
       for _uxp in tcp udp; do

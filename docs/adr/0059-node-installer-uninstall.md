@@ -70,9 +70,10 @@ unchanged (keys added since, as an upgrade of `openssh-server` makes them, are f
 `--access-confirmed` it must be the session that runs the command (`SSH_CONNECTION`). Without it the timer brings back the
 access of before the uninstall and `--apply` changes it again. UFW that the installation switched on is switched off
 before its rules go, which closes nothing, and stays on while it keeps closed a rule or a TCP or UDP listener (by address
-and port) that came later. A UDP client socket of the system itself is no such listener: it is in the local port range
-(`ip_local_port_range`) and held only by the main process of `systemd-timesyncd`, `systemd-resolved` or
-`systemd-networkd` (as systemd reports it; a process name is not proof), which take a new port after every restart. When
+and port) that came later. The UDP client socket of `systemd-timesyncd` is no such listener: it is in the local port
+range (`ip_local_port_range`) and held only by the main process of that unit (as systemd reports it; a process name is not
+proof), which takes a new port after every restart and has no server mode. `systemd-resolved` is not exempt, since
+`DNSStubListenerExtra` can make it serve on any port, and the DHCP client of `systemd-networkd` uses the fixed port 68. When
 one SSH file the installation wrote was changed by somebody else, the access stays whole (the mode and owner of `~/.ssh`
 too) and the result is partial. An account, keys or a sudo membership the installation gave go only after such a login,
 also when no SSH file changes (`SSH_PHASE=user`): root may have been closed meanwhile. While UFW cannot be put back yet,
