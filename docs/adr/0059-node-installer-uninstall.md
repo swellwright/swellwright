@@ -65,13 +65,18 @@ settings, Docker (not stopped while it runs containers of others), the access, a
 **The access.** SSH files, and UFW rules while UFW stays on, change only under the rollback timer of the `ssh` step (300 s,
 counting again after a reboot), with `sshd -t` and the login settings of `sshd -T` as before the installation. The change
 is final only when the journal of sshd shows a login of root accepted after the change from another address than loopback
-(with the password when that was the access before), while the host keys are those of the record; with
+(with the password when that was the access before), while every host key of the record (each one recorded) is still there
+unchanged (keys added since, as an upgrade of `openssh-server` makes them, are fine); with
 `--access-confirmed` it must be the session that runs the command (`SSH_CONNECTION`). Without it the timer brings back the
 access of before the uninstall and `--apply` changes it again. UFW that the installation switched on is switched off
 before its rules go, which closes nothing, and stays on while it keeps closed a rule or a TCP or UDP listener (by address
-and port) that came later. When one SSH file the installation wrote was changed by somebody else, the access stays whole
-(the mode and owner of `~/.ssh` too) and the result is partial. An account, keys or a sudo membership the installation
-gave go only after such a login, also when no SSH file changes (`SSH_PHASE=user`): root may have been closed meanwhile.
+and port) that came later. A UDP client socket of the system itself is no such listener: it is in the local port range
+(`ip_local_port_range`) and held only by the main process of `systemd-timesyncd`, `systemd-resolved` or
+`systemd-networkd` (as systemd reports it; a process name is not proof), which take a new port after every restart. When
+one SSH file the installation wrote was changed by somebody else, the access stays whole (the mode and owner of `~/.ssh`
+too) and the result is partial. An account, keys or a sudo membership the installation gave go only after such a login,
+also when no SSH file changes (`SSH_PHASE=user`): root may have been closed meanwhile. While UFW cannot be put back yet,
+no login can show the access of before, so they stay and the result is partial; a later run tries UFW again.
 
 **What stays on purpose.** Installed and upgraded packages, the kernel, caches and the node image, the journals (journal
 archives that journald removed under the size limit of the installation while it was in force are a declared irreversible

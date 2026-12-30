@@ -134,6 +134,8 @@ RE_PATH='^/[A-Za-z0-9._/@+=,:-]+$'
 R=${SW_TEST_ROOT:-}
 CONF_FILE=$R/etc/swellwright-node-installer.conf
 LOG_FILE=$R/var/log/swellwright-node-installer.log
+# The journal by name, also in a run that does not write it (LOG_FILE is /dev/null then).
+LOG_FILE_REAL=$LOG_FILE
 LOCK_FILE=$R/run/swellwright-node-installer.lock
 # The state of the installer's own operations, and nothing else: a directory of root with mode 700 (see state_ready). It holds
 # the marks of configurations written but not yet applied (pending/), the staging copies of the files being written (stage/,
@@ -1166,7 +1168,7 @@ UNDO_NODENET=$UNDO_DIR/node-network
 UNDO_NODEDONE=$UNDO_DIR/node-gone
 # What stays after a complete uninstall: when, which installation, nothing else.
 UNDO_RECEIPT=$STATE_DIR/receipt
-UNDO_FORMAT=1
+UNDO_FORMAT=2
 # record: this run records; legacy: an older installer left its traces without a record (nothing is recorded); off: neither.
 UNDO_MODE=off
 # The ID of the installation (the label of the node container), when this run records.
@@ -1388,10 +1390,24 @@ undo_sshd_now() {
         END { for (k in v) print k, v[k] }' | LC_ALL=C sort
 }
 
-# The public host keys and the machine ID, as checksums: the record belongs to this server.
-undo_host_sig() {
-    _uhs=$(cat "$R"/etc/ssh/ssh_host_*_key.pub 2>/dev/null) || _uhs=
-    if [ -z "$_uhs" ]; then echo none; else printf '%s\n' "$_uhs" | cksum | tr ' ' _; fi
+# The public host keys (each one) and the machine ID, as checksums: the record belongs to this server.
+# undo_host_keys: a line for each public SSH host key: its file name and the checksum of its content, sorted.
+undo_host_keys() {
+    for _uhk in "$R"/etc/ssh/ssh_host_*_key.pub; do
+        [ -f "$_uhk" ] || continue
+        printf '%s %s\n' "${_uhk##*/}" "$(cksum <"$_uhk" | tr ' ' _)"
+    done | LC_ALL=C sort
+}
+# undo_host_keys_kept: every host key recorded when the installation began is still there, unchanged: those are the keys the
+# operator knows the server by. More keys are fine (an upgrade of openssh-server makes the types a server lacks).
+undo_host_keys_kept() {
+    _uhf=$(undo_meta hostkeys)
+    undo_word "$_uhf" && [ -f "$UNDO_DATA/$_uhf" ] || return 1
+    _uhn=$(undo_host_keys)
+    while read -r _uhk _uhc; do
+        [ -n "$_uhk" ] || continue
+        printf '%s\n' "$_uhn" | grep -qxF -- "$_uhk $_uhc" || return 1
+    done <"$UNDO_DATA/$_uhf"
 }
 undo_machine_sig() {
     if [ -s "$R/etc/machine-id" ]; then cksum <"$R/etc/machine-id" | tr ' ' _; else echo none; fi
@@ -1481,9 +1497,11 @@ EOF
             die "Cannot record the installed packages (a full disk?); nothing was changed"
         undo_put packages "${_uip##*/}"
     fi
+    _uik=$(umask 077; mktemp "$UNDO_DATA/k.XXXXXX") && undo_host_keys >"$_uik" ||
+        die "Cannot record the SSH host keys (a full disk?); nothing was changed"
     _uim=$(umask 077; mktemp "$UNDO_DIR/.meta.XXXXXX") || die "Cannot write ${UNDO_META#"$R"}"
     { printf 'format %s\nid %s\nartifact %s\nmachine %s\nhostkeys %s\nstarted %s\n' "$UNDO_FORMAT" "$_uiu" "$INSTALLER_VERSION" \
-        "$(undo_machine_sig)" "$(undo_host_sig)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$_uim" && mv -fT "$_uim" "$UNDO_META" &&
+        "$(undo_machine_sig)" "${_uik##*/}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$_uim" && mv -fT "$_uim" "$UNDO_META" &&
         sync -f "$UNDO_DIR"; } || { rm -f "$_uim"; die "Could not write the record of this installation (a full disk?); nothing was changed"; }
     UNDO_ID=$_uiu
     rm -f "$UNDO_RECEIPT"
@@ -1515,13 +1533,37 @@ ufw_exposure() {
     _uxr=$(LC_ALL=C ufw show added 2>/dev/null) || return 1
     _uxl=$(ss -tln 2>/dev/null) || return 1
     # UDP too: a UDP listener that came later would be exposed by ufw disable as much as a TCP one ("port N/udp").
-    _uxu=$(ss -uln 2>/dev/null) || return 1
+    _uxu=$(ss -ulnp 2>/dev/null) || return 1
+    # Except the client sockets of the system itself: systemd-timesyncd, -resolved and -networkd take a new port of the local
+    # range (ip_local_port_range) after every restart. Such a socket is not counted only when it is in that range and every
+    # process that holds it is the main process of one of these units (as systemd says: a process name can be anybody's).
+    _uxs=
+    for _uxn in systemd-timesyncd systemd-resolved systemd-networkd; do
+        _uxi=$(systemctl show -p MainPID --value "$_uxn.service" 2>/dev/null | head -n 1)
+        case $_uxi in ''|0|*[!0-9]*) ;; *) _uxs="$_uxs $_uxi" ;; esac
+    done
+    _uxg=$(sysctl -n net.ipv4.ip_local_port_range 2>/dev/null | head -n 1)
     { printf '%s\n' "$_uxr" | sed -n 's/^\(ufw .*\)$/rule \1/p'
       for _uxp in tcp udp; do
-          if [ "$_uxp" = tcp ]; then printf '%s\n' "$_uxl"; else printf '%s\n' "$_uxu"; fi | awk -v s="$([ "$_uxp" = tcp ] || echo /udp)" '
+          if [ "$_uxp" = tcp ]; then printf '%s\n' "$_uxl"; else printf '%s\n' "$_uxu"; fi | awk -v s="$([ "$_uxp" = tcp ] || echo /udp)" \
+              -v sys="$([ "$_uxp" = tcp ] || printf '%s' "$_uxs")" -v range="$_uxg" '
+              BEGIN { n = split(sys, x, " "); for (i = 1; i <= n; i++) own[x[i]] = 1
+                      lo = -1; if (split(range, r, " ") == 2 && r[1] ~ /^[0-9]+$/ && r[2] ~ /^[0-9]+$/) { lo = r[1] + 0; hi = r[2] + 0 } }
+              # The socket is a client of the system: in the local range, held by main processes of those units only.
+              function system_client(p,   u, k, q) {
+                  if (n == 0 || lo < 0 || p + 0 < lo || p + 0 > hi) return 0
+                  u = $0; if (!sub(/.*users:\(/, "", u)) return 0
+                  k = 0
+                  while (match(u, /pid=[0-9]+/)) {
+                      q = substr(u, RSTART + 4, RLENGTH - 4); if (!(q in own)) return 0
+                      k++; u = substr(u, RSTART + RLENGTH)
+                  }
+                  return k > 0
+              }
               NR > 1 && $4 ~ /:[0-9]+$/ {
                   a = $4; p = a; sub(/.*:/, "", p); h = substr(a, 1, length(a) - length(p) - 1); sub(/%.*/, "", h)
                   if (h ~ /^127\./ || h == "[::1]" || h == "::1" || h ~ /^\[::ffff:127\./) next
+                  if (s != "" && system_client(p)) next
                   print "port " h " " p s }'
       done
     } | LC_ALL=C sort -u
@@ -5338,6 +5380,7 @@ UNDO_DONE=0
 UNDO_BLOCK=
 UNDO_NODE_GONE=0
 UNDO_ACCESS_KEPT=0
+UNDO_HOMES_GONE=
 
 # undo_left TEXT: something of the installation stays (the result is partial).
 undo_left() {
@@ -6069,7 +6112,7 @@ undo_access_howto() {
 # (seconds since 1970) or later, from another computer, of root (with the password when that was the access before the
 # installation), the SSH host keys unchanged. MODE session: that login is the session of this command.
 undo_access_proof() {
-    [ "$(undo_meta hostkeys)" = "$(undo_host_sig)" ] || { echo "the SSH host keys are not the ones of the record"; return 0; }
+    undo_host_keys_kept || { echo "an SSH host key of the record is gone or changed"; return 0; }
     if [ -z "$R" ] && [ "$RUN_UID" != 0 ]; then echo "this command does not run as root"; return 0; fi
     command -v journalctl >/dev/null 2>&1 || { echo "journalctl is missing, so the new login cannot be read from the journal of sshd"; return 0; }
     _uaw='(password|publickey|keyboard-interactive/pam)'; undo_root_password_before && _uaw=password
@@ -6190,10 +6233,15 @@ undo_access_back() {
             armed\ *|changed\ *) note "an uninstall changed the access and waits for a new login to show it (or for its rollback): --apply goes on with that" ;;
         esac
         _uarisk=0; ! undo_access_risky || _uarisk=1
+        _ual0=$UNDO_LEFT
         undo_ufw_back
         # shellcheck disable=SC2086
         undo_files $SSH_RB_FILES
-        if [ "$_uarisk" = 1 ]; then
+        if [ "$_uarisk" = 0 ] && [ "$UNDO_LEFT" != "$_ual0" ] && undo_admin_goes; then
+            # As --apply: while UFW is not back, the administrative access of the installation stays.
+            UNDO_ACCESS_KEPT=1
+            undo_left "the administrative access the installation gave (accounts, keys, sudo): it stays until UFW is back and a new login shows the access of before the installation"
+        elif [ "$_uarisk" = 1 ]; then
             note "--apply changes the access under a rollback timer ($SSH_RB_SECONDS s, it counts again after a reboot), then a new login has to show it:"
             undo_access_howto
             note "Without a terminal, run in that new session: sh install.sh uninstall --apply --access-confirmed"
@@ -6255,7 +6303,15 @@ undo_access_back() {
     if ! undo_access_risky; then
         _ual0=$UNDO_LEFT
         undo_ufw_back
-        [ "$UNDO_LEFT" = "$_ual0" ] || return 0
+        if [ "$UNDO_LEFT" != "$_ual0" ]; then
+            # UFW is not back yet (a later run tries again): the access is not as before, so no new login can show it, and the
+            # administrative access of the installation stays with it, whatever is removed besides.
+            if undo_admin_goes; then
+                UNDO_ACCESS_KEPT=1
+                undo_left "the administrative access the installation gave (accounts, keys, sudo): it stays until UFW is back and a new login shows the access of before the installation"
+            fi
+            return 0
+        fi
         undo_access_settle
         return $?
     fi
@@ -6310,7 +6366,7 @@ undo_exceptions() {
         done
         [ -z "$_ueo" ] || undo_keep "once their apt sources are gone, these get no more updates:$_ueo"
     fi
-    undo_keep "upgraded packages, the kernel, the package and image caches (the image remnawave/node), the journals ($LOG_FILE)"
+    undo_keep "upgraded packages, the kernel, the package and image caches (the image remnawave/node), the journals (${LOG_FILE_REAL#"$R"})"
     undo_keep "the BBR module stays loaded until a reboot; runtime files under /run (the locks of the installer) go at the next reboot"
     if undo_has after /etc/systemd/journald.conf.d/99-sw.conf; then
         undo_keep "journal archives that journald removed under the size limit of the installation (SystemMaxUse) do not come back"
@@ -6336,6 +6392,8 @@ undo_dir_would_empty() {
     return 0
 }
 undo_users_back() {
+    # The homes of the accounts that go, as "HOME USER" lines: their copies of /etc/skel go with them (in --plan they are still there).
+    UNDO_HOMES_GONE=
     for _uun in $(undo_lines user | undo_reverse); do
         id "$_uun" >/dev/null 2>&1 || continue
         if [ "$UNDO_ACCESS_KEPT" = 1 ] && [ "$_uun" != "$CERT_USER" ]; then
@@ -6357,6 +6415,7 @@ undo_users_back() {
                 [ -f "$_uuf" ] && [ ! -L "$_uuf" ] && [ -f "$R/etc/skel/${_uuf##*/}" ] || continue
                 undo_do "remove ${_uuf#"$R"} (a copy of /etc/skel)" undo_rm "$_uuf" "$_uun" || :
             done
+            UNDO_HOMES_GONE="$UNDO_HOMES_GONE$_uuh $_uun$NL"
         fi
         undo_do "remove the account $_uun (created by the installation)" userdel "$_uun" || :
     done
@@ -6374,7 +6433,8 @@ undo_users_back() {
 undo_dirs_back() {
     for _udd in $(undo_lines dir | undo_reverse); do
         [ -d "$R$_udd" ] && [ ! -L "$R$_udd" ] || continue
-        if undo_dir_would_empty "$R$_udd"; then undo_do "remove the directory $_udd (created by the installation)" rmdir "$R$_udd" || :
+        _udu=$(printf '%s' "$UNDO_HOMES_GONE" | awk -v h="$R$_udd" '$1 == h { print $2; exit }')
+        if undo_dir_would_empty "$R$_udd" "$_udu"; then undo_do "remove the directory $_udd (created by the installation)" rmdir "$R$_udd" || :
         else undo_left "$_udd: a directory the installation created holds files that are not the installer's"; fi
     done
     _udm=$(undo_lines dirmeta)
@@ -6406,7 +6466,7 @@ undo_identity() {
     undo_safe || { echo "the record directory ${UNDO_DIR#"$R"} is not safe (a link, or not owned by root)"; return 1; }
     [ "$(undo_meta format)" = "$UNDO_FORMAT" ] || { echo "the record has another format than this installer reads"; return 1; }
     [ "$(undo_meta machine)" = "$(undo_machine_sig)" ] || { echo "the record was made on another server (the machine ID differs)"; return 1; }
-    [ "$(undo_meta hostkeys)" = "$(undo_host_sig)" ] || { echo "the SSH host keys of this server are not the ones it had when the installation began, so a new login could not show the access of before (put the old host keys back)"; return 1; }
+    undo_host_keys_kept || { echo "an SSH host key this server had when the installation began is gone or changed, so a new login could not show the access of before (put the old host keys back)"; return 1; }
     undo_word "$(undo_meta id)" || { echo "the record has no ID"; return 1; }
 }
 

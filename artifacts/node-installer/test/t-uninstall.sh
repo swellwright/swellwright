@@ -12,6 +12,10 @@ un_env() {
     printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHOSTKEYHOSTKEYHOSTKEYHOSTKEYHOSTKEYHOSTK root@node1\n' >"$R/etc/ssh/ssh_host_ed25519_key.pub"
     printf '0123456789abcdef0123456789abcdef\n' >"$R/etc/machine-id"
     printf '%s' "$SSHD_DEFAULT" >"$R/etc/ssh/sshd_config"
+    # As on Ubuntu: useradd -m and adduser copy these into a new home.
+    mkdir -p "$R/etc/skel"
+    printf '# ~/.bashrc\n' >"$R/etc/skel/.bashrc"; printf '# ~/.profile\n' >"$R/etc/skel/.profile"
+    printf '# ~/.bash_logout\n' >"$R/etc/skel/.bash_logout"
 }
 
 # un_snapshot NAME: what uninstall must give back, compared by un_same: the files of the fake root (content and mode), the
@@ -272,9 +276,45 @@ t_uninstall_refuses_a_record_of_another_server() {
     printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOTHERKEYOTHERKEYOTHERKEYOTHERKEYOTHERKEYOT root@x\n' >"$R/etc/ssh/ssh_host_ed25519_key.pub"
     run_un uninstall --apply --non-interactive
     assert_rc 1
-    assert_out "host keys"
+    assert_out "SSH host key this server had when the installation began is gone or changed"
     [ -z "$(un_mutations)" ] || fail "a refused uninstall changed something: $(un_mutations)"
     assert_file "$R/etc/sysctl.d/99-sw-net.conf"
+}
+
+# R2 (Ubuntu 24.04): an image with RSA (and DSA) host keys only gets ECDSA and Ed25519 keys from the upgrade of openssh-server
+# that the installation runs. Keys added so are fine; every key of the record must still be there unchanged, and the new login
+# is checked against fingerprints that include the recorded ones. A record of the former format is refused, never passed.
+t_uninstall_accepts_host_keys_an_upgrade_added() {
+    un_env
+    rm -f "$R"/etc/ssh/ssh_host_*_key.pub
+    printf 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQRSAKEYRSAKEYRSAKEYRSAKEY root@node1\n' >"$R/etc/ssh/ssh_host_rsa_key.pub"
+    printf 'ssh-dss AAAAB3NzaC1kc3MAAACBAODSAKEYDSAKEYDSAKEYDSAKEY root@node1\n' >"$R/etc/ssh/ssh_host_dsa_key.pub"
+    run_inst system
+    assert_rc 0
+    printf 'ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYECDSAKEY root@node1\n' >"$R/etc/ssh/ssh_host_ecdsa_key.pub"
+    printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINEWKEYNEWKEYNEWKEYNEWKEY root@node1\n' >"$R/etc/ssh/ssh_host_ed25519_key.pub"
+    run_un uninstall --plan
+    [ "$RC" = 0 ] || { cat "$T/out" "$T/err" >&2; fail "plan with added host keys: exit code $RC"; }
+    assert_not_out "host key"
+    cp "$R/etc/ssh/ssh_host_rsa_key.pub" "$T/rsa"
+    printf 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQOTHERKEY root@node1\n' >"$R/etc/ssh/ssh_host_rsa_key.pub"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 1
+    assert_out "SSH host key this server had when the installation began is gone or changed"
+    [ -z "$(un_mutations)" ] || fail "a refused uninstall changed something: $(un_mutations)"
+    rm -f "$R/etc/ssh/ssh_host_rsa_key.pub"
+    run_un uninstall --apply --non-interactive
+    assert_rc 1
+    assert_out "SSH host key this server had when the installation began is gone or changed"
+    cp "$T/rsa" "$R/etc/ssh/ssh_host_rsa_key.pub"
+    sed 's/^format .*/format 1/' "$SWS/undo/meta" >"$T/meta"; cp "$T/meta" "$SWS/undo/meta"
+    run_un uninstall --plan
+    assert_rc 1
+    assert_out "another format"
+    sed 's/^format .*/format 2/' "$SWS/undo/meta" >"$T/meta"; cp "$T/meta" "$SWS/undo/meta"
+    run_un uninstall --apply --non-interactive
+    [ "$RC" = 0 ] || { cat "$T/out" "$T/err" >&2; fail "apply with added host keys: exit code $RC"; }
 }
 
 # ---------------------------------------------------------------- interruptions, a full disk, a stopped Docker
@@ -1438,4 +1478,129 @@ t_uninstall_keeps_docker_running_while_the_network_cannot_be_inspected() {
     run_un uninstall --apply --non-interactive
     assert_rc 0
     assert_called_like '^systemctl (stop|disable) docker'
+}
+
+# R3 (Ubuntu 24.04): systemd-timesyncd holds a UDP client socket on a port of the local range (ip_local_port_range) that changes
+# after every restart; the ss stub shows it so by default. Such a socket of the system's own clients is no new listener, so UFW
+# that the installation switched on goes off again. A socket in that range whose holder is not the main process of such a unit
+# (a process may take any name), one held by another process as well, and one of those units outside the range still count.
+un_ufw_on() {
+    un_env
+    have ufw
+    printf 'State Recv-Q Send-Q Local Address:Port Peer Address:Port\nLISTEN 0 4096 0.0.0.0:22 0.0.0.0:*\n' >"$STATE/ss"
+    run_inst firewall PANEL_ALLOW_IP=192.0.2.20
+    assert_rc 0
+    grep -q '^ufwon ' "$SWS/undo/log" || fail "UFW is not recorded as switched on by the installation"
+}
+un_udp() {
+    printf 'State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n' >"$STATE/ss_udp"
+    for _l in "$@"; do printf 'UNCONN 0 0 %s\n' "$_l" >>"$STATE/ss_udp"; done
+}
+t_uninstall_switches_ufw_off_past_the_clients_of_the_system() {
+    un_ufw_on
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    [ "$RC" = 0 ] || { cat "$T/out" "$T/err" >&2; fail "exit code $RC, expected 0"; }
+    assert_called 'ufw disable'
+    assert_line "$STATE/ufw_status" "Status: inactive"
+}
+un_ufw_other() {
+    un_ufw_on
+    case $1 in
+        forged) un_udp '0.0.0.0:40000 0.0.0.0:* users:(("systemd-timesyn",pid=999,fd=3))' ;;
+        shared) un_udp '0.0.0.0:40000 0.0.0.0:* users:(("systemd-timesyn",pid=612,fd=13),("nc",pid=999,fd=3))' ;;
+        outside) un_udp '0.0.0.0:5355 0.0.0.0:* users:(("systemd-timesyn",pid=612,fd=13))' ;;
+    esac
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    [ "$RC" = 4 ] || { cat "$T/out" "$T/err" >&2; fail "$1: exit code $RC, expected 4"; }
+    assert_out "it keeps closed what came after it"
+    assert_not_called 'ufw disable'
+    assert_line "$STATE/ufw_status" "Status: active"
+}
+t_uninstall_keeps_ufw_on_for_a_socket_under_a_borrowed_name() { un_ufw_other forged; }
+t_uninstall_keeps_ufw_on_for_a_client_socket_shared_with_another_process() { un_ufw_other shared; }
+t_uninstall_keeps_ufw_on_for_a_system_socket_outside_the_local_range() { un_ufw_other outside; }
+
+# R4 (SAFETY): the administrative access of the installation (an account, its keys, sudo) goes only after a new login shows the
+# access of before. While UFW the installation switched on cannot go off yet, no login can show that, so the access stays (exit
+# 4); once UFW is off, a run waits for the new login (3), and the run in that login removes the account.
+t_uninstall_keeps_the_administrator_while_ufw_is_not_back() {
+    un_ufw_on
+    run_inst ssh SSH_PHASE=user NEW_USER=admin2 NEW_USER_PUBKEY="$KEY2" NEW_USER_PASSWORD=SENTINELadminPASSWORD9
+    assert_rc 0
+    grep -qx admin2 "$STATE/sudo_members" || fail "admin2 is not in sudo"
+    un_udp '0.0.0.0:51820 0.0.0.0:*'
+    run_un uninstall --plan
+    assert_rc 0
+    assert_out "it stays until UFW is back"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    [ "$RC" = 4 ] || { cat "$T/out" "$T/err" >&2; fail "exit code $RC, expected 4"; }
+    assert_out "it stays until UFW is back"
+    assert_not_called_like '^(userdel|gpasswd)'
+    grep -qx admin2 "$STATE/users" || fail "admin2 went without a new login"
+    assert_file "$R/home/admin2/.ssh/authorized_keys"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_not_called_like '^(userdel|gpasswd)'
+    rm -f "$STATE/ss_udp"
+    run_un uninstall --apply --non-interactive
+    [ "$RC" = 3 ] || { cat "$T/out" "$T/err" >&2; fail "with UFW back: exit code $RC, expected 3"; }
+    assert_called 'ufw disable'
+    assert_not_called_like '^(userdel|gpasswd)'
+    un_login
+    : >"$STUB_LOG"
+    run_un uninstall --apply --access-confirmed
+    UN_CONN=
+    [ "$RC" = 0 ] || { cat "$T/out" "$T/err" >&2; fail "the confirming run: exit code $RC"; }
+    assert_called 'userdel admin2'
+    assert_no_secret SENTINELadminPASSWORD9
+}
+
+# The plan says what --apply does: the homes of the accounts that go, with their copies of /etc/skel (useradd -m and adduser
+# make them), go too, and the journal is named by its path, not by /dev/null (the plan writes none).
+t_uninstall_plan_removes_the_homes_with_their_skel_copies() {
+    un_env
+    un_full
+    run_inst ssh SSH_PHASE=user NEW_USER=admin2 NEW_USER_PUBKEY="$KEY2" NEW_USER_PASSWORD=SENTINELadminPASSWORD9
+    assert_rc 0
+    assert_file "$R/home/admin2/.bashrc"
+    assert_file "$R/home/certsync/.profile"
+    run_un uninstall --plan
+    assert_rc 0
+    assert_not_out "stays: /home/admin2"
+    assert_not_out "stays: /home/certsync"
+    assert_not_out "/dev/null"
+    assert_out "the journals (/var/log/swellwright-node-installer.log)"
+    printf 'mine\n' >"$R/home/admin2/notes.txt"
+    run_un uninstall --plan
+    assert_out "the account admin2: its home directory holds files that are not the installer's"
+}
+
+# R2: the new login is checked against the host keys of the record; keys added since do not stand in its way, a recorded key
+# changed between the run that waits for it and the confirming run does.
+t_uninstall_login_proof_with_host_keys_an_upgrade_added() {
+    un_env
+    run_inst ssh SSH_PHASE=user NEW_USER=admin2 NEW_USER_PUBKEY="$KEY2" NEW_USER_PASSWORD=SENTINELadminPASSWORD9
+    assert_rc 0
+    printf 'ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYECDSAKEY root@node1\n' >"$R/etc/ssh/ssh_host_ecdsa_key.pub"
+    run_un uninstall --apply --non-interactive
+    assert_rc 3
+    assert_out "check that the host key is one of these"
+    cp "$R/etc/ssh/ssh_host_ed25519_key.pub" "$T/ed"
+    printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOTHERKEYOTHERKEYOTHERKEYOTHERKEYOTHERKEYOT root@x\n' >"$R/etc/ssh/ssh_host_ed25519_key.pub"
+    un_login
+    : >"$STUB_LOG"
+    run_un uninstall --apply --access-confirmed
+    assert_rc 1
+    assert_out "SSH host key this server had when the installation began is gone or changed"
+    assert_not_called_like '^(userdel|gpasswd)'
+    cp "$T/ed" "$R/etc/ssh/ssh_host_ed25519_key.pub"
+    un_login
+    run_un uninstall --apply --access-confirmed
+    UN_CONN=
+    [ "$RC" = 0 ] || { cat "$T/out" "$T/err" >&2; fail "the confirming run: exit code $RC"; }
+    assert_called 'userdel admin2'
 }

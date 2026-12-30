@@ -293,6 +293,8 @@ echo "$_u" >>"$STUB_STATE/users"
 printf '%s' "$_c" >"$STUB_STATE/gecos_$_u"
 mkdir -p "$STUB_R/home/$_u"
 chmod 755 "$STUB_R/home/$_u"
+# -m copies /etc/skel into the new home, as useradd does.
+case " $* " in *" -m "*) [ ! -d "$STUB_R/etc/skel" ] || cp -R "$STUB_R/etc/skel/." "$STUB_R/home/$_u/" ;; esac
 exit 0
 EOF
     # runuser -u NAME -- COMMAND...: runs the command (as the user of the suite; the call records for whom).
@@ -308,6 +310,8 @@ echo "$_u" >>"$STUB_STATE/users"
 printf '%s,,,' "$_c" >"$STUB_STATE/gecos_$_u"
 mkdir -p "$STUB_R/home/$_u"
 chmod 755 "$STUB_R/home/$_u"
+# As adduser: the new home gets a copy of /etc/skel.
+[ ! -d "$STUB_R/etc/skel" ] || cp -R "$STUB_R/etc/skel/." "$STUB_R/home/$_u/"
 exit 0
 EOF
     mkstub usermod <<'EOF'
@@ -418,6 +422,11 @@ case "$1" in
                 if grep -qxF sw-node.service "$_active" 2>/dev/null; then echo active
                 else cat "$STUB_STATE/node_active_state" 2>/dev/null || echo inactive; fi ;;
             # The main process of a running nginx or HAProxy (101, 102 unless mainpid_UNIT says otherwise).
+            # The clients of the system: systemd-timesyncd runs as 612 unless mainpid_UNIT says otherwise.
+            'show -p MainPID --value systemd-'*)
+                _u=${5%.service}
+                if [ -f "$STUB_STATE/mainpid_$_u" ]; then cat "$STUB_STATE/mainpid_$_u"
+                else case $_u in systemd-timesyncd) echo 612 ;; *) echo 0 ;; esac; fi ;;
             'show -p MainPID --value '*)
                 _u=${5%.service}
                 if grep -qx "$_u" "$_active" 2>/dev/null; then
@@ -869,6 +878,7 @@ esac
 case "$*" in
     *tcp_congestion_control*) echo bbr ;;
     *default_qdisc*) echo fq ;;
+    *ip_local_port_range*) printf '32768\t60999\n' ;;
 esac
 exit 0
 EOF
@@ -932,8 +942,16 @@ EOF
     mkstub ss <<'EOF'
 case "$*" in
     *established*) cat "$STUB_STATE/ss_est" 2>/dev/null ;;
-    # ss_udp: the UDP listeners (none when it is not there).
-    -uln) if [ -f "$STUB_STATE/ss_udp" ]; then cat "$STUB_STATE/ss_udp"; else head -n 1 "$STUB_STATE/ss"; fi ;;
+    # ss_udp: the UDP listeners. Without it, as on Ubuntu: the client socket of systemd-timesyncd (main process 612), on a
+    # port of the local range that changes with every look (it gets a new one after every restart). -p adds the processes.
+    -uln|-ulnp)
+        if [ -f "$STUB_STATE/ss_udp" ]; then _l=$(cat "$STUB_STATE/ss_udp")
+        else
+            _n=$(cat "$STUB_STATE/ss_udp_n" 2>/dev/null || echo 0); _n=$((_n + 1)); echo "$_n" >"$STUB_STATE/ss_udp_n"
+            _l="$(head -n 1 "$STUB_STATE/ss")
+UNCONN 0 0 0.0.0.0:$((36000 + _n * 7)) 0.0.0.0:* users:((\"systemd-timesyn\",pid=612,fd=13))"
+        fi
+        if [ "$1" = -ulnp ]; then printf '%s\n' "$_l"; else printf '%s\n' "$_l" | sed 's/ users:(.*$//'; fi ;;
     *) cat "$STUB_STATE/ss" ;;
 esac
 exit 0
