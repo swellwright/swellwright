@@ -931,6 +931,8 @@ EOF
     mkstub ss <<'EOF'
 case "$*" in
     *established*) cat "$STUB_STATE/ss_est" 2>/dev/null ;;
+    # ss_udp: the UDP listeners (none when it is not there).
+    -uln) if [ -f "$STUB_STATE/ss_udp" ]; then cat "$STUB_STATE/ss_udp"; else head -n 1 "$STUB_STATE/ss"; fi ;;
     *) cat "$STUB_STATE/ss" ;;
 esac
 exit 0

@@ -38,16 +38,22 @@ killed between its line and the write); otherwise it stays and is named. A file 
 yet, or one whose write a rollback of its run took back (the SSH rollback marks it), is not the installer's: a change since
 then is somebody else's, and its copy is recorded again before the next write. The node container is removed only by its
 recorded ID or by the installation label with this installation's ID, its network only by its recorded ID or as the
-network of that container; accounts only with their recorded user ID and a home that holds nothing else; UFW and
+network of that container; accounts only with their recorded user ID, the comment of the installation and a home that
+holds nothing else; UFW and
 `DOCKER-USER` rules only when the record shows the installation added them. A run killed between an effect and its line
 leaves no proof by name: an account the installation creates carries the comment `Swellwright installation ID`, and only
 that comment stands in for a missing user-ID line; a network that may have appeared without a container and an apt source
 an interrupted `add-apt-repository` may have added are named and kept (exit code `4`), never taken by a name, a path
 pattern or a Compose label. A service (nginx, HAProxy, fail2ban, Docker) is the installation's only once its step was about
 to change it (install its package, write its configuration, enable or start it); a step that stopped earlier leaves it
-alone. The ACL stays while any other container's host port (its bindings now, or at its next start) is the API port;
-Docker's `publish=` filter is not used, because it matches the port inside the container. UFW counts as off only when
-`ufw status` says `inactive`; an error proves nothing.
+alone; the state of nginx and HAProxy before the installation is the one their step takes right before its first change.
+One the installation brought that also serves configuration of somebody else (a file in `/etc/nginx` or `/etc/haproxy`
+that was neither there when it brought the package nor written by it) keeps running after a checked reload; when that
+cannot be told apart it is not stopped and the result is partial. The ACL stays while any other container's host port
+(its bindings now, or at its next start) is the API port, and while the `docker` command is missing (unless Docker is
+gone: no `dockerd` and no `DOCKER-USER` chain); Docker's `publish=` filter is not used, because it matches the port
+inside the container. The node counts as gone only when nothing of it (its network either) stayed in any run. UFW counts
+as off only when `ufw status` says `inactive`; an error proves nothing, and the firewall step then changes no rule.
 
 **Order.** The node first: `sw-node.service` neither starts at boot nor runs and its unit goes, Docker no longer restarts
 the container, then the container is stopped and removed by ID. The ACL of the API port (unit, rules in one
@@ -62,8 +68,10 @@ is final only when the journal of sshd shows a login of root accepted after the 
 (with the password when that was the access before), while the host keys are those of the record; with
 `--access-confirmed` it must be the session that runs the command (`SSH_CONNECTION`). Without it the timer brings back the
 access of before the uninstall and `--apply` changes it again. UFW that the installation switched on is switched off
-before its rules go, which closes nothing. When one SSH file the installation wrote was changed by somebody else, the
-access stays whole and the result is partial.
+before its rules go, which closes nothing, and stays on while it keeps closed a rule or a TCP or UDP listener (by address
+and port) that came later. When one SSH file the installation wrote was changed by somebody else, the access stays whole
+(the mode and owner of `~/.ssh` too) and the result is partial. An account, keys or a sudo membership the installation
+gave go only after such a login, also when no SSH file changes (`SSH_PHASE=user`): root may have been closed meanwhile.
 
 **What stays on purpose.** Installed and upgraded packages, the kernel, caches and the node image, the journals (journal
 archives that journald removed under the size limit of the installation while it was in force are a declared irreversible
@@ -74,8 +82,11 @@ UFW off it does nothing), and a receipt of the uninstall.
 **Behaviour that keeps uninstall possible.** No forced journal vacuum; no password set on an account the installer did not
 create; a rerun stops instead of overwriting a file changed by somebody else after the installer wrote it; the host name
 is set with `hostnamectl set-hostname --static --transient`, which leaves the pretty host name untouched; the `certsync`
-step refuses an `/opt/certs` that held files before the installation, before any change, and a UFW `allow` that would
-replace a `deny`, `reject` or `limit` rule for the same traffic.
+step refuses an `/opt/certs` that held files before the installation (other than the installer's own temporary pair), before
+any change; the firewall step refuses a UFW `allow` that would replace a `deny`, `reject` or `limit` rule for the same
+traffic (comments do not count) and a rule allowed in one address family only; the Docker and nginx steps replace only a
+source of the vendor's public repository (a private mirror may hold a token in its path); journald gets a size limit and no
+limit by age.
 
 ## Consequences
 
