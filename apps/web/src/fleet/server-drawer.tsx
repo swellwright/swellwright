@@ -55,6 +55,7 @@ import { QueryErrorCard } from '../security/query-error.js';
 import { useLastDefined } from '../security/use-last-defined.js';
 import { confirmAction, notifySuccess } from '../shell/feedback.js';
 import { BaselineCard } from '../baseline/baseline-card.js';
+import { EnrollmentSection } from '../enrollment/enrollment-section.js';
 import { AccessCard } from './access-card.js';
 import { ArtifactsCard } from './artifacts-card.js';
 import { useCountries } from './countries.js';
@@ -512,6 +513,7 @@ function ServerBody({
         </form>
         {server ? (
           <>
+            <EnrollmentSection active={drawerOpen} permissions={permissions} server={server} />
             <HostKeysCard canWrite={canWrite} onChanged={refreshAccess} server={server} />
             <AccessCard
               canReadVault={canReadVault}

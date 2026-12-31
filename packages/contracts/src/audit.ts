@@ -73,6 +73,10 @@ export const AUDIT_ACTIONS = [
   'server.access.removed',
   'server.access.verified',
   'server.facts.refreshed',
+  // Enrolling a clean server (ADR 0060). The intent is written before the login, the end after it.
+  'enrollment.host_key.confirmed',
+  'enrollment.preflight.intended',
+  'enrollment.preflight.finished',
   'script.created',
   'script.updated',
   'script.deleted',

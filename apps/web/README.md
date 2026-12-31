@@ -15,3 +15,7 @@ pnpm --filter @swellwright/web exec vite --host 127.0.0.1 --port 5199 --strictPo
 ```
 
 Then open `http://127.0.0.1:5199/dev/m4a-preview.html`. The selector at the bottom right switches between the scenarios without a reload. A reload of the address it has moved to loads the product page, which has no stub: open the preview address again. Stop the server with Ctrl+C.
+
+## Looking at the first steps of connecting a clean server (ADR 0060)
+
+`dev/enrollment-preview.html?scenario=<name>` opens the server drawer with the four cards (confirm the key, check, place the helper, activate) over made-up servers (`dev/enrollment-scenarios.ts`, parsed by the contract's schemas; documentation address `192.0.2.10`, invented fingerprints, no password). The same rules hold: nothing reaches an API, any unknown call is a 404, and confirming a key, approving a password or running a check are not answered at all. The scenarios are `unconfirmed`, `password-not-approved`, `ready-with-warnings`, `blocked-with-unchecked`, `changed-key` (the page reads the key by itself and shows the one that differs), `in-progress` and `lost`; the selector at the bottom right switches between them with a reload. Serve it as above and open `http://127.0.0.1:5199/dev/enrollment-preview.html?scenario=ready-with-warnings`. The session is an owner with the permissions of the screen. The product build does not contain these files.

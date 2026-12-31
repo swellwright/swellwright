@@ -11,6 +11,7 @@ import {
   revokeSshSecretDestination,
   StepUpCancelledError,
 } from '../api.js';
+import { enrollmentQueryKey } from '../enrollment/enrollment-model.js';
 
 export interface SshDestinationIdentity {
   readonly revision: number;
@@ -44,6 +45,20 @@ export function sshDestinationAccess(permissions: readonly Permission[]) {
 export function sshDestinationQueryKey(serverId: string) {
   // The vault already invalidates this prefix on changes to secrets, including name and expiry.
   return ['vault', 'ssh-destinations', serverId] as const;
+}
+
+/**
+ * What an approval or a revocation makes stale: the list of the approvals itself, and the first steps of connecting a
+ * clean server, which read the approval of the password from their own state (ADR 0060).
+ */
+export async function refreshAfterDestinationReview(
+  client: {
+    invalidateQueries(filters: { queryKey: readonly unknown[]; exact?: boolean }): Promise<unknown>;
+  },
+  serverId: string,
+): Promise<void> {
+  await client.invalidateQueries({ queryKey: sshDestinationQueryKey(serverId), exact: true });
+  await client.invalidateQueries({ queryKey: enrollmentQueryKey(serverId), exact: true });
 }
 
 export function sshDestinationActions(entry: ServerSecretDestination, hasPins: boolean) {

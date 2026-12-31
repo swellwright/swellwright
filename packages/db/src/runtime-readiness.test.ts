@@ -5,6 +5,7 @@ import pg from 'pg';
 
 import { Database } from './database.js';
 import { shippedMigrations } from './migrations.js';
+import { ENROLLMENT_TABLES } from './enrollment-catalog.js';
 import { M4A_AUDIT_ROUTINE, M4A_ROUTINE, M4A_TABLES, m4aTriggers } from './m4a-catalog.js';
 import { RUNTIME_MIGRATION_COLUMNS, RUNTIME_TABLE_PRIVILEGES } from './runtime-acl.js';
 
@@ -55,6 +56,11 @@ function fixture() {
   const copy = { copy_tables: 3, copy_shape: true };
   // And about the eleven M4a record tables.
   const m4a = { m4a_tables: M4A_TABLES.length, m4a_shape: true };
+  // And about the three enrollment record tables (ADR 0060).
+  const enrollment = {
+    enrollment_tables: ENROLLMENT_TABLES.length as number,
+    enrollment_shape: true,
+  };
   const names: string[] = [];
   let hang = false;
   let fail = false;
@@ -81,6 +87,10 @@ function fixture() {
         assert.deepEqual(values, [schema, '410']);
         return Promise.resolve({ rows: [m4a] });
       }
+      if (text.includes('/* acl: enrollment shape */')) {
+        assert.deepEqual(values, [schema, '410']);
+        return Promise.resolve({ rows: [enrollment] });
+      }
       if (text.includes('/* acl: defaults */'))
         return Promise.resolve({ rows: [{ unsafe: false }] });
       if (text.includes('SELECT migration_name')) {
@@ -99,6 +109,7 @@ function fixture() {
     role,
     copy,
     m4a,
+    enrollment,
     objects,
     grants,
     names,
@@ -213,6 +224,33 @@ it('attests the M4a record catalog and refuses a missing or changed one even whe
     const wall = f.objects.findIndex(({ name }) => name === 'm4a_outcomes_append_only');
     f.objects.splice(wall, 1);
     await assert.rejects(database.assertRuntimeReady(), { code: 'DATABASE_ACL_INVALID' });
+  } finally {
+    await database.close();
+  }
+});
+
+it('attests the enrollment record catalog and refuses a missing or changed one even when history and grants are right', async (t) => {
+  t.mock.method(Database.prototype, 'assertReady', () => Promise.resolve());
+  const f = fixture();
+  f.names.push(...(await shippedMigrations()));
+  t.mock.method(pg.Pool.prototype, 'connect', () => Promise.resolve(f.client));
+  const database = new Database({ url, schema });
+  try {
+    await database.assertRuntimeReady();
+    assert.ok(f.sql.some((text) => text.includes('/* acl: enrollment shape */')));
+    for (const bad of [
+      { enrollment_shape: false },
+      { enrollment_tables: ENROLLMENT_TABLES.length - 1 },
+      { enrollment_tables: 0 },
+      { enrollment_tables: ENROLLMENT_TABLES.length + 1 },
+    ]) {
+      Object.assign(
+        f.enrollment,
+        { enrollment_tables: ENROLLMENT_TABLES.length, enrollment_shape: true },
+        bad,
+      );
+      await assert.rejects(database.assertRuntimeReady(), { code: 'DATABASE_ACL_INVALID' });
+    }
   } finally {
     await database.close();
   }

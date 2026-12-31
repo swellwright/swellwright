@@ -113,6 +113,14 @@ const CODE_BY_STATUS: Readonly<Record<number, ErrorCode>> = {
  * 403 with its own error code: the caller may do this, but not with a session that has not proved the second
  * factor lately (ADR 0017). A client answers it by asking for a code and trying again.
  */
+/** The code the API reports for an HTTP exception: the same mapping the exception filter applies. */
+export function codeOfHttpException(exception: HttpException): ErrorCode {
+  if (exception instanceof StepUpRequiredException) return 'step_up_required';
+  if (exception instanceof CodedHttpException) return exception.apiCode;
+  const status = exception.getStatus();
+  return CODE_BY_STATUS[status] ?? (status >= 500 ? 'internal_error' : 'bad_request');
+}
+
 export class StepUpRequiredException extends HttpException {
   constructor() {
     super('Confirm with a code from your authenticator, then try again.', HttpStatus.FORBIDDEN);

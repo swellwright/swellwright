@@ -2,7 +2,7 @@
 
 Pre-alpha, not a production release. Phases 1–3 are largely built, phase 4 has its engine
 core and protective slices but no workflow a person can start, and phases 5–10 have not
-begun. Status as of 2026-12-26, `main` at `c3657fb`. API description version: 0.36.0.
+begun. Status as of 2026-12-26, `main` at `c3657fb`. API description version: 0.37.0.
 Current code, contracts and accepted ADRs establish what is implemented; the design
 documents describe the target.
 
@@ -124,6 +124,26 @@ and the product still composes no executor.
 No route cancels, retries or resumes a run, and there is no real receiver; no action has
 been run and no host was contacted: the emulator proves nothing about a server, its clock or a
 restore.
+
+### The path from the product: seven blocks (block 1 built, the others planned)
+
+[ADR 0060](../adr/0060-first-enrollment-preflight.md) (proposed) records the order of the work that makes a clean server
+(address, `root`, password) a node from the console, and builds the first block:
+
+1. Confirm the host key by a person, then one login with the stored password and a read-only look at the server. **Built**
+   (the server drawer; three routes under `/servers/{id}/enrollment`; one migration). It changes nothing on a server. Proven
+   against an in-process SSH server, and against a real `sshd` by key login as an unprivileged user (CI `sshd` job); not run on
+   a real server, nor with the `root` password through PAM on Ubuntu 24.04.
+2. Place the inert helper. 3. Activate it. 4. Install the node through it. 5. Verify and Adopt. 6. Deploy and Rollback.
+   7. Redeploy and the acceptance of M4. **Not built.**
+
+Owner decisions of 2026-12-31 that the later blocks rest on: new panel objects may be created by one POST that is never
+repeated, a lost answer stops the step as `lost` for a human check, and a late empty unused object is accepted (that it is
+empty is an inference to verify on a disposable panel before block 6; changes to existing panel objects, such as a new
+address at Redeploy, are not covered and are asked about before block 7); the four-step connection screen is approved and
+the screens of the plan and of recovery are shown before block 5; what an uninstall leaves (packages, the kernel setting,
+caches, journals, the receipt, old journald archives) is accepted, while access, ACL, ports and others' files are always
+restored. ADR 0059 (node installer uninstall) is still proposed.
 
 The M4 rollback criterion ("restores the pre-run snapshot") is read as
 [ADR 0054](../adr/0054-m4-policy-admission-and-recovery.md) defines it: restore only the

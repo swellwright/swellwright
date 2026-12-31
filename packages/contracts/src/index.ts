@@ -5,6 +5,7 @@ export * from './baselines.js';
 export * from './checks.js';
 export * from './commands.js';
 export * from './dashboard.js';
+export * from './enrollment-preflight.js';
 export * from './errors.js';
 export * from './m4a.js';
 export * from './m4a-fixtures.js';

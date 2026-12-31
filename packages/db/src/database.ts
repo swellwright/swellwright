@@ -38,7 +38,15 @@ export interface DatabaseOptions {
   readonly connectTimeoutMs?: number;
   /** Overrides the connection URL's `schema` parameter; defaults to `public`. */
   readonly schema?: string;
+  /**
+   * How long after `close()` a connection may keep its socket open before the socket is destroyed, in milliseconds.
+   * `pool.end()` resolves when the clients have said goodbye, not when the server's end of the connection has arrived;
+   * a connection whose end never arrives would keep the process alive for ever.
+   */
+  readonly socketGraceMs?: number;
 }
+
+const SOCKET_GRACE_MS = 3000;
 
 /**
  * The application's connection to PostgreSQL: one Prisma client over one connection pool.
@@ -49,8 +57,11 @@ export class Database {
   private readonly pool: pg.Pool;
   private readonly schema: string;
   private closing: Promise<void> | undefined;
+  private readonly connected = new Set<pg.PoolClient>();
+  private readonly socketGraceMs: number;
 
   constructor(options: DatabaseOptions) {
+    this.socketGraceMs = options.socketGraceMs ?? SOCKET_GRACE_MS;
     const parsed = URL.parse(options.url);
     this.schema = options.schema ?? parsed?.searchParams.get('schema') ?? 'public';
     this.pool = new pg.Pool({
@@ -64,6 +75,10 @@ export class Database {
     });
     // The raw admission probe may use this pool before the adapter has installed its idle listener.
     this.pool.on('error', () => undefined);
+    this.pool.on('connect', (client) => {
+      this.connected.add(client);
+      client.once('end', () => this.connected.delete(client));
+    });
     const adapter = new PrismaPg(this.pool, { schema: this.schema });
     this.client = new PrismaClient({ adapter });
   }
@@ -148,7 +163,28 @@ export class Database {
   }
 
   close(): Promise<void> {
-    this.closing ??= this.client.$disconnect().finally(() => this.pool.end());
+    this.closing ??= this.client
+      .$disconnect()
+      .finally(() => this.pool.end())
+      .finally(() => {
+        this.destroyLingeringSockets();
+      });
     return this.closing;
+  }
+
+  /**
+   * Destroys the socket of every connection that has not ended `socketGraceMs` after the pool ended. The timer does
+   * not keep the process alive by itself: it fires only while such a socket does.
+   */
+  private destroyLingeringSockets(): void {
+    if (this.connected.size === 0) return;
+    setTimeout(() => {
+      for (const client of this.connected) {
+        const stream = (client as unknown as { connection?: { stream?: { destroy(): void } } })
+          .connection?.stream;
+        stream?.destroy();
+      }
+      this.connected.clear();
+    }, this.socketGraceMs).unref();
   }
 }

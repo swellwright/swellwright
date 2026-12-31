@@ -43,6 +43,32 @@ export type {
 export { SshConnection } from './connection.js';
 export type { SshConnectionEvents } from './connection.js';
 
+export {
+  ENROLLMENT_INSTALLER_VERSION,
+  ENROLLMENT_PROBE_MARKER,
+  ENROLLMENT_PROBE_MAX_OUTPUT_BYTES,
+  ENROLLMENT_PROBE_SCRIPT,
+  ENROLLMENT_PROBE_SCRIPT_SHA256,
+  ENROLLMENT_PROBE_VERSION,
+  enrollmentProbeCommand,
+  evaluatePreflight,
+  parseProbeOutput,
+  PREFLIGHT_CHECK_IDS,
+  runEnrollmentPreflight,
+} from './enrollment-preflight.js';
+export type {
+  ParsedProbe,
+  PreflightCheck,
+  PreflightCheckId,
+  PreflightConnection,
+  PreflightOs,
+  PreflightReading,
+  PreflightRun,
+  PreflightStatus,
+  PreflightValue,
+  ProbeFailure,
+} from './enrollment-preflight.js';
+
 export { fetchHostKey, fingerprintOf, hostKeyAlgorithmsPreferring } from './host-key.js';
 export type { FetchHostKeyOptions } from './host-key.js';
 

@@ -44,7 +44,8 @@ export function useStepUp(): StepUp {
 export function StepUpProvider({ children }: { children: ReactNode }) {
   // Every call that needs the code waits on the one dialog; none replaces another.
   const [waiters] = useState(() => new StepUpWaiters());
-  const opened = useSyncExternalStore(waiters.subscribe, waiters.isPending);
+  // The server snapshot (nothing is waiting) lets the dialog be drawn on the server, as the tests of the screens do.
+  const opened = useSyncExternalStore(waiters.subscribe, waiters.isPending, () => false);
   // The console goes away (signed out, the session ended): nothing is left waiting for a dialog that is gone, and a
   // request that asks for the code later fails at once instead of waiting for ever.
   useEffect(() => {

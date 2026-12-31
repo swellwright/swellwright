@@ -112,6 +112,8 @@ import { PluginsService } from './plugins/plugins.service.js';
 import { PluginRuntime } from './plugins/runtime.js';
 import { RolesController } from './roles.controller.js';
 import { ServerDestinationsService } from './servers/destinations.js';
+import { EnrollmentController } from './enrollment/enrollment.controller.js';
+import { EnrollmentService } from './enrollment/enrollment.service.js';
 import { ServerSshService } from './servers/server-ssh.service.js';
 import { ServersController } from './servers/servers.controller.js';
 import { ServersService } from './servers/servers.service.js';
@@ -219,6 +221,7 @@ export class AppModule implements OnApplicationShutdown {
         VaultController,
         PluginsController,
         ServersController,
+        EnrollmentController,
         CommandsController,
         ArtifactsController,
         PanelController,
@@ -261,6 +264,7 @@ export class AppModule implements OnApplicationShutdown {
         ServerDestinationsService,
         SshService,
         ServerSshService,
+        EnrollmentService,
         ScriptsService,
         CommandRunner,
         CommandRunsService,
