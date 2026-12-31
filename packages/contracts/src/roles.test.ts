@@ -225,6 +225,7 @@ describe('step-up authentication on routes', () => {
       'rotateDataKeys',
       'rotateKek',
       'rotateRecoveryKey',
+      'runServerEnrollmentPreflight',
       'sealVault',
       'setBaselineAssignments',
       'startBaselineRuns',

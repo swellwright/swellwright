@@ -18,6 +18,7 @@ import { QueryErrorCard } from '../security/query-error.js';
 import { confirmAction, notifyError, notifySuccess, notifyWarning } from '../shell/feedback.js';
 import { captureSshReviewFocus, type SshReviewFocus } from './ssh-destination-focus.js';
 import {
+  refreshAfterDestinationReview,
   reviewSshDestination,
   runSshDestinationReview,
   sshDestinationAccess,
@@ -251,7 +252,7 @@ export function SshDestinationsCard({
         isCurrent: () => !signal.aborted && !sessionEnded(),
         refresh: async () => {
           // If a sent write answered after the drawer closed, its cache still needs invalidating.
-          if (!sessionEnded()) await queryClient.invalidateQueries({ queryKey, exact: true });
+          if (!sessionEnded()) await refreshAfterDestinationReview(queryClient, serverId);
         },
       }),
     onSuccess: (outcome, { review, signal }) => {

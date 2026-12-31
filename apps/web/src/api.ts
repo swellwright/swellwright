@@ -32,6 +32,14 @@ import {
   type UpdateBaselineRequest,
   type ValidateBaselineResult,
   ValidateBaselineResultSchema,
+  type ConfirmHostKeyRequest,
+  type EnrollmentPreflightRequest,
+  type EnrollmentReport,
+  EnrollmentReportSchema,
+  type EnrollmentState,
+  EnrollmentStateSchema,
+  type HostKeyConfirmation,
+  HostKeyConfirmationSchema,
   type AcceptHostKeyRequest,
   type AcceptInvitationRequest,
   type AccessVerification,
@@ -702,6 +710,24 @@ export const acceptHostKey = (
 /** Logs in with one access entry and runs read-only probes. A login that does not work is a result. */
 export const verifyServerAccess = (id: string, accessId: string): Promise<AccessVerification> =>
   send('POST', `/servers/${id}/access/${accessId}/verify`, undefined, AccessVerificationSchema);
+
+/** Where the first enrollment of a server stands (ADR 0060); reading never connects to the server. */
+export const getServerEnrollment = (id: string): Promise<EnrollmentState> =>
+  send('GET', `/servers/${id}/enrollment`, undefined, EnrollmentStateSchema);
+
+/** A person confirms the host key they were shown (a signed-in session; a token cannot). */
+export const confirmServerHostKey = (
+  id: string,
+  request: ConfirmHostKeyRequest,
+): Promise<HostKeyConfirmation> =>
+  send('POST', `/servers/${id}/enrollment/confirm-host-key`, request, HostKeyConfirmationSchema);
+
+/** The one login and the one read-only look; a repeat of `requestId` never logs in again. Needs a fresh code. */
+export const runServerEnrollmentPreflight = (
+  id: string,
+  request: EnrollmentPreflightRequest,
+): Promise<EnrollmentReport> =>
+  send('POST', `/servers/${id}/enrollment/preflight`, request, EnrollmentReportSchema);
 
 /** Collects the facts of a server over SSH. */
 export const refreshServerFacts = (id: string): Promise<ServerFactsRecord> =>

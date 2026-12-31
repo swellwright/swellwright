@@ -33,6 +33,15 @@ export const ERROR_CODES = [
   'ssh_timeout',
   'ssh_failed',
   'facts_unreadable',
+  // Enrolling a clean server (ADR 0060). `enrollment_outcome_unknown` carries `details.reportId`: the login of that
+  // request may or may not have happened and is never repeated for it.
+  'enrollment_host_key_unconfirmed',
+  'enrollment_access_unsupported',
+  'enrollment_busy',
+  'enrollment_deadline',
+  'enrollment_outcome_unknown',
+  'enrollment_request_mismatch',
+  'enrollment_request_refused',
   // Commands and scripts (ADR 0038). `confirmation_required` carries `details: { level }`.
   'confirmation_required',
   // Artifacts and their distribution (ADR 0039). `artifact_hash_mismatch` carries `details`.

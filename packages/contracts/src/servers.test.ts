@@ -211,11 +211,12 @@ describe('the server routes', () => {
   const mine = (routes as readonly RouteDef[]).filter((route) => route.tags.includes('servers'));
 
   // Putting an artifact on a server and taking it off need the exec permission and a code (ADR 0039, 0038).
-  const EXEC = ['pushServerArtifact', 'removeServerArtifact'];
+  // The first-enrollment preflight logs in with the stored password: exec permission and a code too (ADR 0060).
+  const EXEC = ['pushServerArtifact', 'removeServerArtifact', 'runServerEnrollmentPreflight'];
   const DESTINATIONS = ['approveServerSecretDestination', 'revokeServerSecretDestination'];
 
   it('requires a step-up only for execution and changing secret approvals', () => {
-    assert.equal(mine.length, 22);
+    assert.equal(mine.length, 25);
     for (const route of mine) {
       const stepped = EXEC.includes(route.operationId) || DESTINATIONS.includes(route.operationId);
       assert.equal(route.stepUp, stepped ? true : undefined, route.operationId);

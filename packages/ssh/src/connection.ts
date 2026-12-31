@@ -131,6 +131,10 @@ class Collector {
     }
   }
 
+  markTruncated(): void {
+    this.truncated = true;
+  }
+
   end(): void {
     if (this.#callback !== undefined) {
       const text = this.#decoder.end();
@@ -207,6 +211,12 @@ export class SshConnection extends EventEmitter<SshConnectionEvents> {
    * a key that is not pinned raises `HostKeyMismatchError` and nothing else leaves this machine but the handshake.
    */
   static async connect(target: SshTarget): Promise<SshConnection> {
+    if (target.passwordOnly === true && target.auth.kind !== 'password') {
+      throw new SshInputError('A password-only connection needs a password.');
+    }
+    if (target.beforePassword !== undefined && target.passwordOnly !== true) {
+      throw new SshInputError('beforePassword needs passwordOnly.');
+    }
     const prepared = prepare(target);
     const policy = normalizePolicy(target.hostKey);
     const algorithms = toSsh2Algorithms(withPinnedKeyTypes(target.algorithms, policy));
@@ -221,12 +231,19 @@ export class SshConnection extends EventEmitter<SshConnectionEvents> {
       }
     }
 
+    if (target.signal?.aborted === true) throw new SshAbortError();
+
     return new Promise<SshConnection>((resolve, reject) => {
       const client = new Client();
       const socket = new Socket();
       let settled = false;
       let seenKey: ServerHostKey | undefined;
       let mismatch: HostKeyMismatchError | undefined;
+      let gateRefused = false;
+      let passwordOffered = false;
+      const onAbort = (): void => {
+        settle({ error: new SshAbortError('The connection was ended before it was ready.') });
+      };
 
       const onReady = (): void => {
         if (seenKey === undefined) {
@@ -239,13 +256,20 @@ export class SshConnection extends EventEmitter<SshConnectionEvents> {
       };
       const onClientError = (error: Ssh2ErrorLike): void => {
         settle({
-          error: mismatch ?? mapHandshakeError(error, prepared.connectTimeoutMs, prepared.secrets),
+          error:
+            mismatch ??
+            (gateRefused
+              ? new SshAbortError('The password was not sent: the time for the connection ran out.')
+              : mapHandshakeError(error, prepared.connectTimeoutMs, prepared.secrets)),
         });
       };
       const onClientClose = (): void => {
         settle({
           error:
-            mismatch ?? new SshConnectError('The connection closed before it was ready.', 'closed'),
+            mismatch ??
+            (gateRefused
+              ? new SshAbortError('The password was not sent: the time for the connection ran out.')
+              : new SshConnectError('The connection closed before it was ready.', 'closed')),
         });
       };
       const onSocketError = (error: Ssh2ErrorLike): void => {
@@ -266,6 +290,7 @@ export class SshConnection extends EventEmitter<SshConnectionEvents> {
         client.off('error', onClientError);
         client.off('close', onClientClose);
         socket.off('error', onSocketError);
+        target.signal?.removeEventListener('abort', onAbort);
         if ('key' in outcome) {
           resolve(new SshConnection(client, socket, prepared, outcome.key));
           return;
@@ -285,6 +310,7 @@ export class SshConnection extends EventEmitter<SshConnectionEvents> {
       client.on('error', onClientError);
       client.on('close', onClientClose);
       socket.on('error', onSocketError);
+      target.signal?.addEventListener('abort', onAbort, { once: true });
       socket.setNoDelay(true);
       socket.connect({ host: prepared.host, port: prepared.port });
 
@@ -304,6 +330,21 @@ export class SshConnection extends EventEmitter<SshConnectionEvents> {
           keepaliveInterval: prepared.keepaliveIntervalMs,
           keepaliveCountMax: prepared.keepaliveCountMax,
           tryKeyboard: false,
+          ...(target.passwordOnly === true
+            ? {
+                // Only the password method, once: no `none` request, no second method, and the gate is asked at the
+                // moment ssh2 is about to send the password.
+                authHandler: (): 'password' | false => {
+                  if (passwordOffered) return false;
+                  passwordOffered = true;
+                  if (target.beforePassword !== undefined && !target.beforePassword()) {
+                    gateRefused = true;
+                    return false;
+                  }
+                  return 'password';
+                },
+              }
+            : {}),
           ...(algorithms === undefined ? {} : { algorithms }),
           hostVerifier: (blob: Buffer): boolean => {
             seenKey = describeHostKey(blob);
@@ -466,6 +507,43 @@ export class SshConnection extends EventEmitter<SshConnectionEvents> {
       const maybeFinish = (): void => {
         if (channelClosed && stderrClosed) finish();
       };
+      // `stopAtOutputCap`: both streams count together, and the command is not waited for once the total passes the cap.
+      // Nothing past the cap is kept, and nothing past it reaches the callbacks.
+      let total = 0;
+      const take = (chunk: Buffer, collector: Collector): void => {
+        if (settled) return;
+        if (options.stopAtOutputCap !== true) {
+          collector.push(chunk);
+          return;
+        }
+        const room = maxBytes - total;
+        if (chunk.length <= room) {
+          total += chunk.length;
+          collector.push(chunk);
+          return;
+        }
+        if (room > 0) collector.push(chunk.subarray(0, room));
+        total = maxBytes;
+        collector.markTruncated();
+        settled = true;
+        cleanup();
+        out.end();
+        err.end();
+        try {
+          stream?.close();
+        } catch {
+          // The channel is already gone.
+        }
+        resolve({
+          code: null,
+          signal: null,
+          stdout: out.buffer(),
+          stderr: err.buffer(),
+          stdoutTruncated: out.truncated,
+          stderrTruncated: err.truncated,
+          durationMs: Math.round(performance.now() - startedAt),
+        });
+      };
 
       const unregister = this.#register(fail);
       const timer = setTimeout(() => {
@@ -504,10 +582,10 @@ export class SshConnection extends EventEmitter<SshConnectionEvents> {
           }
           stream = channel;
           channel.on('data', (chunk: Buffer) => {
-            out.push(chunk);
+            take(chunk, out);
           });
           channel.stderr.on('data', (chunk: Buffer) => {
-            err.push(chunk);
+            take(chunk, err);
           });
           channel.on('exit', (code: number | null, signal?: string) => {
             exit.code = code;

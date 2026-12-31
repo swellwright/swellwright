@@ -1821,3 +1821,63 @@ model M4aGuardRelease {
   @@unique([attemptId, kind], map: "m4a_guard_releases_kind_key")
   @@map("m4a_guard_releases")
 }
+
+// ---- Enrolling a clean server (ADR 0060, migration 20261231000000_enrollment_preflight) ----
+// History: the runtime login can add rows and never change or remove one. No foreign key to `servers`: the record of a
+// login outlives the server it was made to.
+
+/// A person, in a signed-in session, confirmed this host key for this revision of a server's destination.
+model EnrollmentConfirmation {
+  id                   String   @id @map("id") @db.Uuid
+  serverId             String   @map("server_id") @db.Uuid
+  destinationRevision  Int      @map("destination_revision")
+  algorithm            String   @db.VarChar(32)
+  fingerprintSha256    String   @map("fingerprint_sha256") @db.VarChar(50)
+  confirmedById        String   @map("confirmed_by_id") @db.Uuid
+  confirmedByName      String?  @map("confirmed_by_name") @db.VarChar(64)
+  confirmedAt          DateTime @default(now()) @map("confirmed_at") @db.Timestamptz(3)
+  /// The audit event that records this confirmation, written in the same transaction.
+  auditSeq             BigInt   @map("audit_seq")
+
+  @@unique([serverId, destinationRevision, fingerprintSha256, confirmedById], map: "enrollment_confirmations_key")
+  @@map("enrollment_confirmations")
+}
+
+/// The intent of one read-only look at a server: written, with its audit event, before the login. `requestId` is the
+/// client's, unique: a repeat of it never logs in again.
+model EnrollmentPreflightAttempt {
+  id                  String   @id @map("id") @db.Uuid
+  requestId           String   @unique(map: "enrollment_preflight_attempts_request_key") @map("request_id") @db.Uuid
+  serverId            String   @map("server_id") @db.Uuid
+  accessId            String   @map("access_id") @db.Uuid
+  destinationRevision Int      @map("destination_revision")
+  fingerprintSha256   String   @map("fingerprint_sha256") @db.VarChar(50)
+  scriptSha256        String   @map("script_sha256") @db.VarChar(64)
+  requestedById       String   @map("requested_by_id") @db.Uuid
+  requestedAt         DateTime @default(now()) @map("requested_at") @db.Timestamptz(3)
+  auditSeq            BigInt   @map("audit_seq")
+
+  result EnrollmentPreflightResult?
+
+  @@index([serverId, requestedAt], map: "enrollment_preflight_attempts_server_idx")
+  @@map("enrollment_preflight_attempts")
+}
+
+/// How an attempt ended. An attempt with no result is one whose outcome is not known.
+model EnrollmentPreflightResult {
+  attemptId  String   @id @map("attempt_id") @db.Uuid
+  finishedAt DateTime @default(now()) @map("finished_at") @db.Timestamptz(3)
+  durationMs Int      @map("duration_ms")
+  /// `checked`, `login_failed`, `unreadable` or `refused` (nothing was sent).
+  outcome    String   @db.VarChar(16)
+  errorCode  String?  @map("error_code") @db.VarChar(40)
+  loginError String?  @map("login_error") @db.VarChar(32)
+  verdict    String?  @db.VarChar(16)
+  /// The closed report of a `checked` attempt: checks, system, interpreter, clock. Never raw output.
+  report     Json?
+  auditSeq   BigInt   @map("audit_seq")
+
+  attempt EnrollmentPreflightAttempt @relation(fields: [attemptId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "enrollment_preflight_results_attempt_fkey")
+
+  @@map("enrollment_preflight_results")
+}

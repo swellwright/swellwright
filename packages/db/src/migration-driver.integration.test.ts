@@ -13,7 +13,11 @@ import { M4A_TABLES } from './m4a-catalog.js';
 import { coordinateMigration, migrationConfig } from './migrate-runtime.js';
 import { MIGRATION_KEY, MIGRATION_NAMESPACE, migrationPorts } from './migration-driver.js';
 import { shippedMigrations } from './migrations.js';
-import { aclIdentifier } from './runtime-acl.js';
+import {
+  aclIdentifier,
+  RUNTIME_MIGRATION_COLUMNS,
+  RUNTIME_TABLE_PRIVILEGES,
+} from './runtime-acl.js';
 
 const ownerUrl = process.env['SW_TEST_MIGRATION_OWNER_URL'];
 const runtimeUrl = process.env['SW_TEST_MIGRATION_RUNTIME_URL'];
@@ -109,19 +113,20 @@ it(
 /** Build the old catalog and checksum history with pinned Prisma and the unedited SQL prefix. */
 async function deployPredecessor(
   owner: URL,
-  through: 'send' | 'records' | 'copy' | 'snapshot' | 'launch' | 'secrets',
+  through: 'reads' | 'send' | 'records' | 'copy' | 'snapshot' | 'launch' | 'secrets',
 ): Promise<string[]> {
   const names = await shippedMigrations();
-  assert.equal(names.at(-1), '20261228120000_m4a_read_indexes');
-  assert.equal(names.at(-2), '20261228000000_m4a_send_results');
-  assert.equal(names.at(-3), '20261227000000_m4a_records');
-  assert.equal(names.at(-4), '20261201000000_artifact_copy_attempts');
-  assert.equal(names.at(-5), '20261129160000_panel_snapshot_equality');
-  assert.equal(names.at(-6), '20261128140000_command_launch_attempts');
-  assert.equal(names.at(-7), '20261126140000_secret_destinations');
+  assert.equal(names.at(-1), '20261231000000_enrollment_preflight');
+  assert.equal(names.at(-2), '20261228120000_m4a_read_indexes');
+  assert.equal(names.at(-3), '20261228000000_m4a_send_results');
+  assert.equal(names.at(-4), '20261227000000_m4a_records');
+  assert.equal(names.at(-5), '20261201000000_artifact_copy_attempts');
+  assert.equal(names.at(-6), '20261129160000_panel_snapshot_equality');
+  assert.equal(names.at(-7), '20261128140000_command_launch_attempts');
+  assert.equal(names.at(-8), '20261126140000_secret_destinations');
   const prefix = names.slice(
     0,
-    { send: -1, records: -2, copy: -3, snapshot: -4, launch: -5, secrets: -6 }[through],
+    { reads: -1, send: -2, records: -3, copy: -4, snapshot: -5, launch: -6, secrets: -7 }[through],
   );
   const root = await mkdtemp(join(tmpdir(), 'sw-coordinator-predecessor-'));
   const prisma = new URL('../prisma/', import.meta.url);
@@ -1096,6 +1101,268 @@ it(
       // A second run finds the managed layout and changes nothing.
       await runCoordinator(owner, runtime);
       assert.equal((await readIndexes()).length, 2);
+    } finally {
+      try {
+        if (created) await client.query(`DROP SCHEMA ${quoted} CASCADE`);
+      } finally {
+        await client.end();
+      }
+    }
+  },
+);
+
+it(
+  'upgrades the read-indexes predecessor with the three enrollment tables, and nothing else',
+  { skip: requiresPostgres },
+  async () => {
+    assert.ok(ownerUrl && runtimeUrl);
+    const owner = new URL(ownerUrl);
+    const runtime = new URL(runtimeUrl);
+    const schema = `sw_test_enrollment_${randomBytes(6).toString('hex')}`;
+    owner.searchParams.set('schema', schema);
+    runtime.searchParams.set('schema', schema);
+    const client = new pg.Client({ connectionString: owner.href, connectionTimeoutMillis: 3_000 });
+    const quoted = aclIdentifier(schema);
+    const history = `${quoted}."_prisma_migrations"`;
+    const TABLES = [
+      'enrollment_confirmations',
+      'enrollment_preflight_attempts',
+      'enrollment_preflight_results',
+    ];
+    const held = async (): Promise<string[]> =>
+      (
+        await client.query<{ name: string }>(
+          `SELECT c.relname::text AS name FROM pg_catalog.pg_class c
+            WHERE c.relnamespace = $1::regnamespace AND c.relname LIKE 'enrollment%' ORDER BY 1`,
+          [schema],
+        )
+      ).rows.map(({ name }) => name);
+    await client.connect();
+    let created = false;
+    try {
+      await client.query(`CREATE SCHEMA ${quoted}`);
+      created = true;
+      const prefix = await deployPredecessor(owner, 'reads');
+      assert.equal(prefix.at(-1), '20261228120000_m4a_read_indexes');
+      assert.deepEqual(await held(), []);
+      // A relation of the name of one of the new tables or indexes, of any kind, would make the migration fail inside
+      // the deploy and leave a failed row that blocks every retry: refused in preflight, with the history untouched.
+      const historyRows = async () =>
+        (
+          await client.query<Record<string, unknown>>(
+            `SELECT migration_name, checksum, finished_at, rolled_back_at, applied_steps_count
+               FROM ${history} ORDER BY migration_name`,
+          )
+        ).rows;
+      const kept = await historyRows();
+      for (const statement of [
+        [
+          'CREATE INDEX enrollment_confirmations_key ON {S}.runs (id)',
+          'DROP INDEX {S}.enrollment_confirmations_key',
+        ],
+        [
+          'CREATE SEQUENCE {S}.enrollment_preflight_results',
+          'DROP SEQUENCE {S}.enrollment_preflight_results',
+        ],
+        [
+          'CREATE TABLE {S}.enrollment_preflight_attempts_server_idx (a int)',
+          'DROP TABLE {S}.enrollment_preflight_attempts_server_idx',
+        ],
+      ] as const) {
+        await client.query(statement[0].replaceAll('{S}', quoted));
+        try {
+          let deployed = false;
+          await assert.rejects(
+            runCoordinator(owner, runtime, () => {
+              deployed = true;
+              assert.fail('Rejected preflight reached deploy.');
+            }),
+            { code: 'PREFLIGHT' },
+            statement[0],
+          );
+          assert.equal(deployed, false, statement[0]);
+          assert.deepEqual(await historyRows(), kept, statement[0]);
+        } finally {
+          await client.query(statement[1].replaceAll('{S}', quoted));
+        }
+      }
+      // The predecessor holds real rows, and the rights of every table of it are as they were: the upgrade adds the three
+      // tables and touches neither (rows by their content, rights by their text).
+      const populated = {
+        server: randomUUID(),
+        artifact: randomUUID(),
+      };
+      await client.query(
+        `INSERT INTO ${quoted}."servers" (id, name, address, updated_at)
+              VALUES ($1, 'enrollment-fixture', 'node.example.invalid', now())`,
+        [populated.server],
+      );
+      await client.query(
+        `INSERT INTO ${quoted}."server_artifacts"
+           (id, server_id, name, version, sha256, size, destination, remote_path, pushed_at)
+         VALUES ($1, $2, 'fixture-tool', '1.0.0', $3, 10, 'system', '/opt/swellwright/fixture-tool', now())`,
+        [populated.artifact, populated.server, 'a'.repeat(64)],
+      );
+      // A plain Prisma deploy leaves the predecessor with no right for the runtime login, as the real history is: the
+      // coordinator of the release before this one had granted them. They are granted the way it does (the table rights
+      // of the catalog, the schema, the columns of the history that the login reads), without the new tables.
+      const runtimeRole = aclIdentifier(decodeURIComponent(runtime.username));
+      const grants = [`GRANT USAGE ON SCHEMA ${quoted} TO ${runtimeRole}`];
+      for (const [table, rights] of Object.entries(RUNTIME_TABLE_PRIVILEGES)) {
+        if (TABLES.includes(table)) continue;
+        grants.push(
+          `GRANT ${rights.join(', ')} ON TABLE ${quoted}.${aclIdentifier(table)} TO ${runtimeRole}`,
+        );
+      }
+      // The history has no table right for the login, only its columns; the coordinator revoked the default ones first, so the
+      // table has its own list (the owner's entry) and not the null of an untouched table.
+      grants.push(
+        `REVOKE ALL PRIVILEGES ON TABLE ${history} FROM PUBLIC, ${runtimeRole}`,
+        `GRANT SELECT (${RUNTIME_MIGRATION_COLUMNS.map(aclIdentifier).join(', ')}) ON TABLE ${history} TO ${runtimeRole}`,
+      );
+      await client.query(grants.join(';\n'));
+      const survives = async () => ({
+        columns: (
+          await client.query<{ name: string; acl: string }>(
+            `SELECT a.attrelid::regclass::text || '.' || a.attname AS name, a.attacl::text AS acl
+               FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+              WHERE c.relnamespace = $1::regnamespace AND a.attacl IS NOT NULL ORDER BY 1`,
+            [schema],
+          )
+        ).rows,
+        servers: (await client.query(`SELECT * FROM ${quoted}."servers" ORDER BY id`)).rows,
+        artifacts: (await client.query(`SELECT * FROM ${quoted}."server_artifacts" ORDER BY id`))
+          .rows,
+        audit: (await client.query(`SELECT count(*)::int AS n FROM ${quoted}."audit_events"`)).rows,
+        rights: (
+          await client.query<{ name: string; acl: string | null }>(
+            `SELECT c.relname::text AS name, c.relacl::text AS acl FROM pg_catalog.pg_class c
+              WHERE c.relnamespace = $1::regnamespace AND c.relkind IN ('r', 'S', 'i')
+                AND c.relname NOT LIKE 'enrollment%' ORDER BY 1`,
+            [schema],
+          )
+        ).rows,
+      });
+      const before = await survives();
+      assert.equal(before.servers.length, 1);
+      assert.ok(before.rights.length > 10, 'the rights of the predecessor were read');
+      assert.ok(
+        before.rights.some(({ acl }) => acl !== null),
+        'the runtime login holds rights on the predecessor',
+      );
+      await runCoordinator(owner, runtime);
+      assert.deepEqual(
+        await survives(),
+        before,
+        'rows and rights of the predecessor are as they were',
+      );
+      assert.deepEqual(await held(), [
+        'enrollment_confirmations',
+        'enrollment_confirmations_key',
+        'enrollment_confirmations_pkey',
+        'enrollment_preflight_attempts',
+        'enrollment_preflight_attempts_pkey',
+        'enrollment_preflight_attempts_request_key',
+        'enrollment_preflight_attempts_server_idx',
+        'enrollment_preflight_results',
+        'enrollment_preflight_results_pkey',
+      ]);
+      const applied = await client.query<{ migration_name: string }>(
+        `SELECT migration_name FROM ${history} ORDER BY migration_name`,
+      );
+      assert.deepEqual(
+        applied.rows.map(({ migration_name }) => migration_name),
+        await shippedMigrations(),
+      );
+      // Nothing was written, and no existing table changed its rights or its rows.
+      for (const name of TABLES) {
+        assert.deepEqual(
+          (await client.query(`SELECT count(*)::int AS n FROM ${quoted}.${aclIdentifier(name)}`))
+            .rows,
+          [{ n: 0 }],
+          name,
+        );
+      }
+      const login = new pg.Client({
+        connectionString: runtime.href,
+        connectionTimeoutMillis: 3_000,
+      });
+      await login.connect();
+      try {
+        const attempts = `${quoted}.enrollment_preflight_attempts`;
+        const results = `${quoted}.enrollment_preflight_results`;
+        const id = randomUUID();
+        const fingerprint = `SHA256:${'A'.repeat(43)}`;
+        // The runtime login may add the intent and the result: history, never changed or removed.
+        await login.query(
+          `INSERT INTO ${attempts}
+             (id, request_id, server_id, access_id, destination_revision, fingerprint_sha256, script_sha256,
+              requested_by_id, audit_seq)
+           VALUES ($1, $2, $3, $4, 1, $5, $6, $7, 1)`,
+          [id, randomUUID(), randomUUID(), randomUUID(), fingerprint, 'a'.repeat(64), randomUUID()],
+        );
+        for (const statement of [
+          `UPDATE ${attempts} SET audit_seq = 2`,
+          `DELETE FROM ${attempts}`,
+          `TRUNCATE ${attempts}`,
+        ]) {
+          await assert.rejects(login.query(statement), { code: '42501' }, statement);
+        }
+        // A result follows an intent that exists, and carries the fields of its outcome and no others.
+        await assert.rejects(
+          login.query(
+            `INSERT INTO ${results} (attempt_id, duration_ms, outcome, error_code, audit_seq)
+             VALUES ($1, 5, 'refused', 'secret_expired', 2)`,
+            [randomUUID()],
+          ),
+          { code: '23503' },
+        );
+        await assert.rejects(
+          login.query(
+            `INSERT INTO ${results} (attempt_id, duration_ms, outcome, audit_seq) VALUES ($1, 5, 'refused', 2)`,
+            [id],
+          ),
+          { code: '23514' },
+        );
+        await assert.rejects(
+          login.query(
+            `INSERT INTO ${results} (attempt_id, duration_ms, outcome, verdict, audit_seq)
+             VALUES ($1, 5, 'login_failed', 'ready', 2)`,
+            [id],
+          ),
+          { code: '23514' },
+        );
+        await login.query(
+          `INSERT INTO ${results} (attempt_id, duration_ms, outcome, login_error, audit_seq)
+           VALUES ($1, 5, 'login_failed', 'authentication_failed', 2)`,
+          [id],
+        );
+        await assert.rejects(
+          login.query(
+            `INSERT INTO ${results} (attempt_id, duration_ms, outcome, login_error, audit_seq)
+             VALUES ($1, 5, 'login_failed', 'authentication_failed', 3)`,
+            [id],
+          ),
+          { code: '23505' },
+        );
+        // The same request ID twice is refused by the database, not by the application alone.
+        const request = randomUUID();
+        const again = (row: string) =>
+          login.query(
+            `INSERT INTO ${attempts}
+               (id, request_id, server_id, access_id, destination_revision, fingerprint_sha256, script_sha256,
+                requested_by_id, audit_seq)
+             VALUES ($1, $2, $3, $4, 1, $5, $6, $7, 3)`,
+            [row, request, randomUUID(), randomUUID(), fingerprint, 'b'.repeat(64), randomUUID()],
+          );
+        await again(randomUUID());
+        await assert.rejects(again(randomUUID()), { code: '23505' });
+      } finally {
+        await login.end();
+      }
+      // A second run finds the managed layout and changes nothing.
+      await runCoordinator(owner, runtime);
+      assert.equal((await held()).length, 9);
     } finally {
       try {
         if (created) await client.query(`DROP SCHEMA ${quoted} CASCADE`);

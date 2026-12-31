@@ -25,6 +25,7 @@ import {
   type ExecHandler,
 } from './test-support/index.js';
 import { TEST_PASSWORD, USERS, sleep, targetFor, until } from './test-util.js';
+import type { SshTarget } from './types.js';
 
 /** Answers a few scripted commands, so the tests do not depend on a real shell. */
 const scripted: ExecHandler = (channel, request, server) => {
@@ -984,5 +985,228 @@ describe('secrets stay out of everything printable', () => {
       await hanging.close();
       await server.close();
     }
+  });
+});
+
+describe('a password-only login (the preflight of a clean server)', () => {
+  const only = (over: Partial<SshTarget> = {}): Partial<SshTarget> => ({
+    passwordOnly: true,
+    ...over,
+  });
+
+  it('makes exactly one authentication request, the password: no "none" first, no second method', async () => {
+    const server = await TestSshServer.start({ users: USERS, exec: scripted });
+    try {
+      // What every other caller still does: ssh2 asks with "none" before it sends the password.
+      (await SshConnection.connect(targetFor(server))).close();
+      assert.ok(server.authAttempts.some((attempt) => attempt.method === 'none'));
+      server.authAttempts.length = 0;
+      const connection = await SshConnection.connect(targetFor(server, only()));
+      connection.close();
+      assert.deepEqual(
+        server.authAttempts.map((attempt) => [attempt.method, attempt.accepted]),
+        [['password', true]],
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('does not go on to another method after a refused password, and says it was refused', async () => {
+    const server = await TestSshServer.start({ users: USERS });
+    try {
+      await assert.rejects(
+        SshConnection.connect(
+          targetFor(server, only({ auth: { kind: 'password', password: 'wrong-one' } })),
+        ),
+        SshAuthError,
+      );
+      assert.deepEqual(
+        server.authAttempts.map((attempt) => [attempt.method, attempt.accepted]),
+        [['password', false]],
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('asks the gate once, at the moment before the password goes, after the host key was judged', async () => {
+    const server = await TestSshServer.start({ users: USERS });
+    try {
+      let asked = 0;
+      let seenBefore = -1;
+      await assert.rejects(
+        SshConnection.connect(
+          targetFor(
+            server,
+            only({
+              beforePassword: () => {
+                asked += 1;
+                seenBefore = server.authAttempts.length;
+                return false;
+              },
+            }),
+          ),
+        ),
+        SshAbortError,
+      );
+      assert.equal(asked, 1);
+      assert.equal(seenBefore, 0, 'nothing was sent before the gate');
+      assert.deepEqual(server.authAttempts, [], 'a refused gate sends nothing at all');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('lets a gate that answers true through, once, and never asks again for a refused password', async () => {
+    const server = await TestSshServer.start({ users: USERS });
+    try {
+      let asked = 0;
+      await assert.rejects(
+        SshConnection.connect(
+          targetFor(
+            server,
+            only({
+              auth: { kind: 'password', password: 'wrong-one' },
+              beforePassword: () => {
+                asked += 1;
+                return true;
+              },
+            }),
+          ),
+        ),
+        SshAuthError,
+      );
+      assert.equal(asked, 1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('never calls the gate for a host key that is not the pinned one', async () => {
+    const server = await TestSshServer.start({ users: USERS });
+    try {
+      let asked = 0;
+      await assert.rejects(
+        SshConnection.connect(
+          targetFor(
+            server,
+            only({
+              hostKey: { mode: 'pinned', fingerprints: [`SHA256:${'C'.repeat(43)}`] },
+              beforePassword: () => {
+                asked += 1;
+                return true;
+              },
+            }),
+          ),
+        ),
+        HostKeyMismatchError,
+      );
+      assert.equal(asked, 0);
+      assert.deepEqual(server.authAttempts, []);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('is ended by its signal in the middle of the handshake: the socket is destroyed, not waited for', async () => {
+    const stalling = await startStallingServer();
+    try {
+      const controller = new AbortController();
+      const started = Date.now();
+      const pending = SshConnection.connect({
+        host: '127.0.0.1',
+        port: stalling.port,
+        username: 'tester',
+        auth: { kind: 'password', password: TEST_PASSWORD },
+        hostKey: { mode: 'pinned', fingerprints: [`SHA256:${'E'.repeat(43)}`] },
+        connectTimeoutMs: 30_000,
+        passwordOnly: true,
+        signal: controller.signal,
+      });
+      setTimeout(() => {
+        controller.abort();
+      }, 120);
+      await assert.rejects(pending, SshAbortError);
+      assert.ok(Date.now() - started < 3000, 'the signal did not end the handshake');
+      await assert.rejects(
+        SshConnection.connect({
+          host: '127.0.0.1',
+          port: stalling.port,
+          username: 'tester',
+          auth: { kind: 'password', password: TEST_PASSWORD },
+          hostKey: { mode: 'discover' },
+          passwordOnly: true,
+          signal: AbortSignal.abort(),
+        }),
+        SshAbortError,
+      );
+    } finally {
+      await stalling.close();
+    }
+  });
+
+  it('refuses options that do not fit: a key with passwordOnly, a gate without it', async () => {
+    const server = await TestSshServer.start({ users: USERS });
+    try {
+      await assert.rejects(
+        async () =>
+          SshConnection.connect(
+            targetFor(server, only({ auth: { kind: 'key', privateKey: 'not-used' } })),
+          ),
+        SshInputError,
+      );
+      await assert.rejects(
+        async () => SshConnection.connect(targetFor(server, { beforePassword: () => true })),
+        SshInputError,
+      );
+      assert.deepEqual(server.authAttempts, []);
+    } finally {
+      await server.close();
+    }
+  });
+});
+
+describe('a command that is ended at the output cap', () => {
+  let server: TestSshServer;
+  let connection: SshConnection;
+  before(async () => {
+    server = await TestSshServer.start({ users: USERS, exec: scripted });
+    connection = await SshConnection.connect(targetFor(server));
+  });
+  after(async () => {
+    connection.close();
+    await server.close();
+  });
+
+  it('counts both streams together, keeps and shows nothing past the cap, and does not wait for the command', async () => {
+    let streamed = 0;
+    const result = await connection.exec('big', {
+      maxOutputBytes: 1000,
+      stopAtOutputCap: true,
+      onStdout: (chunk) => {
+        streamed += chunk.length;
+      },
+      onStderr: (chunk) => {
+        streamed += chunk.length;
+      },
+      timeoutMs: 5000,
+    });
+    assert.ok(result.stdout.length + result.stderr.length <= 1000, 'the two together are bounded');
+    assert.ok(streamed <= 1000, 'nothing past the cap reaches the callbacks');
+    assert.ok(result.stdoutTruncated || result.stderrTruncated);
+    assert.ok(result.durationMs < 4000);
+    // The connection is still good for another command.
+    assert.equal((await connection.exec('hello')).stdout, 'hello\n');
+  });
+
+  it('stops at the cap when one stream alone is endless, and leaves the other commands alone', async () => {
+    const result = await connection.exec('big', { maxOutputBytes: 299_999, stopAtOutputCap: true });
+    assert.equal(result.stdoutTruncated, true);
+    assert.ok(result.stdout.length + result.stderr.length <= 299_999);
+    // Without the option each stream has its own cap, as before.
+    const plain = await connection.exec('big', { maxOutputBytes: 1000 });
+    assert.equal(plain.stdout.length, 1000);
+    assert.equal(plain.stderr.length, 1000);
   });
 });

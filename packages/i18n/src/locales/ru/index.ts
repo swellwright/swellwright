@@ -6,6 +6,7 @@ import { baseline } from './baseline.js';
 import { checks } from './checks.js';
 import { commands } from './commands.js';
 import { common } from './common.js';
+import { connect } from './connect.js';
 import { dashboard } from './dashboard.js';
 import { errors } from './errors.js';
 import { m4a } from './m4a.js';
@@ -46,4 +47,5 @@ export const ru = {
   dashboard,
   apiConsole,
   m4a,
+  connect,
 } as const;

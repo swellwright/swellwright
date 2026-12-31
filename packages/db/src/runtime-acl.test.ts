@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { it } from 'node:test';
 
+import { ENROLLMENT_TABLES } from './enrollment-catalog.js';
 import { M4A_AUDIT_ROUTINE, M4A_ROUTINE, M4A_TABLES, m4aTriggers } from './m4a-catalog.js';
 import {
   applyRuntimeAcl,
@@ -99,6 +100,10 @@ function fixture() {
     m4a_records_shape: false,
     // The current catalog holds the two indexes of the reads under their names.
     read_index_names_taken: true,
+    // The enrollment records (ADR 0060) are the newest migration: all three tables, exact, under their names.
+    enrollment_tables: ENROLLMENT_TABLES.length as number,
+    enrollment_shape: true,
+    enrollment_names_taken: true,
     history_shape: true,
   };
   const drop = (list: readonly { kind: string; name: string }[]) => {
@@ -107,8 +112,19 @@ function fixture() {
       if (index >= 0) objects.splice(index, 1);
     }
   };
+  /** The catalog before the newest migration: the enrollment tables are not there yet. */
+  const withoutEnrollment = () => {
+    drop(ENROLLMENT_TABLES.map((name) => ({ kind: 'table', name })));
+    coordinator = {
+      ...coordinator,
+      enrollment_tables: 0,
+      enrollment_shape: false,
+      enrollment_names_taken: false,
+    };
+  };
   /** The indexes of the reads are not in the inventory (it lists no index): only the shape of the catalog tells. */
   const withoutReadIndexes = () => {
+    withoutEnrollment();
     coordinator = {
       ...coordinator,
       m4a_shape: false,
@@ -117,6 +133,7 @@ function fixture() {
     };
   };
   const withoutSendResults = () => {
+    withoutEnrollment();
     drop(SEND_RESULT_OBJECTS);
     coordinator = {
       ...coordinator,
@@ -128,6 +145,7 @@ function fixture() {
     };
   };
   const withoutM4aRecords = () => {
+    withoutEnrollment();
     drop(M4A_OBJECTS);
     coordinator = {
       ...coordinator,
@@ -166,7 +184,9 @@ function fixture() {
     refuseDefaults: () => {
       unsafeDefaults = true;
     },
-    /** The catalog before the newest migration: the send results as they were, without the indexes of the reads. */
+    /** The catalog before the newest migration: the current M4a catalog, without the enrollment tables. */
+    withoutEnrollment,
+    /** The catalog before that: the send results as they were, without the indexes of the reads. */
     withoutReadIndexes,
     /** The catalog before that: the M4a records as they were, without the send results. */
     withoutSendResults,
@@ -196,6 +216,7 @@ it('accepts a genuinely empty scope only for preflight, and a complete owned cat
     history_shape: false,
     launch_column: false,
     read_index_names_taken: false,
+    enrollment_names_taken: false,
   });
   assert.equal(await assertRuntimeMigrationScope(empty.client, schema, role, 'preflight'), 'empty');
   await assert.rejects(assertRuntimeMigrationScope(empty.client, schema, role, 'reconcile'), {
@@ -210,7 +231,17 @@ it('accepts a genuinely empty scope only for preflight, and a complete owned cat
     await assertRuntimeMigrationScope(full.client, schema, role, 'reconcile'),
     'managed',
   );
-  // Every predecessor layout lacks the indexes of the reads; none of them is accepted for reconcile.
+  // The newest migration adds the enrollment tables: without them the catalog is the layout before it, which
+  // reconcile does not accept.
+  full.withoutEnrollment();
+  assert.equal(
+    await assertRuntimeMigrationScope(full.client, schema, role, 'preflight'),
+    'pre_enrollment_preflight',
+  );
+  await assert.rejects(assertRuntimeMigrationScope(full.client, schema, role, 'reconcile'), {
+    reason: 'unexpected_catalog',
+  });
+  // Every layout before it lacks the indexes of the reads; none of them is accepted for reconcile.
   full.withoutReadIndexes();
   assert.equal(
     await assertRuntimeMigrationScope(full.client, schema, role, 'preflight'),
@@ -281,7 +312,14 @@ it('refuses, before the deploy, a name of an index of the reads that a relation 
           history_shape: false,
           launch_column: false,
           read_index_names_taken: false,
+          enrollment_names_taken: false,
         });
+      },
+    ],
+    [
+      'pre_enrollment_preflight',
+      (f) => {
+        f.withoutEnrollment();
       },
     ],
     [
@@ -327,15 +365,20 @@ it('refuses, before the deploy, a name of an index of the reads that a relation 
     const free = fixture();
     to(free);
     assert.equal(await assertRuntimeMigrationScope(free.client, schema, role, 'preflight'), layout);
-    const taken = fixture();
-    to(taken);
-    taken.coordinator({ read_index_names_taken: true });
-    for (const phase of ['preflight', 'bundled_preflight'] as const) {
-      await assert.rejects(assertRuntimeMigrationScope(taken.client, schema, role, phase), {
-        reason: 'unexpected_catalog',
-      });
+    for (const name of ['read_index_names_taken', 'enrollment_names_taken'] as const) {
+      // The indexes of the reads are legitimately there in the layout right before the enrollment tables.
+      if (name === 'read_index_names_taken' && layout === 'pre_enrollment_preflight') continue;
+      const taken = fixture();
+      to(taken);
+      taken.coordinator({ [name]: true });
+      // The enrollment names are the tables of the newest migration: a layout before it must not have them either.
+      for (const phase of ['preflight', 'bundled_preflight'] as const) {
+        await assert.rejects(assertRuntimeMigrationScope(taken.client, schema, role, phase), {
+          reason: 'unexpected_catalog',
+        });
+      }
+      assert.equal(taken.mutation(), undefined);
     }
-    assert.equal(taken.mutation(), undefined);
   }
   // The query looks at every relation of the schema by those two names, whatever its kind or table.
   const f = fixture();
@@ -346,7 +389,64 @@ it('refuses, before the deploy, a name of an index of the reads that a relation 
       "WHERE c.relname IN ('m4a_observations_run_event_idx', 'm4a_requests_rollback_of_run_idx')) AS read_index_names_taken",
     ),
   );
+  assert.ok(
+    coordinator?.text.includes(
+      "WHERE c.relname IN ('enrollment_confirmations', 'enrollment_preflight_attempts', 'enrollment_preflight_results', 'enrollment_confirmations_pkey', 'enrollment_confirmations_key', 'enrollment_preflight_attempts_pkey', 'enrollment_preflight_attempts_request_key', 'enrollment_preflight_attempts_server_idx', 'enrollment_preflight_results_pkey')) AS enrollment_names_taken",
+    ),
+  );
   assert.equal(await assertRuntimeMigrationScope(f.client, schema, role, 'reconcile'), 'managed');
+});
+
+it('refuses half-present, drifted or misplaced enrollment records before Prisma', async () => {
+  for (const change of [
+    // One table of the three is missing.
+    (f: ReturnType<typeof fixture>) => {
+      f.objects.splice(
+        f.objects.findIndex(({ name }) => name === 'enrollment_preflight_results'),
+        1,
+      );
+      f.coordinator({ enrollment_tables: ENROLLMENT_TABLES.length - 1 });
+    },
+    // Present and complete in the inventory, but not the exact shape (a column, a CHECK, a key, a trigger).
+    (f: ReturnType<typeof fixture>) => {
+      f.coordinator({ enrollment_shape: false });
+    },
+    // The inventory says present, the catalog count says absent.
+    (f: ReturnType<typeof fixture>) => {
+      f.coordinator({ enrollment_tables: 0 });
+    },
+    // A table of the three that is not owner-managed.
+    (f: ReturnType<typeof fixture>) => {
+      const index = f.objects.findIndex(({ name }) => name === 'enrollment_confirmations');
+      f.objects[index] = { kind: 'table', name: 'enrollment_confirmations', valid: false };
+    },
+    // The enrollment tables without the exact current M4a catalog under them.
+    (f: ReturnType<typeof fixture>) => {
+      f.coordinator({ m4a_shape: false, m4a_send_results_shape: true });
+    },
+    // A table that is not one of the three, with a name of that family.
+    (f: ReturnType<typeof fixture>) => {
+      f.objects.push({ kind: 'table', name: 'enrollment_extra', valid: true });
+    },
+  ]) {
+    const f = fixture();
+    change(f);
+    for (const phase of ['preflight', 'reconcile'] as const) {
+      await assert.rejects(assertRuntimeMigrationScope(f.client, schema, role, phase), {
+        reason: 'unexpected_catalog',
+      });
+    }
+    assert.equal(f.mutation(), undefined);
+  }
+  // A layout before them tolerates none of the tables, even one on its own.
+  for (const name of ENROLLMENT_TABLES) {
+    const f = fixture();
+    f.withoutEnrollment();
+    f.objects.push({ kind: 'table', name, valid: true });
+    await assert.rejects(assertRuntimeMigrationScope(f.client, schema, role, 'preflight'), {
+      reason: 'unexpected_catalog',
+    });
+  }
 });
 
 it('refuses a half-present, drifted or mismatched pair of copy tables before Prisma', async () => {
@@ -565,6 +665,7 @@ it('allows a missing bundled runtime only for the read-only catalog check', asyn
     history_shape: false,
     launch_column: false,
     read_index_names_taken: false,
+    enrollment_names_taken: false,
   });
   assert.equal(
     await assertRuntimeMigrationScope(f.client, schema, role, 'bundled_preflight'),
@@ -616,7 +717,7 @@ it('refuses foreign, partial, incompatible history and unexpected catalog rows b
 it('explicitly covers exactly the Prisma models and keeps audit append-only', async () => {
   const prisma = await readFile(new URL('../prisma/schema.prisma', import.meta.url), 'utf8');
   const models = [...prisma.matchAll(/^model \w+ \{([\s\S]*?)^\}/gmu)];
-  assert.equal(models.length, 55);
+  assert.equal(models.length, 58);
   const tables = models.map((model) => /@@map\("([^"]+)"\)/u.exec(model[1] ?? '')?.[1]);
   assert.deepEqual(Object.keys(RUNTIME_TABLE_PRIVILEGES).sort(), tables.sort());
   assert.deepEqual(RUNTIME_TABLE_PRIVILEGES['audit_events'], ['SELECT', 'INSERT']);

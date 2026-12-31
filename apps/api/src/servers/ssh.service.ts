@@ -6,9 +6,10 @@ import {
   hostKeyAlgorithmsPreferring,
   resolveTargetAddress,
   type ServerHostKey,
+  SshAbortError,
   SshAuthError,
   SshConnectError,
-  type SshConnection,
+  SshConnection,
   SshError,
   SshInputError,
   SshPool,
@@ -18,7 +19,7 @@ import {
 } from '@swellwright/ssh';
 
 import { type AppConfig } from '../config.js';
-import { CodedHttpException } from '../http.js';
+import { CodedHttpException, DestinationChangedException } from '../http.js';
 import { CONFIG } from '../tokens.js';
 import { VaultService, type UseOptions } from '../vault/vault.service.js';
 import { type SshDestinationRef, sshBinding } from './destinations.js';
@@ -103,6 +104,11 @@ export function sshProblem(error: unknown): SshProblem | null {
 export function sshException(problem: SshProblem): CodedHttpException {
   return new CodedHttpException(problem.status, problem.code, problem.message, problem.details);
 }
+
+/** The least time that must be left of a one-shot check, at the moment before it connects (`withAccessOnce`). */
+const MIN_REMAINING_BEFORE_LOGIN_MS = 15_000;
+/** The least time that must be left at the moment the password is about to be sent (the look itself needs some). */
+const MIN_REMAINING_BEFORE_PASSWORD_MS = 5_000;
 
 /**
  * Everything that opens a connection to a server (ADR 0037): the address policy is applied first, the pinned host key
@@ -234,6 +240,121 @@ export class SshService implements OnApplicationShutdown {
     } catch (error) {
       const problem = sshProblem(error);
       throw problem ? sshException(problem) : error;
+    }
+  }
+
+  /**
+   * One login, once (ADR 0060): like `withAccess`, but on a connection of its own that is never pooled, never reused
+   * and always closed, with one hard deadline over the connect and the operation together. `onlyFingerprints` are the
+   * only pinned keys the server may have (a person confirmed exactly that key): any other set is refused before a
+   * credential is sent. The operation runs once; a failure of the SSH layer is thrown as it is (`withAccess` maps it),
+   * so the caller can tell a login that did not work from a refusal that sent nothing.
+   */
+  async withAccessOnce<T>(
+    ref: SshDestinationRef,
+    onlyFingerprints: readonly string[],
+    deadlineMs: number,
+    operation: (session: SshSession, remainingMs: () => number) => Promise<T>,
+    /** When the deadline started: the moment the intent was committed, so that waiting for the vault counts too. */
+    startedAtMs: number = Date.now(),
+  ): Promise<T> {
+    const started = startedAtMs;
+    const { context: server, values } = await this.vault.takeBound(
+      { kind: 'server_access', id: ref.accessId },
+      undefined,
+      sshBinding(ref),
+    );
+    const [secret] = values;
+    if (secret === undefined || server.access.method !== 'password') {
+      throw new Error('The vault did not return the password of the access entry.');
+    }
+    if (
+      server.fingerprints.length !== onlyFingerprints.length ||
+      !onlyFingerprints.every((fingerprint) => server.fingerprints.includes(fingerprint))
+    ) {
+      throw new DestinationChangedException(
+        'The pinned host keys of the server are not the one that was confirmed. Nothing was sent.',
+        { serverId: server.serverId, revision: server.revision },
+      );
+    }
+    const remaining = (): number => Math.max(0, deadlineMs - (Date.now() - started));
+    const tooLate = (): CodedHttpException =>
+      new CodedHttpException(
+        409,
+        'enrollment_deadline',
+        'The time for this check ran out before a connection was made. Nothing was sent.',
+      );
+    // The time that is left must cover a connection and a look; otherwise nothing is sent (the gate that keeps a
+    // second check away lasts only as long as the deadline measured from the intent).
+    if (remaining() < MIN_REMAINING_BEFORE_LOGIN_MS) throw tooLate();
+    const host = await this.resolve(server.address);
+    if (remaining() < MIN_REMAINING_BEFORE_LOGIN_MS) throw tooLate();
+    const late = { expired: false };
+    const abort = new AbortController();
+    const target: SshTarget = {
+      host,
+      port: server.port,
+      username: server.access.username,
+      auth: { kind: 'password', password: secret },
+      hostKey: {
+        mode: 'pinned',
+        fingerprints: server.fingerprints,
+        keyTypes: server.hostKeyTypes,
+      },
+      connectTimeoutMs: Math.max(
+        1_000,
+        Math.min(this.config.ssh.connectTimeoutMs, remaining() - 10_000),
+      ),
+      // Exactly one password attempt, no `none` request before it and no other method after it, and the last look at
+      // the clock happens at the moment ssh2 is about to send it: a pause (the event loop, the resolver) before that
+      // moment cannot let the password out after the deadline.
+      passwordOnly: true,
+      beforePassword: () => !late.expired && remaining() >= MIN_REMAINING_BEFORE_PASSWORD_MS,
+      // The deadline ends the socket, in the middle of the handshake too.
+      signal: abort.signal,
+    };
+    let connection: SshConnection | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        late.expired = true;
+        abort.abort();
+        connection?.close();
+        reject(new SshTimeoutError('connect', deadlineMs));
+      }, remaining());
+    });
+    const run = (async (): Promise<T> => {
+      try {
+        connection = await SshConnection.connect(target);
+      } catch (error) {
+        // The password was held back or the socket was ended because the time ran out: that is the deadline.
+        if (error instanceof SshAbortError) throw new SshTimeoutError('connect', deadlineMs);
+        throw error;
+      }
+      if (late.expired) {
+        connection.close();
+        throw new SshTimeoutError('connect', deadlineMs);
+      }
+      return operation(
+        {
+          connection,
+          sudoPassword: undefined,
+          revision: server.revision,
+          access: { id: server.access.id, bindingRevision: server.access.bindingRevision },
+        },
+        remaining,
+      );
+    })();
+    // A late failure of the loser of the race is not an unhandled rejection.
+    run.catch(() => undefined);
+    try {
+      return await Promise.race([run, deadline]);
+    } catch (error) {
+      const problem = sshProblem(error);
+      throw problem ? sshException(problem) : error;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      connection?.close();
     }
   }
 }

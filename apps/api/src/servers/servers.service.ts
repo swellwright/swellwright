@@ -653,6 +653,14 @@ export class ServersService {
     scannedRevision: number,
     /** The revision the person saw, when the request named one. */
     expectedRevision: number | undefined,
+    /**
+     * Runs in the same transaction, under the same lock, once the key is pinned (or was): it sees the revision the pinning
+     * leaves and the keys that are pinned, and what it writes stands or falls with the pinning (ADR 0060).
+     */
+    inside?: (
+      tx: Prisma.TransactionClient,
+      state: { revision: number; pinnedFingerprints: string[]; created: boolean; replaced: number },
+    ) => Promise<void>,
   ): Promise<{ key: ServerHostKey; created: boolean; replaced: number }> {
     const result = await this.db.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(${SERVERS_LOCK_KEY})`;
@@ -680,6 +688,12 @@ export class ServersService {
       });
       const existing = pinned.find((key) => key.fingerprintSha256 === scanned.fingerprintSha256);
       if (existing) {
+        await inside?.(tx, {
+          revision: server.sshDestinationRevision,
+          pinnedFingerprints: pinned.map((key) => key.fingerprintSha256),
+          created: false,
+          replaced: 0,
+        });
         return { row: existing, created: false, replaced: 0 };
       }
       if (pinned.length > 0 && !replace) {
@@ -736,9 +750,15 @@ export class ServersService {
         },
         tx,
       );
-      await this.advanceDestination(tx, server, 'host_keys', actor, meta, {
+      const revision = await this.advanceDestination(tx, server, 'host_keys', actor, meta, {
         host_keys_added: 1,
         host_keys_removed: pinned.length,
+      });
+      await inside?.(tx, {
+        revision,
+        pinnedFingerprints: [row.fingerprintSha256],
+        created: true,
+        replaced: pinned.length,
       });
       return { row, created: true, replaced: pinned.length };
     });

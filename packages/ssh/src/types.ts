@@ -56,6 +56,22 @@ export interface SshTarget {
   /** Unanswered keepalives tolerated before the connection is declared dead. Default 3. */
   keepaliveCountMax?: number;
   algorithms?: SshAlgorithms;
+  /**
+   * Offer the `password` method and nothing else: no `none` request first, no other method after it. A password that is
+   * refused ends the connection (`SshAuthError`); the client never goes on to a second method. Needs a password `auth`.
+   * Default off, which is the behaviour of every other caller.
+   */
+  passwordOnly?: boolean;
+  /**
+   * Called once, synchronously, at the moment the password is about to be sent (after the host key was checked). When
+   * it returns `false` nothing is sent and the connection ends with `SshAbortError`. Only with `passwordOnly`.
+   */
+  beforePassword?: () => boolean;
+  /**
+   * Ends the connection at once when it fires, whatever stage it is in: the socket is destroyed, including in the middle
+   * of the handshake. `connect` then rejects with `SshAbortError`.
+   */
+  signal?: AbortSignal;
 }
 
 export interface ServerHostKey {
@@ -88,6 +104,12 @@ export interface ExecOptions {
   onStderr?: (chunk: string) => void;
   /** Per stream cap for what is collected into the result. Default 4 MiB; callbacks still see everything. */
   maxOutputBytes?: number;
+  /**
+   * Count standard output and standard error together against `maxOutputBytes`, and end the command's channel the moment
+   * the total passes it: the result then has the stream that overflowed marked truncated, and the command is not waited
+   * for. Default off (each stream is capped by itself and the command runs on).
+   */
+  stopAtOutputCap?: boolean;
   /** Run the command as root through sudo. */
   sudo?: SudoOptions;
   signal?: AbortSignal;

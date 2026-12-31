@@ -2,6 +2,13 @@ import type pg from 'pg';
 
 import { DatabaseNotReadyError } from './errors.js';
 import {
+  ENROLLMENT_ATTESTATION,
+  ENROLLMENT_CTES,
+  ENROLLMENT_RELATION_NAMES,
+  ENROLLMENT_SHAPE,
+  ENROLLMENT_TABLES,
+} from './enrollment-catalog.js';
+import {
   M4A_ATTESTATION,
   M4A_AUDITED_TABLES,
   M4A_AUDIT_ROUTINE,
@@ -53,6 +60,10 @@ export const RUNTIME_TABLE_PRIVILEGES: Readonly<Record<string, readonly Dml[]>> 
   command_runs: WRITE,
   convention_packs: WRITE,
   credentials: CRUD,
+  // The records of enrolling a clean server (ADR 0060) are history: appended, never changed or deleted.
+  enrollment_confirmations: APPEND,
+  enrollment_preflight_attempts: APPEND,
+  enrollment_preflight_results: APPEND,
   invitations: PRUNE,
   // The M4a records (ADR 0057) are history: appended, never changed or deleted by the application.
   m4a_attempts: APPEND,
@@ -566,6 +577,7 @@ const COORDINATOR = `/* acl: coordinator */
   ),
   ${COPY_CTES},
   ${M4A_CTES},
+  ${ENROLLMENT_CTES},
   expected(name, type, modifier, required, def) AS (
     VALUES ('id', 'pg_catalog.varchar'::pg_catalog.regtype, 40, true, NULL::text),
            ('checksum', 'pg_catalog.varchar'::pg_catalog.regtype, 68, true, NULL),
@@ -687,6 +699,10 @@ const COORDINATOR = `/* acl: coordinator */
     ${M4A_RECORDS_SHAPE} AS m4a_records_shape,
     EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN scope s ON s.oid = c.relnamespace
              WHERE c.relname IN (${M4A_READ_INDEXES.map((name) => `'${name}'`).join(', ')})) AS read_index_names_taken,
+    (SELECT count(*)::int FROM enrollment_relations) AS enrollment_tables,
+    ${ENROLLMENT_SHAPE} AS enrollment_shape,
+    EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN scope s ON s.oid = c.relnamespace
+             WHERE c.relname IN (${ENROLLMENT_RELATION_NAMES.map((name) => `'${name}'`).join(', ')})) AS enrollment_names_taken,
     ((SELECT count(*) FROM columns) = 8 AND NOT EXISTS (
       SELECT 1 FROM expected e LEFT JOIN columns c USING (name)
        WHERE c.name IS NULL OR c.atttypid <> e.type OR c.atttypmod <> e.modifier
@@ -915,6 +931,28 @@ export async function assertM4aCatalog(
   }
 }
 
+/**
+ * The runtime's own read-only look at the enrollment records (ADR 0060): every column, CHECK, key, index and foreign key
+ * as migrated, and nothing hanging on the tables. Like the other attestations, it exists because history, inventory and
+ * grants can all look right while a wall of these records is gone.
+ */
+export async function assertEnrollmentCatalog(
+  client: RuntimeAclClient,
+  schema: string,
+  ownerOid: string,
+): Promise<void> {
+  const { rows } = await client.query<{ enrollment_tables: number; enrollment_shape: boolean }>(
+    ENROLLMENT_ATTESTATION,
+    [schema, ownerOid],
+  );
+  if (rows[0]?.enrollment_tables !== ENROLLMENT_TABLES.length || !rows[0].enrollment_shape) {
+    throw new RuntimeAclError(
+      'unexpected_catalog',
+      'The enrollment record tables do not match the migrated catalog.',
+    );
+  }
+}
+
 /** Verify as the runtime login in the caller's read-only transaction. No owner connection or repair. */
 export async function assertRuntimeAcl(
   client: RuntimeAclClient,
@@ -977,6 +1015,7 @@ export async function assertRuntimeAcl(
   }
   await assertCopyCatalog(client, schema, login.owner_oid);
   await assertM4aCatalog(client, schema, login.owner_oid);
+  await assertEnrollmentCatalog(client, schema, login.owner_oid);
   await assertDefaults(client, names, login.owner_oid);
   assertGrants(grants, expectedGrants(schema, 'managed'));
 }
@@ -993,6 +1032,7 @@ export type ManagedMigrationLayout =
   | 'pre_m4a_records'
   | 'pre_m4a_send_results'
   | 'pre_m4a_read_indexes'
+  | 'pre_enrollment_preflight'
   | 'managed';
 
 /**
@@ -1049,6 +1089,9 @@ export async function assertRuntimeMigrationScope(
     m4a_send_results_shape: boolean;
     m4a_records_shape: boolean;
     read_index_names_taken: boolean;
+    enrollment_tables: number;
+    enrollment_shape: boolean;
+    enrollment_names_taken: boolean;
     history_shape: boolean;
   }>(COORDINATOR, [schema]);
   const reject = () =>
@@ -1061,7 +1104,7 @@ export async function assertRuntimeMigrationScope(
   // names, on any table and of any kind, would make its `CREATE INDEX` fail inside the deploy and leave a failed row in
   // the history that blocks every retry: it is refused here, before the deploy and with the history untouched.
   if (phase !== 'reconcile' && inventory.length === 0 && scope.enums.length === 0) {
-    if (scope.read_index_names_taken) throw reject();
+    if (scope.read_index_names_taken || scope.enrollment_names_taken) throw reject();
     return 'empty';
   }
   // All the tables of one migration or none: each migration is atomic, so a half-present set is drift.
@@ -1072,11 +1115,15 @@ export async function assertRuntimeMigrationScope(
   const sendHeld = inventory.some(
     ({ kind, name }) => kind === 'table' && SEND_RESULT_TABLES.includes(name),
   );
+  const enrollmentHeld = inventory.some(
+    ({ kind, name }) => kind === 'table' && (ENROLLMENT_TABLES as readonly string[]).includes(name),
+  );
   const m4aTables = sendHeld ? M4A_TABLES.length : m4aHeld ? m4aTablesOf('records').length : 0;
   assertCatalog(inventory, 'managed', [
     ...(copyHeld ? [] : COPY_TABLES),
     ...(m4aHeld ? [] : M4A_TABLES),
     ...(m4aHeld && !sendHeld ? SEND_RESULT_TABLES : []),
+    ...(enrollmentHeld ? [] : ENROLLMENT_TABLES),
   ]);
   if (
     !scope.history_shape ||
@@ -1096,12 +1143,18 @@ export async function assertRuntimeMigrationScope(
     (scope.equality_column && !scope.launch_column) ||
     (copyHeld && !scope.equality_column) ||
     (m4aHeld && !copyHeld) ||
-    (phase === 'reconcile' && !(sendHeld && scope.m4a_shape))
+    // The enrollment records come only on top of the exact current M4a catalog (the indexes of the reads included),
+    // all three tables or none, and exactly as their migration left them.
+    scope.enrollment_tables !== (enrollmentHeld ? ENROLLMENT_TABLES.length : 0) ||
+    (enrollmentHeld && (!scope.enrollment_shape || !sendHeld || !scope.m4a_shape)) ||
+    (phase === 'reconcile' && !(sendHeld && scope.m4a_shape && enrollmentHeld))
   )
     throw reject();
   const layout: ManagedMigrationLayout = sendHeld
     ? scope.m4a_shape
-      ? 'managed'
+      ? enrollmentHeld
+        ? 'managed'
+        : 'pre_enrollment_preflight'
       : 'pre_m4a_read_indexes'
     : m4aHeld
       ? 'pre_m4a_send_results'
@@ -1112,8 +1165,17 @@ export async function assertRuntimeMigrationScope(
           : scope.launch_column
             ? 'pre_snapshot_equality'
             : 'pre_launch_attempts';
-  // In `managed` the names are the two indexes themselves, which the exact M4a shape has just compared.
-  if (layout !== 'managed' && scope.read_index_names_taken) throw reject();
+  // In `managed` and `pre_enrollment_preflight` the names are the two indexes themselves, which the exact M4a shape has
+  // just compared; in every layout before them the migration of the indexes is still ahead.
+  if (
+    layout !== 'managed' &&
+    layout !== 'pre_enrollment_preflight' &&
+    scope.read_index_names_taken
+  ) {
+    throw reject();
+  }
+  // The same for the relations of the enrollment migration, which is ahead in every layout but `managed`.
+  if (layout !== 'managed' && scope.enrollment_names_taken) throw reject();
   return layout;
 }
 

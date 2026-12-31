@@ -40,6 +40,14 @@ import {
   UserSummarySchema,
 } from './auth.js';
 import {
+  ConfirmHostKeyRequestSchema,
+  ENROLLMENT_PREFLIGHT_DEADLINE_MS,
+  EnrollmentPreflightRequestSchema,
+  EnrollmentReportSchema,
+  EnrollmentStateSchema,
+  HostKeyConfirmationSchema,
+} from './enrollment-preflight.js';
+import {
   CommandOutputPageSchema,
   CommandOutputQuerySchema,
   CommandRunIdParamsSchema,
@@ -1476,6 +1484,55 @@ export const revokeSecretDestinationRoute = defineRoute({
   },
 });
 
+// ---- Enrolling a clean server: the key, then one read-only look (ADR 0060) ----
+
+const ENROLLMENT_ERRORS =
+  'Errors: 404 (no such server or access entry), 409 `destination_changed` (the address, port or pinned keys moved on: nothing was sent), `host_key_not_pinned`, `host_key_mismatch` (the server shows another key than the confirmed one: nothing was sent; a changed key is replaced through `confirm-host-key` with `replace`, never by this check), `enrollment_host_key_unconfirmed` (no person confirmed the pinned key for this revision), `enrollment_access_unsupported` (the entry is not a `root` login with a password), `enrollment_deadline` (the time of the check ran out before a connection was made: nothing was sent), `secret_destination_unapproved` and `secret_expired` (ADR 0051: nothing was sent), `address_not_allowed`, 423 `vault_sealed`, 429 `rate_limited`.';
+
+export const getEnrollmentRoute = defineRoute({
+  operationId: 'getServerEnrollment',
+  method: 'get',
+  path: '/servers/{id}/enrollment',
+  tags: ['servers'],
+  summary: 'Where the enrollment of a server stands',
+  description:
+    'The confirmation of the host key for the destination as it is now, the access entries that the check can use, the newest attempt and the newest report. Reading never connects to the server.',
+  auth: 'any',
+  permission: 'servers:read',
+  request: { params: ServerIdParamsSchema },
+  responses: { 200: { description: 'The state.', schema: EnrollmentStateSchema } },
+});
+
+export const confirmHostKeyRoute = defineRoute({
+  operationId: 'confirmServerHostKey',
+  method: 'post',
+  path: '/servers/{id}/enrollment/confirm-host-key',
+  tags: ['servers'],
+  summary: 'A person confirms the host key of a new server',
+  description: `Records that this person, in a signed-in session, saw this fingerprint for this server at this revision and confirms it. An API token can never do it. The server is asked again and must show exactly that key; it is then pinned as \`accept\` does, with the same rules (a different key needs \`replace\`, which revokes the pinned ones), and the confirmation is written with its audit record. It is not the approval to send a stored secret to the server (ADR 0051), which stays a separate decision, and it opens no login. 201 for a confirmation that is new, 200 for the same person's repeat. Errors: 404, 409 \`host_key_mismatch\`, \`host_key_replace_required\`, \`destination_changed\`, \`address_not_allowed\`, 429 \`rate_limited\`, 502 \`ssh_connect_failed\`, 504 \`ssh_timeout\`.`,
+  auth: 'session',
+  permission: 'servers:write',
+  request: { params: ServerIdParamsSchema, body: ConfirmHostKeyRequestSchema },
+  responses: {
+    200: { description: 'This key was confirmed already.', schema: HostKeyConfirmationSchema },
+    201: { description: 'The key is confirmed.', schema: HostKeyConfirmationSchema },
+  },
+});
+
+export const runEnrollmentPreflightRoute = defineRoute({
+  operationId: 'runServerEnrollmentPreflight',
+  method: 'post',
+  path: '/servers/{id}/enrollment/preflight',
+  tags: ['servers'],
+  summary: 'Log in once and read the server',
+  description: `Logs in to the server with the chosen access entry and reads what the installer needs to know, with one fixed script that changes nothing on the server. Exactly one connection and one authentication attempt are made with that entry: no other entry is tried and nothing is retried. The pinned and confirmed host key is checked before the password leaves. The intent is written to the audit chain before the login; if it cannot be written, there is no connection. A repeat of \`requestId\` never logs in again: it returns what was recorded, or 409 \`enrollment_outcome_unknown\` when the outcome was not recorded. A second request for the server while one is under way is 409 \`enrollment_busy\`. The whole check ends within ${String(ENROLLMENT_PREFLIGHT_DEADLINE_MS / 1000)} seconds and its output is bounded; an output that is cut off or not the check's is reported as \`unreadable\`, never as fine. The answer has no password and no raw output. A wrong password is a result (\`login_failed\`), not an error. It needs a fresh second factor and the permission to run commands, and it sends the stored password only where ADR 0051 allows it. ${ENROLLMENT_ERRORS}`,
+  auth: 'session',
+  permission: 'servers:exec',
+  stepUp: true,
+  request: { params: ServerIdParamsSchema, body: EnrollmentPreflightRequestSchema },
+  responses: { 200: { description: 'The report.', schema: EnrollmentReportSchema } },
+});
+
 const RUN_ERRORS =
   'Errors: 400 `validation_failed` (the body, or a parameter value that does not fit its definition: `details` names it), 404 (no such script or server), 403 `forbidden` (`secrets` is given and the role lacks `vault:reveal`), 409 `confirmation_required` (the level of the run is not `read` and `confirmedLevel` is missing or different; `details.level` says which), 409 `secret_expired` (a secret in `secrets` has expired: nothing was queued; `details` names it), 423 `vault_sealed` (`secrets` is given and the vault is closed: nothing was queued), 429 `rate_limited`. A server with no pinned host key or no approved access entry is `skipped`. If every approved entry needs an expired SSH secret, its target is `failed` with `secret_expired` and no login is attempted. The other targets can still run.';
 
@@ -2753,6 +2810,9 @@ export const routes = [
   listSecretDestinationsRoute,
   approveSecretDestinationRoute,
   revokeSecretDestinationRoute,
+  getEnrollmentRoute,
+  confirmHostKeyRoute,
+  runEnrollmentPreflightRoute,
   listScriptsRoute,
   getScriptRoute,
   createScriptRoute,

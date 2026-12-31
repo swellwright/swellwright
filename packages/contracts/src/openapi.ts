@@ -350,6 +350,24 @@ import {
   M4aVerificationSchema,
   RequestM4aRollbackRequestSchema,
 } from './m4a.js';
+import {
+  ConfirmHostKeyRequestSchema,
+  EnrollmentAttemptSchema,
+  EnrollmentAttemptStateSchema,
+  EnrollmentCheckCodeSchema,
+  EnrollmentCheckIdSchema,
+  EnrollmentCheckSchema,
+  EnrollmentCheckStatusSchema,
+  EnrollmentInterpreterSchema,
+  EnrollmentLoginErrorSchema,
+  EnrollmentOsSchema,
+  EnrollmentOutcomeSchema,
+  EnrollmentPreflightRequestSchema,
+  EnrollmentReportSchema,
+  EnrollmentStateSchema,
+  EnrollmentVerdictSchema,
+  HostKeyConfirmationSchema,
+} from './enrollment-preflight.js';
 import { SessionListSchema, SessionSummarySchema, SessionsRevokedSchema } from './sessions.js';
 import {
   CreatedTokenSchema,
@@ -367,7 +385,7 @@ import {
 } from './system.js';
 
 /** Version of the API description. Bump it with every contract change (oasdiff checks the rules). */
-export const OPENAPI_INFO_VERSION = '0.36.0';
+export const OPENAPI_INFO_VERSION = '0.37.0';
 
 /** Named schemas that appear under `components.schemas`. Every response schema must be listed here. */
 const COMPONENT_SCHEMAS: readonly z.ZodType[] = [
@@ -702,6 +720,22 @@ const COMPONENT_SCHEMAS: readonly z.ZodType[] = [
   CreateM4aRunRequestSchema,
   RequestM4aRollbackRequestSchema,
   M4aDecisionRequestSchema,
+  EnrollmentCheckIdSchema,
+  EnrollmentCheckStatusSchema,
+  EnrollmentCheckCodeSchema,
+  EnrollmentCheckSchema,
+  EnrollmentVerdictSchema,
+  EnrollmentOsSchema,
+  EnrollmentInterpreterSchema,
+  EnrollmentLoginErrorSchema,
+  EnrollmentOutcomeSchema,
+  EnrollmentReportSchema,
+  ConfirmHostKeyRequestSchema,
+  HostKeyConfirmationSchema,
+  EnrollmentPreflightRequestSchema,
+  EnrollmentAttemptStateSchema,
+  EnrollmentAttemptSchema,
+  EnrollmentStateSchema,
 ];
 
 type Json = Record<string, unknown>;
