@@ -2648,6 +2648,8 @@ step_docker() {
         docker_apt_repo
         undo_step docker
         apt_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+        # This installation installed Docker (not only took it on): only then may its uninstall hold it for a later one.
+        undo_has dockerpkg docker || undo_put dockerpkg docker
         systemctl enable --now docker || die "docker did not start"
     fi
     kv "Docker" "$(docker --version)"
@@ -3526,15 +3528,24 @@ docker_after_hold() {
 # installation may start it again (docker_held_resume). A Docker that was there before stays as it was, and is not named.
 undo_held_units() {
     undo_has step docker || return 0
+    # Only a Docker this installation installed (or one an earlier uninstall held, which its record took over).
+    undo_has dockerpkg docker || undo_has held docker.service || return 0
     for _uhu in docker.socket docker.service containerd.service; do
         # shellcheck disable=SC2046
         set -- $(undo_first unit "$_uhu")
         [ "${2:-}" != loaded ] || undo_has held "$_uhu" || continue
+        # Only what this uninstall itself stopped or disabled (undo_held_note), not a Docker found so.
+        [ -f "$UNDO_DIR/held-$_uhu" ] || continue
         # shellcheck disable=SC2046
         set -- $(undo_unit_now "$_uhu")
         [ "$1" = loaded ] && [ "$2" = disabled ] && [ "$3" != active ] || continue
         printf '\nheld %s' "$_uhu"
     done
+}
+# undo_held_note UNIT: --apply stopped or disabled UNIT of Docker (kept until the record goes, through partial runs).
+undo_held_note() {
+    [ "$UNDO_RUN" = apply ] || return 0
+    case $1 in docker.socket|docker.service|containerd.service) undo_put_note "$UNDO_DIR/held-$1" stopped || : ;; esac
 }
 # docker_held_owed: Docker is stopped and disabled as the uninstall of an earlier installation left it (the receipt, or the
 # record that took it over from the receipt), and no run has started it since. Not a Docker that was enabled or started since.
@@ -3556,6 +3567,8 @@ docker_held_resume() {
         die "docker.service is not active (the uninstall of the earlier installation stopped it), and it is not started: $DOCKER_DISK_WHY. Once that is resolved, systemctl enable --now docker, then run again"
     _dhu=docker.service
     for _dhv in docker.socket containerd.service; do undo_has held "$_dhv" && _dhu="$_dhv $_dhu"; done
+    # The responsibility first: a run killed after the start leaves a Docker that the uninstall of this installation holds again.
+    undo_step docker
     # shellcheck disable=SC2086
     systemctl enable $_dhu || die "Could not enable Docker for boot"
     run_cmd "Starting Docker again (the uninstall of the earlier installation stopped it; nothing would start with it by itself)" \
@@ -5676,8 +5689,8 @@ undo_unit_back() {
     if [ "$_uul0" != loaded ]; then
         [ "$_uul" = loaded ] || return 0
         ! undo_web_serving "$_uun" "$_uua" || return 0
-        [ "$_uue" != enabled ] || undo_do "$_uun: no start at boot (it was not there before the installation)" systemctl disable "$_uun"
-        case $_uua in active|activating|reloading) undo_plan_frees "$_uun"; undo_do "stop $_uun (it was not there before the installation)" systemctl stop "$_uun" ;; esac
+        [ "$_uue" != enabled ] || { undo_do "$_uun: no start at boot (it was not there before the installation)" systemctl disable "$_uun" && undo_held_note "$_uun"; }
+        case $_uua in active|activating|reloading) undo_plan_frees "$_uun"; undo_do "stop $_uun (it was not there before the installation)" systemctl stop "$_uun" && undo_held_note "$_uun" ;; esac
     else
         # A restore that stops or disables the service (it was there before, stopped or not starting at boot) must not stop
         # what serves configuration of somebody else either.
@@ -5688,7 +5701,7 @@ undo_unit_back() {
         case $_uue0:$_uue in
             enabled:enabled|disabled:disabled|disabled:-|*:static|static:*|-:*|*:-) ;;
             enabled:*) undo_do "$_uun: start at boot again" systemctl enable "$_uun" ;;
-            disabled:enabled) undo_do "$_uun: no start at boot again" systemctl disable "$_uun" ;;
+            disabled:enabled) undo_do "$_uun: no start at boot again" systemctl disable "$_uun" && undo_held_note "$_uun" ;;
         esac
         if [ "$_uua0" = active ]; then
             if [ "$_uua" != active ]; then
@@ -5703,7 +5716,7 @@ undo_unit_back() {
                 fi
             fi
         else
-            case $_uua in active|activating) undo_plan_frees "$_uun"; undo_do "stop $_uun again" systemctl stop "$_uun" ;; esac
+            case $_uua in active|activating) undo_plan_frees "$_uun"; undo_do "stop $_uun again" systemctl stop "$_uun" && undo_held_note "$_uun" ;; esac
         fi
     fi
     [ "$UNDO_RUN" = plan ] || undo_unit_ok "$_uun" || undo_left "$_uun: not as before the installation (systemctl status $_uun)"

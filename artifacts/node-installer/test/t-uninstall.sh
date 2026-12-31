@@ -1776,3 +1776,40 @@ t_uninstall_removes_certsync_while_the_access_stays() {
     assert_out "/home/admin2: it stays with the account admin2"
     assert_no_secret SENTINELadminPASSWORD9
 }
+
+# D1: a full installation that starts the held Docker records that Docker is its business before it enables it: a run that
+# stops after the start (a step that fails, a kill) leaves a Docker that its uninstall stops and disables again.
+t_reinstall_records_the_held_docker_before_it_starts_it() {
+    un_full_removed
+    fail_on 'apt-get -o DPkg::Lock::Timeout=600 update'
+    run_inst full $NODE_ARGS CERTSYNC_PUBKEY="$KEY1"
+    [ "$RC" != 0 ] || fail "the failing installation: exit code 0"
+    [ ! -f "$STATE/docker_inactive" ] || fail "the fixture: Docker was not started before the failing step"
+    : >"$STATE/fail"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    [ "$RC" = 0 ] || { cat "$T/out" "$T/err" >&2; fail "uninstall: exit code $RC"; }
+    [ -f "$STATE/docker_inactive" ] || fail "the uninstall left the Docker running that the installation started"
+    grep -qx docker.service "$STATE/disabled_units" || fail "the uninstall left Docker starting at boot"
+}
+
+# D2: a Docker the operator installed himself (after the installation began) and stopped, which the docker step then refused,
+# is no Docker of the installation: the uninstall does not mark it as held, and a later installation does not start it.
+t_uninstall_holds_no_docker_the_installation_did_not_install() {
+    un_env
+    run_inst system
+    assert_rc 0
+    have docker
+    : >"$STATE/docker_inactive"
+    run_inst docker
+    assert_rc 1
+    grep -q '^step docker ' "$SWS/undo/log" || fail "the fixture: the refused docker step recorded no step"
+    run_un uninstall --apply --non-interactive
+    [ "$RC" = 0 ] || { cat "$T/out" "$T/err" >&2; fail "uninstall: exit code $RC"; }
+    ! grep -q '^held ' "$SWS/receipt" || fail "the receipt holds a Docker the installation did not install: $(grep '^held ' "$SWS/receipt")"
+    : >"$STUB_LOG"
+    run_inst full $NODE_ARGS CERTSYNC_PUBKEY="$KEY1"
+    assert_rc 1
+    assert_not_called 'systemctl start docker.service'
+    [ -f "$STATE/docker_inactive" ] || fail "the installation started a Docker of the operator"
+}

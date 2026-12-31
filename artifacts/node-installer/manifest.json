@@ -5,8 +5,8 @@
   "description": "Installs and hardens a Remnawave node: firewall, Docker, HAProxy SNI routing, nginx default site, the node container and the checks.",
   "file": "install.sh",
   "interpreter": "sh",
-  "sha256": "080b13505b23c41244ff71bd83ff1adb8106ec6cc2e3915dd651a6690d32deee",
-  "size": 400965,
+  "sha256": "b4961f0a2cca3b54b747ab8f151ec1054f9f0ebad2d9b301f49d902caa984668",
+  "size": 402046,
   "minOs": "debian 12 / ubuntu 22.04",
   "steps": [
     {
