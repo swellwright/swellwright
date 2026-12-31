@@ -1,7 +1,7 @@
 # ADR 0059: Uninstall of the node installer: the server as before the installation
 
-Status: proposed on 2026-12-30. Implemented in the node installer 1.3.0 and covered by its stubbed artifact tests only;
-it has not run on a real server. Acceptance of this ADR is not authorization to access a host.
+Status: proposed on 2026-12-30. Implemented in the node installer 1.3.0, covered by its stubbed artifact tests; its main
+paths ran on a disposable Ubuntu 24.04 server (see Limits). Acceptance of this ADR is not authorization to access a host.
 
 ## Context
 
@@ -126,3 +126,15 @@ limit by age.
   Kills of a recorded run are tested only at the points a sync budget reaches (three per test run).
 - Package-triggered effects outside the installer's files (files added by package scripts, units enabled by package
   defaults) are kept and listed when the record cannot attribute them, not reversed.
+- Run on a disposable Ubuntu 24.04 server with a self-made node key and no panel: installation, removal and comparison
+  with the state before, a later installation, `kill -9` during the removal and a reboot, a full disk, a record-less 1.2.0
+  node, a foreign container, UFW rule and nginx site, and the removal after the `ssh` step closed root login (with and
+  without the confirming login). Not shown: a reboot while the rollback timer of the access is armed, a panel connection,
+  client traffic, Debian and Ubuntu 22.04. Package upgrades stay: on that server the unused `ifupdown` units failed after a
+  reboot following them ("address already assigned") while `systemd-networkd` served the network; the cause was not examined.
+- Known and accepted: a foreign service that only a third-party compose unit would start on the Docker kept by the
+  installation, and a change behind a symbolic link of an nginx include that existed before, are not seen; `--plan`
+  predicts listeners by port, not by address; `held` is written also when uninstall only disabled the installation's Docker
+  (a later installation then starts it), and is missing after a kill between the installation of the package and its record
+  (the later installation then asks for Docker to be started by hand); the login traces of the administrator are removed before
+  `userdel`, so a refused `userdel` leaves the account without them until the next run.
