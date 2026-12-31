@@ -1479,6 +1479,14 @@ undo_init() {
         # shellcheck disable=SC2046
         undo_put unit "$_uiv" $(undo_unit_now "$_uiv")
     done
+    # What the uninstall of an earlier installation of this installer held stopped (its receipt) stays known: this installation
+    # may start it again, and its uninstall holds it again.
+    if [ -f "$UNDO_RECEIPT" ] && [ ! -L "$UNDO_RECEIPT" ]; then
+        while read -r _uik _uiv; do
+            [ "$_uik" = held ] || continue
+            case $_uiv in docker.socket|docker.service|containerd.service) undo_put held "$_uiv" ;; esac
+        done <"$UNDO_RECEIPT"
+    fi
     for _uiv in $UNDO_SYSCTLS; do
         _uik=${_uiv%%=*}; _uiw=$(sysctl -n "$_uik" 2>/dev/null | head -n 1)
         undo_word "$_uiw" || _uiw=-
@@ -1566,6 +1574,21 @@ ufw_exposure() {
       done
     } | LC_ALL=C sort -u
 }
+# undo_plan_frees WHAT: --plan predicts that --apply stops a listener of the installation before the access (the node container,
+# nginx, HAProxy): its TCP ports (UNDO_PLAN_FREE) do not count as new listeners when the plan judges whether UFW goes off, as
+# --apply sees them gone by then. Only the prediction: --apply reads the listeners again.
+UNDO_PLAN_FREE=
+undo_plan_frees() {
+    [ "$UNDO_RUN" = plan ] || return 0
+    case $1 in
+        node) _upf=$(conf_get NODE_PORT) ;;
+        nginx.service) _upf=80 ;;
+        haproxy.service) _upf=443 ;;
+        *) return 0 ;;
+    esac
+    case $_upf in ''|*[!0-9]*) return 0 ;; esac
+    UNDO_PLAN_FREE="$UNDO_PLAN_FREE $_upf"
+}
 # undo_ufw_new_exposure: what ufw_exposure shows now that was not there when the installer switched UFW on and is not a rule
 # of the installation (each on a line; nothing when there is none). Fails when it cannot be read or was not recorded.
 undo_ufw_new_exposure() {
@@ -1573,7 +1596,8 @@ undo_ufw_new_exposure() {
     [ -n "$_uxn" ] && [ -f "$UNDO_DATA/$_uxn" ] || return 1
     _uxo=$(undo_lines ufw | awk '$1 == "add" { r = $2; gsub(/,/, " ", r); print "rule ufw allow " r }')
     _uxc=$(ufw_exposure) || return 1
-    printf '%s\n' "$_uxc" | grep . | grep -vxF -f "$UNDO_DATA/$_uxn" | { if [ -n "$_uxo" ]; then grep -vxF -- "$_uxo"; else cat; fi; } || :
+    printf '%s\n' "$_uxc" | grep . | grep -vxF -f "$UNDO_DATA/$_uxn" | { if [ -n "$_uxo" ]; then grep -vxF -- "$_uxo"; else cat; fi; } |
+        awk -v free=" $UNDO_PLAN_FREE " '!($1 == "port" && NF == 3 && index(free, " " $3 " "))' || :
 }
 # ufw_other_action RULE...: UFW has a deny, reject or limit rule for the same traffic, which ufw allow would replace.
 # Exit code 2 when the rules cannot be read (that is no proof that there is none).
@@ -1915,7 +1939,9 @@ step_preflight() {
     if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ]; then res ok "Time synchronisation" "NTP works"; else res warn "Time synchronisation" "not synchronised (REALITY tolerates a skew of 60 s); the system step sets up NTP"; fi
     _busy=$(ss -tlnp 2>/dev/null | awk 'NR>1 && $4 ~ /:(80|443)$/ {print $4 " " $6}' | grep -Ev 'nginx|haproxy|docker-proxy' | head -n2 | tr '\n' ';')
     if [ -z "$_busy" ]; then res ok "Ports 80 and 443" "free, or held by the components of the node"; else res warn "Ports 80 and 443" "in use: $_busy"; fi
-    if ! docker_service_active && { command -v docker >/dev/null 2>&1 || node_state_on_disk || ! docker_is_fresh; }; then
+    if docker_held_owed; then
+        res warn "Docker service" "stopped by the uninstall of the earlier installation: the steps docker and full start it again once what it would start is known to be safe"
+    elif ! docker_service_active && { command -v docker >/dev/null 2>&1 || node_state_on_disk || ! docker_is_fresh; }; then
         res fail "Docker service" "docker.service is not active; the Docker socket was not used"
     fi
     if [ -f "$R/var/run/reboot-required" ]; then res warn "Pending reboot" "required (a kernel update is already installed)"; else res ok "Pending reboot" "none"; fi
@@ -2606,6 +2632,7 @@ docker_apt_repo() {
 
 step_docker() {
     title "Docker"
+    DOCKER_RESUME=1
     # An interrupted installation or upgrade of Docker itself leaves it stopped, which the checks below refuse: it is finished
     # first, once the node is safe for it (apt_ready). Without Docker the installation below repairs first anyway.
     if command -v docker >/dev/null 2>&1 && ! docker_service_active; then undo_step docker; apt_ready; fi
@@ -2965,14 +2992,13 @@ undo_web_list() {
         else printf '%s %s\n' "${_uwl#"$R"}" "$(cksum <"$_uwl" | tr ' ' _)"; fi
     done
 }
-# undo_web_base NAME: once, right after the installation brought the package of NAME (nginx or haproxy, not loaded before): what
-# /etc/NAME holds then (the package's files), so that uninstall tells configuration added later by somebody else apart.
+# undo_web_base NAME: once, right after the installation brought the package of NAME (nginx or haproxy), or found it there, and
+# before it writes its own files: what /etc/NAME holds then, so that uninstall tells configuration added later by somebody else
+# apart. Also when the package was there before: a restore that would stop or disable it (it was stopped or not starting at
+# boot before) must not stop what serves somebody else's configuration either (undo_web_serving).
 undo_web_base() {
     [ "$UNDO_MODE" = record ] || return 0
     undo_has webbase "$1" && return 0
-    # shellcheck disable=SC2046
-    set -- "$1" $(undo_unit_pre "$1.service")
-    [ "${3:-}" != loaded ] || return 0
     _uwbf=$(umask 077; mktemp "$UNDO_DATA/w.XXXXXX") || die "Cannot record the files of $1 (a full disk?); nothing more was changed"
     undo_web_list "$1" >"$_uwbf" || { rm -f "$_uwbf"; die "Cannot record the files of $1; nothing more was changed"; }
     undo_put webbase "$1" "${_uwbf##*/}"
@@ -3401,7 +3427,8 @@ node_port_guard() {
             die "The node API ACL port does not match the saved port; nothing was changed"
     fi
     if command -v docker >/dev/null 2>&1; then
-        docker_service_active || die "docker.service is not active; the Docker socket was not used (the installer does not start a Docker it did not just repair: once what it would start is known to be safe, systemctl enable --now docker, then run again)"
+        if ! docker_service_active && [ "${DOCKER_RESUME:-0}" = 1 ] && docker_held_owed; then docker_held_resume; fi
+        docker_service_active || die "docker.service is not active; the Docker socket was not used (the installer does not start a Docker it did not just repair or that an uninstall of this installer stopped (the steps docker and full start that one): once what it would start is known to be safe, systemctl enable --now docker, then run again)"
         node_lifecycle probe "$_saved_node_port" "$NODE_PORT" || die "Could not verify existing node ownership or topology; nothing was changed"
     elif node_state_on_disk; then
         die "Docker is unavailable; cannot verify the existing node configuration"
@@ -3493,6 +3520,60 @@ docker_after_hold() {
         die "Docker did not start after the repair (journalctl -u docker.service)"
     docker_service_active || die "Docker is not active after its start (journalctl -u docker.service)"
     rm -f "$DOCKER_START_MARK"
+}
+# undo_held_units: for the receipt, a line "held UNIT" for each unit of Docker that this uninstall leaves stopped and disabled
+# because the installation brought it (its package was not there before, or an earlier uninstall had held it so): a later
+# installation may start it again (docker_held_resume). A Docker that was there before stays as it was, and is not named.
+undo_held_units() {
+    undo_has step docker || return 0
+    for _uhu in docker.socket docker.service containerd.service; do
+        # shellcheck disable=SC2046
+        set -- $(undo_first unit "$_uhu")
+        [ "${2:-}" != loaded ] || undo_has held "$_uhu" || continue
+        # shellcheck disable=SC2046
+        set -- $(undo_unit_now "$_uhu")
+        [ "$1" = loaded ] && [ "$2" = disabled ] && [ "$3" != active ] || continue
+        printf '\nheld %s' "$_uhu"
+    done
+}
+# docker_held_owed: Docker is stopped and disabled as the uninstall of an earlier installation left it (the receipt, or the
+# record that took it over from the receipt), and no run has started it since. Not a Docker that was enabled or started since.
+docker_held_owed() {
+    command -v docker >/dev/null 2>&1 && ! docker_service_active || return 1
+    [ "$(systemctl is-enabled docker.service 2>/dev/null | head -n 1)" = disabled ] || return 1
+    if [ -e "$UNDO_META" ]; then
+        undo_has held docker.service && ! undo_has heldstarted docker.service
+    else
+        [ -f "$UNDO_RECEIPT" ] && [ ! -L "$UNDO_RECEIPT" ] && grep -qx 'held docker.service' "$UNDO_RECEIPT"
+    fi
+}
+# docker_held_resume: the steps docker and full start such a Docker again, once what it would start by itself is known to be
+# safe, as after a repair (docker_disk_safe), and no container of somebody else would start with it (a restart policy).
+docker_held_resume() {
+    docker_disk_safe ||
+        die "docker.service is not active (the uninstall of the earlier installation stopped it), and it is not started: $DOCKER_DISK_WHY. Once what it would start is known to be safe, systemctl enable --now docker, then run again"
+    docker_disk_others ||
+        die "docker.service is not active (the uninstall of the earlier installation stopped it), and it is not started: $DOCKER_DISK_WHY. Once that is resolved, systemctl enable --now docker, then run again"
+    _dhu=docker.service
+    for _dhv in docker.socket containerd.service; do undo_has held "$_dhv" && _dhu="$_dhv $_dhu"; done
+    # shellcheck disable=SC2086
+    systemctl enable $_dhu || die "Could not enable Docker for boot"
+    run_cmd "Starting Docker again (the uninstall of the earlier installation stopped it; nothing would start with it by itself)" \
+        systemctl start docker.service || die "Docker did not start (journalctl -u docker.service)"
+    docker_service_active || die "Docker is not active after its start (journalctl -u docker.service)"
+    undo_put heldstarted docker.service
+}
+# docker_disk_others: no container in the store of a stopped Docker but the node would start by itself (a restart policy other
+# than no). Run after docker_disk_safe, which reads the store and the node. DOCKER_DISK_WHY says why not.
+docker_disk_others() {
+    DOCKER_DISK_WHY=
+    for _dd in "$R/var/lib/docker/containers"/*; do
+        [ -d "$_dd" ] || continue
+        ! grep -qF '"Name":"/remnanode"' "$_dd/config.v2.json" || continue
+        grep -qE '"RestartPolicy":\{"Name":"(no)?"' "$_dd/hostconfig.json" || {
+            DOCKER_DISK_WHY="a container that is not the installer's (${_dd##*/}) has a restart policy: Docker would start it by itself"; return 1; }
+    done
+    return 0
 }
 # docker_disk_safe: what a stopped Docker starts by itself is known without its socket: no container named remnanode in its
 # store has a restart policy other than no (Docker would start it before any ACL), and a node of this installer on disk has its
@@ -5307,6 +5388,7 @@ step_full() {
     _full_dpkg=0
     # Also a Docker start that a repair still owes (a run killed between the repair and that start, docker_after_hold).
     if dpkg_unfinished || [ -e "$DOCKER_START_MARK" ]; then _full_dpkg=1; note "An interrupted package installation is finished first (dpkg --configure -a, then the start of Docker it needs), after the confirmation"
+    elif docker_held_owed; then _full_dpkg=1; note "Docker was stopped by the uninstall of the earlier installation: it is started again after the confirmation, once what it would start is known to be safe"
     else node_port_guard; fi
     ask_secret
     _full_panel=$(confirmed_panel)
@@ -5321,7 +5403,7 @@ step_full() {
     step_preflight || warn "The preflight checks found problems (see above)"
     _n=0; for _ph in $_phases; do _n=$((_n + 1)); done
     confirm "Start the installation ($_n steps)?" y || { warn "Cancelled"; return 0; }
-    if [ "$_full_dpkg" = 1 ]; then apt_ready; node_port_guard; fi
+    if [ "$_full_dpkg" = 1 ]; then DOCKER_RESUME=1; apt_ready; node_port_guard; fi
     # Package upgrades can restart Docker: a node that Docker would restart by itself loses that policy first (it keeps running
     # only behind a verified ACL).
     node_safe_for_packages
@@ -5593,33 +5675,16 @@ undo_unit_back() {
     set -- $(undo_unit_now "$_uun"); _uul=$1; _uue=$2; _uua=$3
     if [ "$_uul0" != loaded ]; then
         [ "$_uul" = loaded ] || return 0
-        # nginx or HAProxy that the installation brought, but that now also serves configuration of somebody else: only the
-        # installer's files went, the service takes that (a checked reload) and keeps running; when the two cannot be told apart
-        # it is not stopped either.
-        case $_uun in
-            nginx.service|haproxy.service)
-                _uuw=$(undo_web_foreign "${_uun%.service}")
-                case $_uuw in
-                    '') ;;
-                    unknown:*)
-                        undo_left "$_uun is not stopped: it may serve configuration that is not the installer's (${_uuw#unknown: })"
-                        return 0 ;;
-                    *)
-                        case $_uua in
-                            active|reloading)
-                                if [ "$UNDO_RUN" = apply ] && ! q "${_uun%.service}_check"; then
-                                    undo_left "$_uun: its configuration without the installer's files is refused (${_uun%.service}_check): not reloaded"
-                                    return 0
-                                fi
-                                undo_do "reload $_uun (the configuration that is not the installer's stays)" reload_checked "${_uun%.service}" || return 0 ;;
-                        esac
-                        undo_keep "$_uun keeps running and starting at boot: it serves configuration that is not the installer's:$_uuw"
-                        return 0 ;;
-                esac ;;
-        esac
+        ! undo_web_serving "$_uun" "$_uua" || return 0
         [ "$_uue" != enabled ] || undo_do "$_uun: no start at boot (it was not there before the installation)" systemctl disable "$_uun"
-        case $_uua in active|activating|reloading) undo_do "stop $_uun (it was not there before the installation)" systemctl stop "$_uun" ;; esac
+        case $_uua in active|activating|reloading) undo_plan_frees "$_uun"; undo_do "stop $_uun (it was not there before the installation)" systemctl stop "$_uun" ;; esac
     else
+        # A restore that stops or disables the service (it was there before, stopped or not starting at boot) must not stop
+        # what serves configuration of somebody else either.
+        if { [ "$_uua0" != active ] && case $_uua in active|activating|reloading) true ;; *) false ;; esac; } ||
+           { [ "$_uue0" = disabled ] && [ "$_uue" = enabled ]; }; then
+            ! undo_web_serving "$_uun" "$_uua" || return 0
+        fi
         case $_uue0:$_uue in
             enabled:enabled|disabled:disabled|disabled:-|*:static|static:*|-:*|*:-) ;;
             enabled:*) undo_do "$_uun: start at boot again" systemctl enable "$_uun" ;;
@@ -5638,10 +5703,33 @@ undo_unit_back() {
                 fi
             fi
         else
-            case $_uua in active|activating) undo_do "stop $_uun again" systemctl stop "$_uun" ;; esac
+            case $_uua in active|activating) undo_plan_frees "$_uun"; undo_do "stop $_uun again" systemctl stop "$_uun" ;; esac
         fi
     fi
     [ "$UNDO_RUN" = plan ] || undo_unit_ok "$_uun" || undo_left "$_uun: not as before the installation (systemctl status $_uun)"
+}
+# undo_web_serving UNIT ACTIVE: nginx or HAProxy, which the restore would stop or disable, also serves configuration of somebody
+# else: only the installer's files went, the service takes that (a checked reload) and keeps running and starting at boot (0);
+# when the two cannot be told apart it is not stopped either (0, partial). 1: nothing of somebody else, the restore goes on.
+undo_web_serving() {
+    case $1 in nginx.service|haproxy.service) ;; *) return 1 ;; esac
+    _uuw=$(undo_web_foreign "${1%.service}")
+    case $_uuw in
+        '') return 1 ;;
+        unknown:*)
+            undo_left "$1 is not stopped: it may serve configuration that is not the installer's (${_uuw#unknown: })"
+            return 0 ;;
+    esac
+    case $2 in
+        active|reloading)
+            if [ "$UNDO_RUN" = apply ] && ! q "${1%.service}_check"; then
+                undo_left "$1: its configuration without the installer's files is refused (${1%.service}_check): not reloaded"
+                return 0
+            fi
+            undo_do "reload $1 (the configuration that is not the installer's stays)" reload_checked "${1%.service}" || return 0 ;;
+    esac
+    undo_keep "$1 keeps running and starting at boot: it serves configuration that is not the installer's:$_uuw"
+    return 0
 }
 undo_unit_ok() {
     _uok=$(undo_first unit "$1")
@@ -5729,6 +5817,7 @@ undo_node_back() {
                 case $_unr in no|'') ;; *) undo_do "the node container: Docker no longer restarts it" node_docker update --restart=no "$_unc" ;; esac
                 _uns=$(node_docker container inspect -f '{{.State.Status}}' "$_unc" 2>/dev/null) || _uns=unknown
                 case $_uns in created|exited|dead) ;; *) undo_do "stop the node container" node_docker container stop "$_unc" ;; esac
+                undo_plan_frees node
                 undo_do "remove the node container $(printf '%.12s' "$_unc") (created by the installation; its image stays)" node_docker container rm "$_unc"
             else
                 undo_keep "the container $NODE_CONTAINER ($(printf '%.12s' "$_unc")) is not the one the installation created: not touched"
@@ -6376,6 +6465,8 @@ undo_exceptions() {
 # account whose home or certificate directory holds anything else, or whose user ID is not the recorded one, stays. Then the
 # directories it created, deepest first.
 undo_dir_would_empty() {
+    # UDW_OURS=1: what stays in it is a file the installation wrote that stays on purpose (a key of the access that stays).
+    UDW_OURS=0
     for _udw in "$1"/* "$1"/.[!.]* "$1"/..?*; do
         [ -e "$_udw" ] || [ -L "$_udw" ] || continue
         _udp=${_udw#"$R"}
@@ -6385,6 +6476,7 @@ undo_dir_would_empty() {
         fi
         [ -n "${2:-}" ] && [ -f "$_udw" ] && [ -f "$R/etc/skel/${_udw##*/}" ] && [ "$_udw" = "$1/${_udw##*/}" ] &&
             runuser -u "$2" -- cat "$_udw" 2>/dev/null | cmp -s - "$R/etc/skel/${_udw##*/}" && continue
+        ! undo_has after "$_udp" || UDW_OURS=1
         return 1
     done
     return 0
@@ -6406,8 +6498,13 @@ undo_users_back() {
             undo_left "the account $_uun: $CERT_DIR holds files that are not the installer's (delivered certificates)"; continue
         fi
         if [ -n "$_uuh" ] && [ -d "$_uuh" ]; then
-            if ! undo_has dir "${_uuh#"$R"}" || ! undo_dir_would_empty "$_uuh" "$_uun"; then
-                undo_left "the account $_uun: its home directory holds files that are not the installer's"; continue
+            if ! undo_has dir "${_uuh#"$R"}"; then
+                undo_left "the account $_uun: its home directory was not created by the installation"; continue
+            fi
+            if ! undo_dir_would_empty "$_uuh" "$_uun"; then
+                if [ "$UDW_OURS" = 1 ]; then undo_left "the account $_uun: its home directory holds files of the installation that stay"
+                else undo_left "the account $_uun: its home directory holds files that are not the installer's"; fi
+                continue
             fi
             for _uuf in "$_uuh"/* "$_uuh"/.[!.]*; do
                 [ -f "$_uuf" ] && [ ! -L "$_uuf" ] && [ -f "$R/etc/skel/${_uuf##*/}" ] || continue
@@ -6428,11 +6525,23 @@ undo_users_back() {
         undo_do "take ${_uun%%:*} out of the group ${_uun#*:} again" gpasswd -d "${_uun%%:*}" "${_uun#*:}" || :
     done
 }
+# undo_dir_account DIR: the account the installation created that still exists and has its home at DIR, or under it (~/.ssh).
+undo_dir_account() {
+    for _uda in $(undo_lines user | awk '{ print $1 }'); do
+        id "$_uda" >/dev/null 2>&1 || continue
+        _udh=$(getent passwd "$_uda" | cut -d: -f6); _udh=${_udh#"$R"}
+        [ -n "$_udh" ] && [ "$_udh" != / ] || continue
+        case $1 in "$_udh"|"$_udh"/*) printf '%s\n' "$_uda"; return 0 ;; esac
+    done
+    return 1
+}
 undo_dirs_back() {
     for _udd in $(undo_lines dir | undo_reverse); do
         [ -d "$R$_udd" ] && [ ! -L "$R$_udd" ] || continue
         _udu=$(printf '%s' "$UNDO_HOMES_GONE" | awk -v h="$R$_udd" '$1 == h { print $2; exit }')
         if undo_dir_would_empty "$R$_udd" "$_udu"; then undo_do "remove the directory $_udd (created by the installation)" rmdir "$R$_udd" || :
+        elif _udk=$(undo_dir_account "$_udd"); then undo_left "$_udd: it stays with the account $_udk"
+        elif [ "$UDW_OURS" = 1 ]; then undo_left "$_udd: a directory the installation created holds files of the installation that stay"
         else undo_left "$_udd: a directory the installation created holds files that are not the installer's"; fi
     done
     _udm=$(undo_lines dirmeta)
@@ -6535,7 +6644,8 @@ step_uninstall() {
             UNDO_SEEN="$UNDO_SEEN $SSH_RB_FILES"
             # The keys, the sudo membership and the accounts of the administrators stay with the access that stays: of the
             # accounts it created and of those that were there (they may be the only administrative login left).
-            for _usf in $(undo_lines after | awk '$1 ~ /\/\.ssh\/authorized_keys$/ { print $1 }'); do
+            # Not the delivery key of the certificate receiver: it is no administrative access, and its account goes as usual.
+            for _usf in $(undo_lines after | awk -v c="/home/$CERT_USER/" '$1 ~ /\/\.ssh\/authorized_keys$/ && index($1, c) != 1 { print $1 }'); do
                 UNDO_SEEN="$UNDO_SEEN $_usf"
             done
         fi
@@ -6571,7 +6681,7 @@ step_uninstall() {
         return 4
     fi
     rm -rf "$PENDING_DIR" "$STAGE_DIR" "$NODE_STATE" || die "Could not remove the state of the installer"
-    undo_put_note "$UNDO_RECEIPT" "removed $(date -u +%Y-%m-%dT%H:%M:%SZ) installation $UNDO_ID" || die "Could not write the receipt (a full disk?)"
+    undo_put_note "$UNDO_RECEIPT" "removed $(date -u +%Y-%m-%dT%H:%M:%SZ) installation $UNDO_ID$(undo_held_units)" || die "Could not write the receipt (a full disk?)"
     rm -rf "$UNDO_DIR" || die "Could not remove the record ${UNDO_DIR#"$R"}"
     sync -f "$STATE_DIR" 2>/dev/null || :
     rule

@@ -1608,3 +1608,171 @@ t_uninstall_login_proof_with_host_keys_an_upgrade_added() {
     [ "$RC" = 0 ] || { cat "$T/out" "$T/err" >&2; fail "the confirming run: exit code $RC"; }
     assert_called 'userdel admin2'
 }
+
+# R5 (Ubuntu 24.04): an uninstall stops and disables the Docker the installation installed (its packages stay). A later full
+# installation starts it again by itself (Redeploy needs it too), after the check of what Docker would start (as after a
+# repair), and says so; the services of the other packages that stay (nginx, HAProxy, fail2ban) start again with their steps.
+# The receipt says it, and the new record carries it to the next uninstall and the next installation.
+un_full_removed() {
+    un_env
+    # The files of the package of nginx (the stub of apt-get makes none): they stay with the package after the uninstall.
+    mkdir -p "$R/etc/nginx/conf.d"; printf 'user nginx;\n' >"$R/etc/nginx/nginx.conf"
+    un_full
+    run_un uninstall --apply --non-interactive
+    [ "$RC" = 0 ] || { cat "$T/out" "$T/err" >&2; fail "uninstall: exit code $RC"; }
+    [ -f "$STATE/docker_inactive" ] || fail "the uninstall left Docker running"
+    grep -qx 'held docker.service' "$SWS/receipt" || fail "the receipt does not say that the uninstall stopped Docker"
+}
+t_reinstall_after_uninstall_starts_the_docker_it_stopped() {
+    un_full_removed
+    run_inst preflight
+    assert_out "stopped by the uninstall"
+    : >"$STUB_LOG"
+    run_inst full $NODE_ARGS CERTSYNC_PUBKEY="$KEY1"
+    [ "$RC" = 0 ] || { tail -n 30 "$T/out" "$T/err" >&2; fail "the new installation: exit code $RC"; }
+    assert_called 'systemctl start docker.service'
+    assert_order_like '^systemctl enable .*docker\.service' '^systemctl start docker\.service$'
+    [ ! -f "$STATE/docker_inactive" ] || fail "Docker was not started"
+    for _u in nginx haproxy fail2ban; do
+        grep -qx "$_u" "$STATE/active_units" || fail "$_u does not run after the new installation"
+        ! grep -qx "$_u.service" "$STATE/disabled_units" 2>/dev/null || fail "$_u does not start at boot after the new installation"
+    done
+    # The next uninstall stops it again, and the next installation starts it again.
+    run_un uninstall --apply --non-interactive
+    [ "$RC" = 0 ] || { cat "$T/out" "$T/err" >&2; fail "the second uninstall: exit code $RC"; }
+    [ -f "$STATE/docker_inactive" ] || fail "the second uninstall left Docker running"
+    grep -qx 'held docker.service' "$SWS/receipt" || fail "the second receipt does not say that the uninstall stopped Docker"
+    run_inst full $NODE_ARGS CERTSYNC_PUBKEY="$KEY1"
+    [ "$RC" = 0 ] || { tail -n 30 "$T/out" "$T/err" >&2; fail "the third installation: exit code $RC"; }
+    [ ! -f "$STATE/docker_inactive" ] || fail "Docker was not started the second time"
+}
+# A Docker that is not the one the uninstall left (enabled again by the operator, then stopped), or whose store would start
+# something by itself (a container of somebody else with a restart policy, a node container with one, a store elsewhere), stays
+# refused: the installer does not start it.
+un_reinstall_refused() {
+    un_full_removed
+    case $1 in
+        operator) printf 'docker.service\n' >"$T/d"; grep -vxF -f "$T/d" "$STATE/disabled_units" >"$T/du"; cp "$T/du" "$STATE/disabled_units" ;;
+        foreign|node)
+            _n=/web; _p=always; [ "$1" = foreign ] || { _n=/remnanode; _p=unless-stopped; }
+            mkdir -p "$R/var/lib/docker/containers/c0ffee"
+            printf '{"Name":"%s"}\n' "$_n" >"$R/var/lib/docker/containers/c0ffee/config.v2.json"
+            printf '{"RestartPolicy":{"Name":"%s","MaximumRetryCount":0}}\n' "$_p" >"$R/var/lib/docker/containers/c0ffee/hostconfig.json" ;;
+        dataroot) mkdir -p "$R/etc/docker"; printf '{"data-root":"/srv/docker"}\n' >"$R/etc/docker/daemon.json" ;;
+    esac
+    : >"$STUB_LOG"
+    run_inst full $NODE_ARGS CERTSYNC_PUBKEY="$KEY1"
+    [ "$RC" = 1 ] || { tail -n 30 "$T/out" "$T/err" >&2; fail "$1: exit code $RC, expected 1"; }
+    assert_out "docker.service is not active"
+    assert_not_called 'systemctl start docker.service'
+    [ -f "$STATE/docker_inactive" ] || fail "$1: Docker was started"
+}
+t_reinstall_after_uninstall_refuses_a_docker_the_operator_stopped() { un_reinstall_refused operator; }
+t_reinstall_after_uninstall_refuses_a_docker_that_would_start_a_container_of_others() { un_reinstall_refused foreign; }
+t_reinstall_after_uninstall_refuses_a_docker_that_would_start_a_node() { un_reinstall_refused node; }
+t_reinstall_after_uninstall_refuses_a_docker_with_its_store_elsewhere() { un_reinstall_refused dataroot; }
+
+# R6 (Ubuntu 24.04): on a healthy installation nginx, HAProxy and the published port of the node listen (they came after UFW was
+# switched on). --apply stops them before it turns to the access, so UFW goes off; --plan predicts the same: it announces the
+# new login the administrator's account waits for, and says nothing stays.
+t_uninstall_plan_counts_no_listener_of_the_installation_as_new() {
+    un_env
+    printf 'nginx LISTEN 0 511 0.0.0.0:80 0.0.0.0:*\nhaproxy LISTEN 0 4096 192.0.2.10:443 0.0.0.0:*\nnode LISTEN 0 4096 0.0.0.0:62050 0.0.0.0:*\nnode LISTEN 0 4096 127.0.0.1:443 0.0.0.0:*\n' >"$STATE/ss_units"
+    un_full
+    run_inst ssh SSH_PHASE=user NEW_USER=swadmin NEW_USER_PUBKEY="$KEY2" NEW_USER_PASSWORD=SENTINELadminPASSWORD9
+    assert_rc 0
+    grep -q '^ufwon ' "$SWS/undo/log" || fail "UFW is not recorded as switched on by the installation"
+    env -i PATH="$SUT_PATH" ss -tln | grep -q ':62050 ' || fail "the fixture shows no listener of the node"
+    printf 'always\n' >"$STATE/restart_policy"
+    run_un uninstall --plan
+    [ "$RC" = 0 ] || { cat "$T/out" "$T/err" >&2; fail "plan: exit code $RC"; }
+    assert_not_out "stays:"
+    assert_not_out "the result would be partial"
+    assert_out "a new login of root has to show the access of before the installation"
+    assert_out "UFW off (it was off before the installation)"
+    assert_out "would put the server back"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    [ "$RC" = 3 ] || { cat "$T/out" "$T/err" >&2; fail "apply: exit code $RC, expected 3"; }
+    un_login
+    run_un uninstall --apply --access-confirmed
+    UN_CONN=
+    [ "$RC" = 0 ] || { cat "$T/out" "$T/err" >&2; fail "the confirming run: exit code $RC"; }
+    assert_called 'userdel swadmin'
+}
+
+# R7 (Ubuntu 24.04, HIGH): nginx whose package was there before this installation, its unit disabled and stopped (installed
+# earlier, or left so by the uninstall of an earlier installation), and that now serves a site of somebody else: uninstall
+# removes only the installer's files, reloads it and keeps it running and starting at boot, as for an nginx the installation
+# brought. HAProxy of before whose configuration file of the installation somebody changed is not stopped either (partial).
+un_web_before() {
+    case $1 in
+        pre)
+            un_env
+            mkdir -p "$R/etc/nginx/conf.d"; printf 'user nginx;\n' >"$R/etc/nginx/nginx.conf"
+            have nginx
+            printf 'nginx.service\n' >>"$STATE/disabled_units"
+            un_full ;;
+        again)
+            un_full_removed
+            run_inst full $NODE_ARGS CERTSYNC_PUBKEY="$KEY1"
+            [ "$RC" = 0 ] || { tail -n 30 "$T/out" "$T/err" >&2; fail "the new installation: exit code $RC"; } ;;
+    esac
+    grep -q '^svc nginx.service loaded disabled inactive ' "$SWS/undo/log" || fail "$1: nginx is not recorded as there and stopped before"
+}
+un_web_site_before() {
+    un_web_before "$1"
+    mkdir -p "$R/srv/shop"; printf 'shop\n' >"$R/srv/shop/index.html"
+    printf 'server { listen 8088; root /srv/shop; }\n' >"$R/etc/nginx/conf.d/shop.conf"
+    printf 'always\n' >"$STATE/restart_policy"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    [ "$RC" = 0 ] || { cat "$T/out" "$T/err" >&2; fail "$1: exit code $RC"; }
+    assert_not_called_like '^systemctl (stop|disable) nginx'
+    assert_called_like '^systemctl reload nginx'
+    grep -qx nginx "$STATE/active_units" || fail "$1: uninstall stopped nginx"
+    ! grep -qx nginx.service "$STATE/disabled_units" || fail "$1: uninstall disabled nginx"
+    assert_file "$R/etc/nginx/conf.d/shop.conf"
+    assert_no_file "$R/etc/nginx/conf.d/default-decoy.conf"
+    assert_out "nginx.service keeps running and starting at boot: it serves configuration that is not the installer's: /etc/nginx/conf.d/shop.conf"
+}
+t_uninstall_keeps_an_nginx_of_before_that_serves_a_site_of_somebody_else() { un_web_site_before pre; }
+t_uninstall_keeps_the_nginx_of_an_earlier_installation_that_serves_a_site_of_somebody_else() { un_web_site_before again; }
+t_uninstall_keeps_a_haproxy_of_before_whose_configuration_was_changed() {
+    un_web_before again
+    printf '# local\n' >>"$R/etc/haproxy/haproxy.cfg"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    assert_rc 4
+    assert_not_called_like '^systemctl (stop|disable) haproxy'
+    grep -qx haproxy "$STATE/active_units" || fail "uninstall stopped HAProxy"
+    assert_out "haproxy.service is not stopped"
+}
+
+# R8 (Ubuntu 24.04): while the access stays (an SSH file of the installation changed by somebody else), the administrator, its
+# keys and sudo stay; the certificate receiver is no administrative access: its account, key and home go as usual. What stays
+# with the account of the administrator is said so, not called somebody else's files.
+t_uninstall_removes_certsync_while_the_access_stays() {
+    un_env
+    un_full
+    run_inst ssh SSH_PHASE=user NEW_USER=admin2 NEW_USER_PUBKEY="$KEY2" NEW_USER_PASSWORD=SENTINELadminPASSWORD9
+    assert_rc 0
+    run_ssh_confirmed root NEW_USER=admin2 NEW_USER_PUBKEY="$KEY2"
+    assert_rc 0
+    assert_file "$R/etc/ssh/sshd_config.d/00-sw-hardening.conf"
+    assert_file "$R/home/certsync/.ssh/authorized_keys"
+    printf 'PermitRootLogin no # local\n' >"$R/etc/ssh/sshd_config.d/00-sw-hardening.conf"
+    printf 'always\n' >"$STATE/restart_policy"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    [ "$RC" = 4 ] || { cat "$T/out" "$T/err" >&2; fail "exit code $RC, expected 4"; }
+    assert_out "the access (SSH and UFW) stays as it is"
+    assert_called 'userdel certsync'
+    assert_no_file "$R/home/certsync"
+    assert_not_called 'userdel admin2'
+    assert_contains "$R/home/admin2/.ssh/authorized_keys" "$KEY2"
+    assert_not_out "certsync: its home directory"
+    assert_not_out "holds files that are not the installer's"
+    assert_out "/home/admin2: it stays with the account admin2"
+    assert_no_secret SENTINELadminPASSWORD9
+}

@@ -47,9 +47,11 @@ an interrupted `add-apt-repository` may have added are named and kept (exit code
 pattern or a Compose label. A service (nginx, HAProxy, fail2ban, Docker) is the installation's only once its step was about
 to change it (install its package, write its configuration, enable or start it); a step that stopped earlier leaves it
 alone; the state of nginx and HAProxy before the installation is the one their step takes right before its first change.
-One the installation brought that also serves configuration of somebody else (a file in `/etc/nginx` or `/etc/haproxy`
-that was neither there when it brought the package nor written by it) keeps running after a checked reload; when that
-cannot be told apart it is not stopped and the result is partial. The ACL stays while any other container's host port
+nginx or HAProxy that also serves configuration of somebody else (a file in `/etc/nginx` or `/etc/haproxy` that was
+neither there when its step began, after its package, nor written by the installation) keeps running and starting at boot
+after a checked reload, whenever the restore would stop or disable it: when the installation brought the package, and also
+when the package was there before with the service stopped or disabled (installed earlier, or left so by an earlier
+uninstall); when that cannot be told apart it is not stopped and the result is partial. The ACL stays while any other container's host port
 (its bindings now, or at its next start) is the API port, and while the `docker` command is missing (unless Docker is
 gone: no `dockerd` and no `DOCKER-USER` chain); Docker's `publish=` filter is not used, because it matches the port
 inside the container. The node counts as gone only when nothing of it (its network either) stayed in any run. UFW counts
@@ -77,13 +79,17 @@ proof), which takes a new port after every restart and has no server mode. `syst
 one SSH file the installation wrote was changed by somebody else, the access stays whole (the mode and owner of `~/.ssh`
 too) and the result is partial. An account, keys or a sudo membership the installation gave go only after such a login,
 also when no SSH file changes (`SSH_PHASE=user`): root may have been closed meanwhile. While UFW cannot be put back yet,
-no login can show the access of before, so they stay and the result is partial; a later run tries UFW again.
+no login can show the access of before, so they stay and the result is partial; a later run tries UFW again. The account
+`certsync` and its delivery key are no administrative access: they go also while the access stays. `--plan` does not
+count as new the TCP ports of the node, nginx and HAProxy that `--apply` stops before it turns to the access (it reads
+the listeners again then).
 
 **What stays on purpose.** Installed and upgraded packages, the kernel, caches and the node image, the journals (journal
 archives that journald removed under the size limit of the installation while it was in force are a declared irreversible
 loss, named by `--plan`), runtime
 files under `/run`, the loaded BBR module until a reboot, `ufw.service` of a `ufw` package the installation brought (with
-UFW off it does nothing), and a receipt of the uninstall.
+UFW off it does nothing), and a receipt of the uninstall. The receipt names the units of Docker that the uninstall leaves
+stopped and disabled because the installation brought Docker (`held docker.service`); a new record takes that over.
 
 **Behaviour that keeps uninstall possible.** No forced journal vacuum; no password set on an account the installer did not
 create; a rerun stops instead of overwriting a file changed by somebody else after the installer wrote it; the host name
@@ -101,8 +107,11 @@ limit by age.
 - A server prepared by 1.0.x to 1.2.0 cannot be uninstalled by the installer; reinstalling the operating system remains
   the way back there.
 - Some reruns that 1.2.0 accepted now stop and ask the operator to resolve a foreign change first.
-- Docker that came with the installation stays installed and stopped after uninstall; the installer still refuses to start a
-  stopped Docker it did not just repair, so a new installation needs `systemctl enable --now docker` first.
+- Docker that came with the installation stays installed, stopped and disabled after uninstall. The steps `docker` and
+  `full` of a later installation start it again by themselves (once: the record notes it), only while it is still stopped
+  and disabled as the receipt says and what it would start is known to be safe: the default store, no `remnanode`
+  container with a restart policy, no container of somebody else with one. A Docker that was there before the installation,
+  or that was enabled or started since, is still refused while stopped (`systemctl enable --now docker` by the operator).
 
 ## Limits and follow-ups
 

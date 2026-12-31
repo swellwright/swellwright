@@ -450,13 +450,17 @@ case "$1" in
         # units_stateful: enable and disable are remembered (disabled_units), and a unit that is not loaded has no state.
         if [ -f "$STUB_STATE/units_stateful" ]; then
             [ "$("$0" show -p LoadState --value "$2")" = loaded ] || exit 1
-            if grep -qxF "$2" "$STUB_STATE/disabled_units" 2>/dev/null; then echo disabled; exit 1; fi
+            _u=$2; case $_u in *.*) ;; *) _u=$_u.service ;; esac
+            if grep -qxF -- "$_u" "$STUB_STATE/disabled_units" 2>/dev/null; then echo disabled; exit 1; fi
         fi
         echo enabled; exit 0 ;;
     disable)
         if [ -f "$STUB_STATE/units_stateful" ]; then
             [ "${2:-}" != sw-node.service ] || rm -f "$STUB_STATE/node_enabled"
-            for _u in "$@"; do case $_u in disable|--now) ;; *) grep -qxF "$_u" "$STUB_STATE/disabled_units" 2>/dev/null || echo "$_u" >>"$STUB_STATE/disabled_units" ;; esac; done
+            for _u in "$@"; do
+                case $_u in disable|--now) continue ;; *.*) ;; *) _u=$_u.service ;; esac
+                grep -qxF -- "$_u" "$STUB_STATE/disabled_units" 2>/dev/null || echo "$_u" >>"$STUB_STATE/disabled_units"
+            done
         fi
         if [ "${2:-}" = sw-ssh-rollback.timer ] && [ -f "$STUB_STATE/interrupt_disable" ]; then
             rm -f "$STUB_STATE/interrupt_disable"
@@ -487,7 +491,11 @@ case "$1" in
         fi ;;
     enable|start)
         if [ "$1" = enable ] && [ -f "$STUB_STATE/units_stateful" ] && [ -f "$STUB_STATE/disabled_units" ]; then
-            for _u in "$@"; do grep -vxF "$_u" "$STUB_STATE/disabled_units" >"$STUB_STATE/disabled_units.new"; mv "$STUB_STATE/disabled_units.new" "$STUB_STATE/disabled_units"; done
+            # As systemctl: a unit named without .service is that service (enable nginx enables nginx.service). Not --now.
+            for _u in "$@"; do
+                case $_u in enable|--now) continue ;; *.*) ;; *) _u=$_u.service ;; esac
+                grep -vxF -- "$_u" "$STUB_STATE/disabled_units" >"$STUB_STATE/disabled_units.new"; mv "$STUB_STATE/disabled_units.new" "$STUB_STATE/disabled_units"
+            done
         fi
         if [ "$*" = "enable sw-node.service" ]; then
             : >"$STUB_STATE/node_enabled"
@@ -952,7 +960,18 @@ case "$*" in
 UNCONN 0 0 0.0.0.0:$((36000 + _n * 7)) 0.0.0.0:* users:((\"systemd-timesyn\",pid=612,fd=13))"
         fi
         if [ "$1" = -ulnp ]; then printf '%s\n' "$_l"; else printf '%s\n' "$_l" | sed 's/ users:(.*$//'; fi ;;
-    *) cat "$STUB_STATE/ss" ;;
+    # ss_units: "UNIT LINE" each: a TCP listener of a service, shown only while it runs (node: the published port of the node
+    # container, while it exists and Docker runs).
+    *)
+        cat "$STUB_STATE/ss"
+        [ -f "$STUB_STATE/ss_units" ] || exit 0
+        while read -r _u _l; do
+            case $_u in
+                node) [ -f "$STUB_STATE/container" ] && [ ! -f "$STUB_STATE/docker_inactive" ] || continue ;;
+                *) grep -qx "$_u" "$STUB_STATE/active_units" 2>/dev/null || continue ;;
+            esac
+            printf '%s\n' "$_l"
+        done <"$STUB_STATE/ss_units" ;;
 esac
 exit 0
 EOF
