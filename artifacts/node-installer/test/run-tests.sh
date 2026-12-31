@@ -5,7 +5,9 @@
 #   sh artifacts/node-installer/test/run-tests.sh [filter[,filter...]]   (the tests whose name contains a filter word; none: all)
 #
 # Runs on the Linux CI runner and in Git Bash. The installer runs under dash when it is there (SW_TEST_SHELL overrides).
-# Environment: SW_TEST_SHELL (the shell that runs the installer).
+# Environment: SW_TEST_SHELL (the shell that runs the installer), SW_TEST_LIMIT (the most seconds one test may take, default
+# 600, 0 for none: a test still running then is stopped with what it started and fails by name, so a hang cannot hold the
+# suite; it needs timeout(1) from coreutils, and without it the tests run without a limit).
 set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -27,6 +29,9 @@ SHELL_UNDER_TEST=$(command -v "$SHELL_UNDER_TEST") || { echo "no such shell: $SH
 REAL_HAPROXY=$(command -v haproxy 2>/dev/null || true)
 REAL_SHELLCHECK=$(command -v shellcheck 2>/dev/null || true)
 REAL_NODE=$(command -v node 2>/dev/null || true)
+REAL_TIMEOUT=$(command -v timeout 2>/dev/null || true)
+TEST_LIMIT=${SW_TEST_LIMIT:-600}
+case $TEST_LIMIT in ''|*[!0-9]*) echo "SW_TEST_LIMIT must be a number of seconds" >&2; exit 2 ;; esac
 
 # CORE: the basic tools the installer and the stubs use. The installer runs with PATH=BIN:CORE only, so a real docker, nginx or
 # sudo on the machine that runs the suite cannot be found by `command -v`, let alone run. On Git Bash the programs are MSYS
@@ -36,7 +41,8 @@ case $(uname -s) in
     *)
         CORE=$(mktemp -d) || exit 2
         trap 'rm -rf "$CORE"' EXIT
-        for _t in awk basename cat cksum cmp cp cut date df dirname fold grep head ls mkdir mktemp mv nproc rm rmdir sed sort stat tail tee touch tr uname wc; do
+        # find and readlink: Essential on Debian and Ubuntu, as the others (uninstall lists /etc/nginx and /etc/haproxy with them).
+        for _t in awk basename cat cksum cmp cp cut date df dirname find fold grep head ls mkdir mktemp mv nproc readlink rm rmdir sed sort stat tail tee touch tr uname wc; do
             _p=$(command -v "$_t" 2>/dev/null) || continue
             case $_p in /*) ln -s "$_p" "$CORE/$_t" ;; esac
         done
@@ -50,6 +56,7 @@ esac
 . "$HERE/t-steps.sh"
 . "$HERE/t-flow.sh"
 . "$HERE/t-access.sh"
+. "$HERE/t-uninstall.sh"
 
 FILTER=${1:-}
 PASS=0; FAILED=0; SKIPPED=0
@@ -58,10 +65,25 @@ FAILED_NAMES=
 # skip "reason": ends the current test as skipped.
 skip() { printf '%s\n' "$1" >"$T/skip"; exit 0; }
 
+# --one NAME: one test in a process of its own, in the directory T that run_one made (run_one starts it under the limit).
+if [ "${1:-}" = --one ]; then
+    [ -n "${T:-}" ] && [ -d "$T" ] || { echo "--one needs the directory of the test in T" >&2; exit 2; }
+    ( setup_env; set -u; "$2" )
+    exit $?
+fi
+
 run_one() {
     T=$(mktemp -d) || exit 2
-    ( setup_env; set -u; "$1" )
-    _rc=$?
+    if [ "$TEST_LIMIT" != 0 ] && [ -n "$REAL_TIMEOUT" ]; then
+        # timeout stops the process group of the test: the installer, its stubs and what they left running.
+        T=$T "$REAL_TIMEOUT" -k 10 "$TEST_LIMIT" sh "$HERE/run-tests.sh" --one "$1"
+        _rc=$?
+        case $_rc in 124|137) printf '    FAIL: no result within %s s, stopped (SW_TEST_LIMIT)\n' "$TEST_LIMIT"; _rc=1; rm -f "$T/skip" ;; esac
+    else
+        ( setup_env; set -u; "$1" )
+        _rc=$?
+    fi
+    if [ -s "$T/state/stalls" ]; then sed 's/^/    STALL: /' "$T/state/stalls"; fi
     if [ -f "$T/skip" ]; then
         SKIPPED=$((SKIPPED + 1))
         printf '  skip  %s  (%s)\n' "$1" "$(cat "$T/skip")"

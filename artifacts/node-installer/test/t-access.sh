@@ -839,7 +839,7 @@ t_password_file_of_the_new_administrator() {
     run_inst ssh SSH_PHASE=user NEW_USER=ops NEW_USER_PUBKEY="$KEY1" NEW_USER_PASSWORD_FILE="$T/pw" NEW_USER_PASSWORD='another password here'
     assert_rc 1
     assert_out "NEW_USER_PASSWORD and NEW_USER_PASSWORD_FILE are both given"
-    assert_not_called "adduser --disabled-password --gecos  ops"
+    assert_not_called_like '^adduser --disabled-password --gecos .* ops$'
     assert_no_secret "another password here"
 }
 

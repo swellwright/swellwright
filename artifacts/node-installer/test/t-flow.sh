@@ -16,7 +16,7 @@ t_ssh_user_phase() {
     printf '%s' "$SSHD_DEFAULT" >"$R/etc/ssh/sshd_config"
     run_inst ssh SSH_PHASE=user NEW_USER=admin NEW_USER_PUBKEY="$KEY1" NEW_USER_PUBKEY2="$KEY2" NEW_USER_PASSWORD='correct horse battery staple'
     assert_rc 0
-    assert_called "adduser --disabled-password --gecos  admin"
+    assert_called_like '^adduser --disabled-password --gecos .* admin$'
     assert_called "usermod -aG sudo admin"
     _ak="$R/home/admin/.ssh/authorized_keys"
     assert_line "$_ak" "$KEY1"
@@ -60,12 +60,15 @@ t_ssh_user_phase_without_password_stops_before_creating_anything() {
     assert_no_file "$R/home/admin"
 }
 
-t_ssh_user_phase_sets_a_missing_password_of_an_existing_account() {
+# D5: the password of an account the installer did not create is not its to set (uninstall could not take it back); it warns.
+t_ssh_user_phase_does_not_set_the_password_of_an_existing_account() {
     echo admin >>"$STATE/users"
     run_inst ssh SSH_PHASE=user NEW_USER=admin NEW_USER_PUBKEY="$KEY1" NEW_USER_PASSWORD='correct horse battery staple'
     assert_rc 0
     assert_not_called_like '^adduser'
-    assert_line "$STATE/chpasswd.in" "admin:correct horse battery staple"
+    assert_not_called_like '^chpasswd'
+    assert_no_file "$STATE/chpasswd.in"
+    assert_out "does not set one for an account it did not create"
 }
 
 t_ssh_user_must_not_be_root_or_certsync() {
@@ -541,7 +544,8 @@ t_ssh_never_closes_root_without_an_administrator() {
     assert_out "The sudo group has no members"
     assert_contains "$R/etc/ssh/sshd_config" "#PermitRootLogin prohibit-password"
     assert_no_file "$R/etc/ssh/sshd_config.d/00-sw-hardening.conf"
-    assert_not_called_like '^sshd'
+    # sshd -T (a read) is part of the record of the server before the installation; no candidate is tested or started.
+    assert_not_called_like '^sshd -t'
     assert_not_called_like '^systemctl (restart|reload)'
 }
 
@@ -627,7 +631,7 @@ t_rename_step() {
     assert_contains "$R/etc/haproxy/haproxy.cfg" "use_backend xray_vless if { req_ssl_sni -i node2.example.com node1.example.com }"
     assert_line "$R/etc/hosts" "192.0.2.10 node2.example.com node2"
     assert_not_contains "$R/etc/hosts" "node1.example.com"
-    assert_called "hostnamectl set-hostname node2.example.com"
+    assert_called "hostnamectl set-hostname --static --transient node2.example.com"
     assert_order "nginx -t" "systemctl reload nginx"
     assert_order "haproxy -c -f $R/etc/haproxy/haproxy.cfg" "systemctl reload haproxy"
     assert_not_called "systemctl restart nginx"
@@ -941,13 +945,13 @@ t_full_installation_runs_every_step_in_order() {
     assert_out "Step 12/12"
     # The order matters: the firewall before Docker, the API restriction after Docker, nginx before HAProxy, the node last.
     _c="$R/opt/remnanode/docker-compose.yml"
-    assert_order "hostnamectl set-hostname node1.example.com" "ufw --force enable"
+    assert_order "hostnamectl set-hostname --static --transient node1.example.com" "ufw --force enable"
     # A fresh server: every service is started, none restarted.
     assert_order "ufw --force enable" "systemctl start fail2ban"
     assert_order "systemctl start fail2ban" "systemctl enable --now docker"
     assert_order "systemctl enable --now docker" "systemctl start sw-node-api-acl.service"
-    assert_order "systemctl start sw-node-api-acl.service" "useradd -r -m -s /bin/bash certsync"
-    assert_order "useradd -r -m -s /bin/bash certsync" "systemctl start nginx"
+    assert_order_like '^systemctl start sw-node-api-acl\.service$' '^useradd -r -m -c .* -s /bin/bash certsync$'
+    assert_order_like '^useradd -r -m -c .* -s /bin/bash certsync$' '^systemctl start nginx$'
     assert_order "systemctl start nginx" "systemctl start haproxy"
     assert_order "systemctl start haproxy" "systemctl start sw-node.service"
     assert_order_like '^systemctl start sw-node\.service$' '^docker .* container start '

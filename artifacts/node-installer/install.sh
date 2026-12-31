@@ -41,7 +41,7 @@ if [ "$RUN_UID" = 0 ]; then
     export TMPDIR
 fi
 
-INSTALLER_VERSION=1.2.0
+INSTALLER_VERSION=1.3.0
 
 DEFAULT_NODE_PORT=62050
 # The node image is pinned (never :latest). Update the default with the artifact version when the supported node release changes.
@@ -66,6 +66,7 @@ DEFAULT_HAPROXY_VERSION=3.2
 #@step {"id":"verify","title":"Verify the node","readOnly":true,"needsRoot":true,"inFull":true,"params":["NODE_DOMAIN","NODE_IP","NODE_PORT","NODE_IMAGE_TAG","PANEL_ALLOW_IP"],"requires":[]}
 #@step {"id":"ssh","title":"SSH: administrator account, keys, root and password login","readOnly":false,"needsRoot":true,"inFull":false,"params":["SSH_PHASE","NEW_USER","NEW_USER_PUBKEY","NEW_USER_PUBKEY2","NEW_USER_PASSWORD","NEW_USER_PASSWORD_FILE","SSH_DISABLE_ROOT","SSH_DISABLE_PASSWORD"],"requires":["NEW_USER","NEW_USER_PUBKEY"]}
 #@step {"id":"rename","title":"Rename the node on this server","readOnly":false,"needsRoot":true,"inFull":false,"params":["NODE_DOMAIN","RENAME_FROM","RENAME_ALIAS","NODE_IP"],"requires":["NODE_DOMAIN"]}
+#@step {"id":"uninstall","title":"Uninstall: the server as before this installation (--plan reads only, --apply changes)","readOnly":false,"needsRoot":true,"inFull":false,"params":[],"requires":[]}
 
 # Parameters. pattern and default may name a constant of this file as "@NAME": the manifest takes its text from the
 # assignment below, so the validators and the manifest cannot drift. group node: read from the environment, an
@@ -133,6 +134,8 @@ RE_PATH='^/[A-Za-z0-9._/@+=,:-]+$'
 R=${SW_TEST_ROOT:-}
 CONF_FILE=$R/etc/swellwright-node-installer.conf
 LOG_FILE=$R/var/log/swellwright-node-installer.log
+# The journal by name, also in a run that does not write it (LOG_FILE is /dev/null then).
+LOG_FILE_REAL=$LOG_FILE
 LOCK_FILE=$R/run/swellwright-node-installer.lock
 # The state of the installer's own operations, and nothing else: a directory of root with mode 700 (see state_ready). It holds
 # the marks of configurations written but not yet applied (pending/), the staging copies of the files being written (stage/,
@@ -601,7 +604,7 @@ save_conf() {
                 [ -n "$_x" ] && printf "%s='%s'\\n" "$_v" "$_x"
             done
             :
-        } >"$_saved_tmp" && mv -fT "$_saved_tmp" "$CONF_FILE"
+        } >"$_saved_tmp" && undo_write "$CONF_FILE" "$_saved_tmp" && mv -fT "$_saved_tmp" "$CONF_FILE"
     ) || {
         warn "Could not write $CONF_FILE"
         [ "${1:-}" != apiacl ]
@@ -778,7 +781,14 @@ ask_secret() {
 
 # ---------------------------------------------------------------- files and packages
 
-backup_file() { [ -f "$1" ] && cp -a "$1" "$1.bak.$(date +%Y%m%d%H%M%S)"; return 0; }
+backup_file() {
+    [ -f "$1" ] || return 0
+    _bkf=$1.bak.$(date +%Y%m%d%H%M%S)
+    # The copy is the installer's: uninstall removes it (and only it).
+    undo_write "$_bkf" "$1"
+    cp -a "$1" "$_bkf"
+    return 0
+}
 
 # A file that holds a secret (the compose file of the node, with SECRET_KEY) keeps its old versions too, but differently: a
 # copy is created with mode 600 (never readable by anybody else, not even for a moment), the value of SECRET_KEY is removed
@@ -806,6 +816,7 @@ redact_compose_backup() {
         if [ "$1" = "$2" ] && cmp -s "$_sbt" "$2"; then
             rm -f "$_sbt"
         else
+            undo_write "$2" "$_sbt" secret
             chmod 600 "$_sbt" && mv -fT "$_sbt" "$2" || { rm -f "$_sbt"; stage_done "$_sbt"; die "Could not write the redacted compose backup"; }
         fi
         stage_done "$_sbt"
@@ -850,6 +861,7 @@ edit_if_changed() (
     trap 'exit 1' HUP INT TERM
     sed "$2" "$1" >"$_eic" || die "sed failed on ${1#"$R"}"
     if cmp -s "$_eic" "$1"; then exit 0; fi
+    undo_write "$1" "$_eic"
     backup_file "$1"
     replace_with "$_eic" "$1" || die "Could not write ${1#"$R"}"
 )
@@ -1046,13 +1058,16 @@ write_file_inner() (
         if [ "$_kind" = secret ] || [ "$_mode" = 600 ]; then
             case $(stat -c %a "$_dst" 2>/dev/null) in
                 "$_mode"|"0$_mode") ;;
-                *) chmod "$_mode" "$_dst" || die "Could not correct the mode of ${_dst#"$R"}"
+                *) undo_file "$_dst" $_kind
+                   chmod "$_mode" "$_dst" || die "Could not correct the mode of ${_dst#"$R"}"
                    note "mode $_mode again: ${_dst#"$R"}" ;;
             esac
         fi
         note "unchanged: ${_dst#"$R"}"
         return 0
     fi
+    undo_mkdirs "$_dir"
+    undo_write "$_dst" "$_tmp" $_kind
     if [ "$_kind" = secret ]; then backup_secret_file "$_dst"; else backup_file "$_dst"; fi
     mkdir -p "$_dir" || die "Could not create ${_dir#"$R"}"
     _strict=; [ "$_kind" != secret ] || _strict=strict
@@ -1102,9 +1117,615 @@ with_config_backup() (
 
 # make_dir MODE OWNER PATH (OWNER is user:group or empty)
 make_dir() {
+    undo_mkdirs "$3"; undo_dirmeta "$3"
     mkdir -p "$3" || die "Could not create ${3#"$R"}"
     chmod "$1" "$3" || die "Could not set the mode of ${3#"$R"}"
     [ -z "$2" ] || chown "$2" "$3" || die "Could not change the owner of ${3#"$R"}"
+}
+
+# ---------------------------------------------------------------- the record of the server before the installation
+
+# Uninstall puts the server back as it was before this installation first changed it. What it needs is recorded before each
+# change in UNDO_DIR (inside the installer state, never emptied by a run): the record. The record is data of a fixed form, one
+# fact per line (words without spaces, the line ends with " ."; a line torn by a full disk or a kill lacks it and is not read),
+# never shell code, and no path is taken from anywhere but the installer itself. Each line is on disk (synced) before the change
+# it describes: a run that is killed, or a full disk, leaves no change without its line; a line without its change is harmless,
+# because uninstall compares what it finds with what was recorded. The first state recorded for a resource is never rewritten:
+# later runs only add the content they are about to write (after). A file holds what it held before the installation, the
+# content the installer wrote last, or the one before it (a run killed between the line and the write); anything else is
+# somebody else's change, which a later run refuses to overwrite and uninstall keeps. Neither a secret nor a password, a host
+# key or the environment of a container is recorded: a file that holds a secret and was there before is refused, not replaced.
+# The lines:
+#   file PATH absent USER | file PATH data NAME MODE UID GID USER   the file before (a copy in data/NAME); USER: - or the account
+#                                                                   whose directory it is in (it is read and written as that account)
+#   after PATH SIG                       a content the installer is about to write there (its checksum)
+#   hostsedit NAME                       lines of /etc/hosts the installer changes (data/NAME: -LINE before, +LINE after)
+#   dir PATH | dirmeta PATH MODE UID GID   a directory the installer created | the mode and owner of one it changed
+#   unit NAME LOAD ENABLED ACTIVE        a unit before the installation        sysctl KEY VALUE   a kernel setting before it
+#   sshd KEY VALUE                       what sshd -T said before the installation (the keys of UNDO_SSHD_KEYS)
+#   ufw add|del RULE | ufwon ufw         a UFW rule added or removed (its words joined by ,) | UFW switched on
+#   rule RULE | port PORT                an iptables rule the ACL helper puts into DOCKER-USER (words joined by ,) | its port
+#   ufwrules NAME                        the rules UFW had when the installer switched it on (data/NAME)
+#   undone PATH                          a rollback of the run gave PATH back the content it had before the installer wrote it
+#   user NAME | uid NAME UID | group NAME GROUP   an account is created | it was, with this user ID | an account added to a group
+#   create NAME | container ID           the node container may be created | it was, with this ID (it also carries the label
+#                                        com.swellwright.installation with the ID of the installation)
+#   netcreate NAME | network ID          the node network may be created | it was, with this ID
+#   watch TAG NAME | watched TAG         an apt command that may add files begins (data/NAME: what was there) | it finished
+#   unknown PATH new|changed|removed     a file such a command changed that is not known as the installer's
+#   packages NAME                        the installed packages before the installation (data/NAME)
+# meta (written last, so that a record without it is one whose creation was interrupted) binds the record to this server.
+UNDO_DIR=$STATE_DIR/undo
+UNDO_LOG=$UNDO_DIR/log
+UNDO_META=$UNDO_DIR/meta
+UNDO_DATA=$UNDO_DIR/data
+# Uninstall has started (no installing step runs until it has finished), where its change of the access stands, and the
+# network of the node it found through the node container (before it removed the container).
+UNDO_BUSY=$UNDO_DIR/uninstalling
+UNDO_ACCESS=$UNDO_DIR/access
+UNDO_NODENET=$UNDO_DIR/node-network
+# The node and the ACL of its API port are gone (an uninstall showed it): a later run does not need Docker for them again.
+UNDO_NODEDONE=$UNDO_DIR/node-gone
+# What stays after a complete uninstall: when, which installation, nothing else.
+UNDO_RECEIPT=$STATE_DIR/receipt
+UNDO_FORMAT=2
+# record: this run records; legacy: an older installer left its traces without a record (nothing is recorded); off: neither.
+UNDO_MODE=off
+# The ID of the installation (the label of the node container), when this run records.
+UNDO_ID=
+# The units and the kernel settings the installation may change, recorded as they are when the record is made.
+UNDO_UNITS="docker.service docker.socket containerd.service nginx.service haproxy.service fail2ban.service ufw.service systemd-journald.service systemd-timesyncd.service sw-node.service sw-node-api-acl.service sw-certs-reload.path sw-certs-reload.service"
+UNDO_SYSCTLS="net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr net.ipv4.tcp_slow_start_after_idle=0 net.ipv4.tcp_mtu_probing=1 net.ipv4.tcp_max_syn_backlog=4096"
+# The settings of sshd that decide who can log in, compared before uninstall lets the rollback of the access go.
+UNDO_SSHD_KEYS="port permitrootlogin passwordauthentication kbdinteractiveauthentication pubkeyauthentication"
+
+undo_word() { case $1 in ''|*[!A-Za-z0-9._/@+=,:-]*) return 1 ;; esac; return 0; }
+undo_join() { printf '%s' "$*" | tr ' ' ,; }
+
+# undo_put WORD...: one line of the record, on disk before the run goes on. A line that cannot be written (a full disk) ends the
+# run before the change it describes.
+undo_put() {
+    [ "$UNDO_MODE" = record ] || return 0
+    for _up in "$@"; do
+        undo_word "$_up" || die "Cannot record \"$_up\" for uninstall (unexpected characters); nothing more was changed"
+    done
+    # A line that a full disk tore is closed first, so that it cannot run into this one.
+    { if [ -s "$UNDO_LOG" ] && [ -n "$(tail -c 1 "$UNDO_LOG")" ]; then printf '\n'; fi
+      printf '%s' "$1"; shift; for _up in "$@"; do printf ' %s' "$_up"; done; printf ' .\n'; } >>"$UNDO_LOG" &&
+        sync -f "$UNDO_DIR" ||
+        die "Could not record the state of the server before this installation in ${UNDO_DIR#"$R"} (a full disk?): nothing more was changed. Free some space and run again"
+}
+
+# undo_lines KIND: the complete lines of one kind, without the kind and the final dot.
+undo_lines() {
+    [ -f "$UNDO_LOG" ] || return 0
+    awk -v k="$1" '$1 == k && $NF == "." && NF >= 2 { s = ""; for (i = 2; i < NF; i++) s = s (i > 2 ? " " : "") $i; print s }' "$UNDO_LOG"
+}
+undo_first() { undo_lines "$1" | awk -v p="$2" '$1 == p { print; exit }'; }
+undo_has() { undo_lines "$1" | awk -v p="$2" '$1 == p { f = 1 } END { exit !f }'; }
+# undo_pre PATH: the record of PATH as it was before the installer first wrote it (the last one: a copy is recorded again while
+# the installer has not written it yet, see undo_file).
+undo_pre() { undo_lines file | awk -v p="$1" '$1 == p { l = $0 } END { if (l != "") print l }'; }
+# undo_last_event PATH: after or undone, whichever the record says last of PATH (nothing when neither).
+undo_last_event() {
+    [ -f "$UNDO_LOG" ] || return 0
+    awk -v p="$1" '($1 == "after" || $1 == "undone") && $2 == p && $NF == "." { e = $1 } END { print e }' "$UNDO_LOG"
+}
+# undo_mark_undone PATH...: a rollback of this run gave these files back the content they had before the installer first wrote
+# them: they are not the installer's any more (undo_file records them again before the next write).
+undo_mark_undone() {
+    [ "$UNDO_MODE" = record ] || return 0
+    for _umu in "$@"; do
+        undo_has after "$_umu" || continue
+        undo_before "$_umu" || continue
+        [ "$(undo_sig "$R$_umu" "$UB_USER" 2>/dev/null)" = "$UB_SIG" ] || continue
+        [ "$(undo_last_event "$_umu")" = undone ] || undo_put undone "$_umu"
+    done
+}
+undo_count() { undo_lines "$1" | grep -c . ; }
+undo_reverse() { awk '{ l[NR] = $0 } END { for (i = NR; i > 0; i--) print l[i] }'; }
+# undo_last_after PATH: the content the installer wrote last to PATH, and the one before it (a line each, empty when none).
+undo_last_after() { undo_lines after | awk -v p="$1" '$1 == p { a = b; b = $2 } END { print b; print a }'; }
+
+# undo_sig FILE [USER [TARGET]]: absent, link, other, or the checksum of the content (read as USER when it is not -). The node
+# compose file (TARGET: the file FILE will become) counts without the value of its secret.
+undo_sig() {
+    if [ -L "$1" ]; then echo link; return 0; fi
+    if [ ! -e "$1" ]; then echo absent; return 0; fi
+    if [ ! -f "$1" ]; then echo other; return 0; fi
+    case ${3:-$1} in
+        "$R$NODE_DIR"/docker-compose.yml*) _usg=$(redact_secret <"$1" 2>/dev/null | cksum) ;;
+        *) if [ "${2:--}" != - ]; then _usg=$(runuser -u "$2" -- cat "$1" | cksum); else _usg=$(cksum <"$1"); fi ;;
+    esac
+    printf '%s\n' "$_usg" | tr ' ' _
+}
+
+# undo_known PATH SIG: SIG is the content PATH had before the installation, the one the installer wrote there last, or the one
+# before that.
+undo_known() {
+    _ukb=$(undo_pre "$1")
+    case $_ukb in
+        "$1 absent"*) [ "$2" != absent ] || return 0 ;;
+        "$1 data "*) _ukd=${_ukb#"$1 data "}; _ukd=${_ukd%% *}
+            [ "$(cksum <"$UNDO_DATA/$_ukd" | tr ' ' _)" != "$2" ] || return 0 ;;
+    esac
+    undo_last_after "$1" | grep -qxF -- "$2"
+}
+# undo_ours PATH: the installer has written PATH (in this installation).
+undo_ours() { undo_has after "${1#"$R"}"; }
+
+# undo_file PATH [secret|USER]: before the installer changes PATH. The state before this installation is recorded once (read as
+# USER, the account whose directory it is in and which could have put a link there); a file that holds a secret (secret) is
+# never copied: one that exists then is refused. A PATH that somebody else changed after the installer had written it is not
+# overwritten (the run stops): uninstall could not tell that change from the installer's. /etc/hosts is the exception: the
+# installer changes only its own lines there (undo_hosts_edits), and uninstall takes only those back.
+undo_file() {
+    [ "$UNDO_MODE" = record ] || return 0
+    _ufp=${1#"$R"}; _ufu=-; _ufs=
+    case ${2:-} in secret) _ufs=1 ;; '') ;; *) _ufu=$2 ;; esac
+    undo_word "$_ufp" || die "Cannot record $_ufp for uninstall (unexpected characters in its name); nothing more was changed"
+    if undo_has file "$_ufp"; then
+        [ "$_ufp" != /etc/hosts ] || return 0
+        # Recorded, but not written by the installer (a run that stopped before it), or written and then taken back to that
+        # content by a rollback of the run (undone): a change since then is somebody else's, and the copy is recorded again
+        # (the last one counts).
+        undo_known "$_ufp" "$(undo_sig "$R$_ufp" "$_ufu")" && return 0
+        if undo_has after "$_ufp" && [ "$(undo_last_event "$_ufp")" != undone ]; then
+            # The certificate directory is the receiver's: a name of the installer's pair that it made a link (replaced by the
+            # new pair, never followed) holds nothing of its own; the new pair is the installer's again, from nothing.
+            case $_ufp in
+                "$CERT_DIR"/*) if [ -L "$R$_ufp" ]; then undo_put file "$_ufp" absent "$_ufu"; return 0; fi ;;
+            esac
+            die "$_ufp was changed by something else after this installation had written it: the installer does not overwrite that change, which uninstall could not tell from its own. Nothing more was changed: undo that change, or keep it and do not run this step again"
+        fi
+    fi
+    [ ! -L "$R$_ufp" ] || die "$_ufp is a symbolic link: the installer does not write through it; nothing more was changed"
+    if [ ! -e "$R$_ufp" ]; then undo_put file "$_ufp" absent "$_ufu"; return 0; fi
+    [ -f "$R$_ufp" ] || die "$_ufp is not a regular file; nothing more was changed"
+    [ -z "$_ufs" ] || die "$_ufp was there before this installation and holds a secret, which the installer does not keep for uninstall: it is not replaced; nothing more was changed"
+    _ufm=$(stat -c '%a %u %g' "$R$_ufp") || die "Cannot read the mode of $_ufp; nothing more was changed"
+    _ufd=$(umask 077; mktemp "$UNDO_DATA/f.XXXXXX") || die "Cannot record $_ufp for uninstall (a full disk?); nothing more was changed"
+    if [ "$_ufu" != - ]; then runuser -u "$_ufu" -- cat "$R$_ufp" >"$_ufd"; else cat "$R$_ufp" >"$_ufd"; fi ||
+        { rm -f "$_ufd"; die "Cannot copy $_ufp for uninstall (a full disk?); nothing more was changed"; }
+    # shellcheck disable=SC2086
+    undo_put file "$_ufp" data "${_ufd##*/}" $_ufm "$_ufu"
+}
+# undo_wrote PATH SIG: the content (checksum SIG) the installer is about to write to PATH, recorded before it does.
+undo_wrote() {
+    [ "$UNDO_MODE" = record ] || return 0
+    [ "$(undo_last_after "${1#"$R"}" | head -n 1)" = "$2" ] || undo_put after "${1#"$R"}" "$2"
+}
+# undo_write PATH CONTENT_FILE [secret|USER]: both, for a file about to get the content of CONTENT_FILE.
+undo_write() {
+    [ "$UNDO_MODE" = record ] || return 0
+    undo_file "$1" "${3:-}"
+    # The content file is the installer's own (its state, or a copy it made): it is read as root.
+    undo_wrote "$1" "$(undo_sig "$2" - "$1")"
+}
+
+# undo_hosts_edits OLD NEW: the lines of /etc/hosts that become different when OLD (the file now) is replaced by NEW (the same
+# lines, some changed, and maybe lines added at the end): a pair "-before" "+after" for a changed line, "+after" for an added one.
+undo_hosts_edits() {
+    [ "$UNDO_MODE" = record ] || return 0
+    _uhe=$(umask 077; mktemp "$UNDO_DATA/h.XXXXXX") || die "Cannot record the change of /etc/hosts (a full disk?); nothing more was changed"
+    awk -v old="$1" 'BEGIN { while ((getline l < old) > 0) o[++n] = l }
+        { if (FNR > n) print "+" $0; else if ($0 != o[FNR]) { print "-" o[FNR]; print "+" $0 } }' "$2" >"$_uhe" ||
+        { rm -f "$_uhe"; die "Cannot record the change of /etc/hosts (a full disk?); nothing more was changed"; }
+    if [ -s "$_uhe" ]; then undo_put hostsedit "${_uhe##*/}"; else rm -f "$_uhe"; fi
+}
+
+# undo_step NAME: the step NAME is about to change its service (nginx, haproxy, fail2ban, docker): install its package, write its
+# configuration, enable or start it. Uninstall changes the state of that service back only then (a step that stopped before
+# that left the service somebody else's).
+undo_step() { undo_has step "$1" || undo_put step "$1"; }
+# undo_mkdirs DIR: the directories of DIR that do not exist yet, outermost first, are recorded as the installer's.
+undo_mkdirs() {
+    [ "$UNDO_MODE" = record ] || return 0
+    _umd=${1#"$R"}; _umn=
+    while [ -n "$_umd" ] && [ "$_umd" != / ] && [ ! -e "$R$_umd" ] && [ ! -L "$R$_umd" ]; do
+        _umn="$_umd${_umn:+ $_umn}"; _umd=$(dirname "$_umd")
+    done
+    for _umd in $_umn; do undo_has dir "$_umd" || undo_put dir "$_umd"; done
+}
+# undo_dirmeta DIR: the mode and owner of a directory that was there before the installer changes them.
+undo_dirmeta() {
+    [ "$UNDO_MODE" = record ] || return 0
+    _udm=${1#"$R"}
+    [ -d "$R$_udm" ] && [ ! -L "$R$_udm" ] || return 0
+    ! undo_has dir "$_udm" && ! undo_has dirmeta "$_udm" || return 0
+    # With the directory itself (device and inode): uninstall changes that object back, never what is at the path by then.
+    _udmv=$(stat -c '%a %u %g %d:%i' "$R$_udm") || die "Cannot read the mode of $_udm; nothing more was changed"
+    # shellcheck disable=SC2086
+    undo_put dirmeta "$_udm" $_udmv
+}
+# undo_user_created NAME: the account the installer has just created, with its user ID (uninstall removes only that one).
+undo_user_created() {
+    [ "$UNDO_MODE" = record ] || return 0
+    _uuc=$(getent passwd "$1" | cut -d: -f3)
+    case $_uuc in ''|*[!0-9]*) die "Cannot read the user ID of $1; nothing more was changed" ;; esac
+    # The account is the one this installation created only while it carries the mark of this installation (undo_account_mark),
+    # which no account made by somebody else has, and, once recorded, its user ID: an account replaced by another of the same
+    # name (with the same user ID or not) is not taken over (no password is set on it, uninstall does not remove it). Also a run
+    # killed between the creation and the line of its user ID.
+    undo_user_marked "$1" ||
+        die "The account $1 cannot be shown to be the one this installation created (it does not carry its mark): it is not taken over. Nothing more was changed"
+    if undo_has uid "$1"; then
+        [ "$(undo_lines uid | awk -v n="$1" '$1 == n { print $2; exit }')" = "$_uuc" ] ||
+            die "The account $1 has another user ID than the one this installation created: it is not taken over. Nothing more was changed"
+        return 0
+    fi
+    undo_put uid "$1" "$_uuc"
+}
+# undo_user_ours NAME: the account NAME is the one this installation created: it carries the mark of the installation and has
+# the recorded user ID (none is recorded only after a run killed between the creation and that line).
+undo_user_ours() {
+    undo_user_marked "$1" || return 1
+    _uuo=$(undo_lines uid | awk -v n="$1" '$1 == n { print $2; exit }')
+    [ -z "$_uuo" ] || [ "$(getent passwd "$1" | cut -d: -f3)" = "$_uuo" ]
+}
+# undo_account_mark: the comment (GECOS) of an account this installation creates; it names the ID of the installation.
+undo_account_mark() { [ -z "$UNDO_ID" ] || printf 'Swellwright installation %s' "$UNDO_ID"; }
+# undo_user_marked NAME: the account NAME carries the mark of this installation: the comment is the mark, as useradd -c writes
+# it, or the mark with the empty other fields that adduser --gecos adds (",,,"). Nothing more after it.
+undo_user_marked() {
+    [ -n "$UNDO_ID" ] || return 1
+    case $(getent passwd "$1" | cut -d: -f5) in "$(undo_account_mark)"|"$(undo_account_mark),,,") return 0 ;; esac
+    return 1
+}
+
+# undo_unit_now UNIT: "LOAD ENABLED ACTIVE" of a unit now, a word each (- when systemd does not say).
+undo_unit_now() {
+    _uul=$(systemctl show -p LoadState --value "$1" 2>/dev/null | head -n 1)
+    _uue=$(systemctl is-enabled "$1" 2>/dev/null | head -n 1)
+    _uua=$(systemctl is-active "$1" 2>/dev/null | head -n 1)
+    for _uuv in "$_uul" "$_uue" "$_uua"; do
+        case $_uuv in ''|*[!a-z-]*) printf '%s ' - ;; *) printf '%s ' "$_uuv" ;; esac
+    done
+    printf '\n'
+}
+# undo_sshd_now: "KEY VALUE" for each key of UNDO_SSHD_KEYS that sshd -T names (several values joined by ,), sorted.
+undo_sshd_now() {
+    command -v sshd >/dev/null 2>&1 || return 0
+    sshd -T 2>/dev/null | awk -v keys=" $UNDO_SSHD_KEYS " 'index(keys, " " $1 " ") && NF == 2 { v[$1] = ($1 in v) ? v[$1] "," $2 : $2 }
+        END { for (k in v) print k, v[k] }' | LC_ALL=C sort
+}
+
+# The public host keys (each one) and the machine ID, as checksums: the record belongs to this server.
+# undo_host_keys: a line for each public SSH host key: its file name and the checksum of its content, sorted.
+undo_host_keys() {
+    for _uhk in "$R"/etc/ssh/ssh_host_*_key.pub; do
+        [ -f "$_uhk" ] || continue
+        printf '%s %s\n' "${_uhk##*/}" "$(cksum <"$_uhk" | tr ' ' _)"
+    done | LC_ALL=C sort
+}
+# undo_host_keys_kept: every host key recorded when the installation began is still there, unchanged: those are the keys the
+# operator knows the server by. More keys are fine (an upgrade of openssh-server makes the types a server lacks).
+undo_host_keys_kept() {
+    _uhf=$(undo_meta hostkeys)
+    undo_word "$_uhf" && [ -f "$UNDO_DATA/$_uhf" ] || return 1
+    _uhn=$(undo_host_keys)
+    while read -r _uhk _uhc; do
+        [ -n "$_uhk" ] || continue
+        printf '%s\n' "$_uhn" | grep -qxF -- "$_uhk $_uhc" || return 1
+    done <"$UNDO_DATA/$_uhf"
+}
+undo_machine_sig() {
+    if [ -s "$R/etc/machine-id" ]; then cksum <"$R/etc/machine-id" | tr ' ' _; else echo none; fi
+}
+undo_meta() { sed -n "s/^$1 \\([A-Za-z0-9._:-]*\\)\$/\\1/p" "$UNDO_META" 2>/dev/null | head -n 1; }
+
+# undo_safe: the record directory is the installer's: directories of root (not links) inside the safe installer state, its
+# files regular files. Read only (uninstall --plan); undo_ready also creates what is missing.
+undo_safe() {
+    for _urd in "$STATE_DIR" "$UNDO_DIR" "$UNDO_DATA"; do
+        [ -d "$_urd" ] && [ ! -L "$_urd" ] && [ "$(stat -c %u "$_urd" 2>/dev/null)" = "$RUN_UID" ] || return 1
+    done
+    for _urd in "$UNDO_LOG" "$UNDO_META" "$UNDO_BUSY" "$UNDO_ACCESS" "$UNDO_NODENET" "$UNDO_NODEDONE"; do
+        [ ! -L "$_urd" ] && { [ ! -e "$_urd" ] || [ -f "$_urd" ]; } || return 1
+    done
+}
+undo_ready() {
+    state_ready
+    for _urd in "$UNDO_DIR" "$UNDO_DATA"; do
+        if [ ! -e "$_urd" ] && [ ! -L "$_urd" ]; then (umask 077; mkdir "$_urd") || die "Cannot create ${_urd#"$R"}"; fi
+    done
+    undo_safe || die "Unsafe entry of the installer state in ${UNDO_DIR#"$R"}; nothing was changed"
+}
+
+# undo_legacy_trace: the first file an older installer leaves that is there (nothing when there is none).
+undo_legacy_trace() {
+    for _ult in "$CONF_FILE" "$R$API_ACL_CONF" "$R$API_ACL_BIN" "$R$API_ACL_UNIT" "$R$NODE_START_BIN" "$R$NODE_START_UNIT" \
+        "$R$NODE_DIR/docker-compose.yml" "$R/etc/sysctl.d/99-sw-net.conf" "$R/etc/systemd/journald.conf.d/99-sw.conf" \
+        "$R/etc/systemd/timesyncd.conf.d/99-sw.conf" "$R/etc/modules-load.d/sw-bbr.conf" "$R/etc/fail2ban/jail.d/sw-sshd.local" \
+        "$R/etc/nginx/conf.d/selfsni.conf" "$R/etc/nginx/conf.d/default-decoy.conf" "$R/etc/systemd/system/sw-certs-reload.path" \
+        "$R/etc/ssh/sshd_config.d/00-sw-hardening.conf" "$R/etc/ssh/sshd_config.d/01-sw-keys-only.conf" "$R$SSH_RB_DIR" \
+        "$PENDING_DIR"/* "$NODE_STATE"/*; do
+        if [ -e "$_ult" ] || [ -L "$_ult" ]; then printf '%s\n' "${_ult#"$R"}"; return 0; fi
+    done
+}
+
+# undo_init: before a run that changes the server changes anything. A server with a record goes on with it (it must be this
+# server's, and no uninstall may be under way); one with the traces of an older installer and no record is not given a record
+# afterwards (what it would call "before" is not); any other server gets a new record, complete before the first change.
+undo_init() {
+    UNDO_MODE=off
+    if [ -e "$UNDO_META" ] || [ -L "$UNDO_META" ]; then
+        undo_ready
+        [ "$(undo_meta format)" = "$UNDO_FORMAT" ] ||
+            die "The record of this installation (${UNDO_DIR#"$R"}) has another format than this installer reads; nothing was changed"
+        [ "$(undo_meta machine)" = "$(undo_machine_sig)" ] ||
+            die "The record in ${UNDO_DIR#"$R"} was made on another server (the machine ID differs): it is not this installation's; nothing was changed"
+        [ ! -e "$UNDO_BUSY" ] ||
+            die "This installation is being removed: an uninstall was started and has not finished. Finish it first (sh install.sh uninstall --apply); nothing was changed"
+        UNDO_ID=$(undo_meta id)
+        undo_word "$UNDO_ID" || die "The record of this installation (${UNDO_META#"$R"}) has no ID; nothing was changed"
+        UNDO_MODE=record
+        return 0
+    fi
+    _uit=$(undo_legacy_trace)
+    if [ -n "$_uit" ]; then
+        UNDO_MODE=legacy
+        warn "An older version of the installer worked on this server ($_uit) and left no record of the server before it: nothing is recorded now, and uninstall cannot restore this server (README, section Uninstall)"
+        return 0
+    fi
+    undo_ready
+    # A record whose creation was interrupted (no meta yet: nothing was changed after it) is made again.
+    rm -f "$UNDO_LOG" "$UNDO_BUSY" "$UNDO_ACCESS" "$UNDO_NODENET" "$UNDO_NODEDONE" && rm -rf "$UNDO_DATA" && (umask 077; mkdir "$UNDO_DATA") ||
+        die "Cannot reset ${UNDO_DIR#"$R"}"
+    UNDO_MODE=record
+    _uiu=$(cat "$R/proc/sys/kernel/random/uuid" 2>/dev/null) || _uiu=
+    undo_word "$_uiu" || _uiu=$(date +%Y%m%d%H%M%S)-$$
+    for _uiv in $UNDO_UNITS; do
+        # shellcheck disable=SC2046
+        undo_put unit "$_uiv" $(undo_unit_now "$_uiv")
+    done
+    # What the uninstall of an earlier installation of this installer held stopped (its receipt) stays known: this installation
+    # may start it again, and its uninstall holds it again.
+    if [ -f "$UNDO_RECEIPT" ] && [ ! -L "$UNDO_RECEIPT" ]; then
+        while read -r _uik _uiv; do
+            [ "$_uik" = held ] || continue
+            case $_uiv in docker.socket|docker.service|containerd.service) undo_put held "$_uiv" ;; esac
+        done <"$UNDO_RECEIPT"
+    fi
+    for _uiv in $UNDO_SYSCTLS; do
+        _uik=${_uiv%%=*}; _uiw=$(sysctl -n "$_uik" 2>/dev/null | head -n 1)
+        undo_word "$_uiw" || _uiw=-
+        undo_put sysctl "$_uik" "$_uiw"
+    done
+    _uis=$(undo_sshd_now)
+    while read -r _uik _uiw; do
+        [ -n "$_uik" ] && undo_word "$_uiw" || continue
+        undo_put sshd "$_uik" "$_uiw"
+    done <<EOF
+$_uis
+EOF
+    if command -v dpkg-query >/dev/null 2>&1; then
+        _uip=$(umask 077; mktemp "$UNDO_DATA/p.XXXXXX") || die "Cannot record the installed packages"
+        dpkg-query -W -f '${db:Status-Abbrev} ${binary:Package}\n' 2>/dev/null | awk '$1 == "ii" { print $2 }' | LC_ALL=C sort -u >"$_uip" ||
+            die "Cannot record the installed packages (a full disk?); nothing was changed"
+        undo_put packages "${_uip##*/}"
+    fi
+    _uik=$(umask 077; mktemp "$UNDO_DATA/k.XXXXXX") && undo_host_keys >"$_uik" ||
+        die "Cannot record the SSH host keys (a full disk?); nothing was changed"
+    _uim=$(umask 077; mktemp "$UNDO_DIR/.meta.XXXXXX") || die "Cannot write ${UNDO_META#"$R"}"
+    { printf 'format %s\nid %s\nartifact %s\nmachine %s\nhostkeys %s\nstarted %s\n' "$UNDO_FORMAT" "$_uiu" "$INSTALLER_VERSION" \
+        "$(undo_machine_sig)" "${_uik##*/}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$_uim" && mv -fT "$_uim" "$UNDO_META" &&
+        sync -f "$UNDO_DIR"; } || { rm -f "$_uim"; die "Could not write the record of this installation (a full disk?); nothing was changed"; }
+    UNDO_ID=$_uiu
+    rm -f "$UNDO_RECEIPT"
+    note "The state of the server before this installation is recorded (uninstall: sh install.sh uninstall --plan)"
+}
+
+# The UFW rules a run adds and removes. A rule that was there already is not the installer's (uninstall keeps it).
+# ufw_added: the added rules of UFW without their comments (a comment does not change what a rule lets through).
+ufw_added() {
+    _uad0=$(LC_ALL=C ufw show added 2>/dev/null) || return 1
+    printf '%s\n' "$_uad0" | sed "s/ comment '[^']*'$//"
+}
+ufw_has() { ufw_added | grep -qxF "ufw allow $*"; }
+# ufw_families_differ RULE...: for a rule PORT/PROTO, UFW (with IPv6 on) allows it in one address family but not in the other
+# (its rule files, which hold each family): ufw allow would add, or ufw delete remove, a rule uninstall cannot tell apart.
+ufw_families_differ() {
+    [ $# -eq 1 ] || return 1
+    case $1 in [0-9]*/tcp|[0-9]*/udp) ;; *) return 1 ;; esac
+    [ -f "$R/etc/ufw/user.rules" ] && [ -f "$R/etc/ufw/user6.rules" ] || return 1
+    grep -q '^IPV6=yes' "$R/etc/default/ufw" 2>/dev/null || return 1
+    _ufd4=0; _ufd6=0
+    grep -q "^### tuple ### allow ${1#*/} ${1%/*} 0\.0\.0\.0/0 any 0\.0\.0\.0/0 in\( \|$\)" "$R/etc/ufw/user.rules" && _ufd4=1
+    grep -q "^### tuple ### allow ${1#*/} ${1%/*} ::/0 any ::/0 in\( \|$\)" "$R/etc/ufw/user6.rules" && _ufd6=1
+    [ "$_ufd4" != "$_ufd6" ]
+}
+# ufw_exposure: what an active UFW keeps closed or open by rule: its added rules ("rule ...") and the TCP ports that listen on an
+# address that is not loopback ("port ADDRESS N" for TCP, "port ADDRESS N/udp" for UDP), sorted.
+ufw_exposure() {
+    _uxr=$(LC_ALL=C ufw show added 2>/dev/null) || return 1
+    _uxl=$(ss -tln 2>/dev/null) || return 1
+    # UDP too: a UDP listener that came later would be exposed by ufw disable as much as a TCP one ("port N/udp").
+    _uxu=$(ss -ulnp 2>/dev/null) || return 1
+    # Except the client socket of systemd-timesyncd: it takes a new port of the local range (ip_local_port_range) after every
+    # restart, and timesyncd has no server mode. Such a socket is not counted only when it is in that range and every process
+    # that holds it is the main process of that unit (as systemd says: a process name can be anybody's). Not systemd-resolved:
+    # DNSStubListenerExtra can make it serve on any port; nor networkd, whose DHCP client is on the fixed port 68.
+    _uxs=$(systemctl show -p MainPID --value systemd-timesyncd.service 2>/dev/null | head -n 1)
+    case $_uxs in ''|0|*[!0-9]*) _uxs= ;; esac
+    _uxg=$(sysctl -n net.ipv4.ip_local_port_range 2>/dev/null | head -n 1)
+    { printf '%s\n' "$_uxr" | sed -n 's/^\(ufw .*\)$/rule \1/p'
+      for _uxp in tcp udp; do
+          if [ "$_uxp" = tcp ]; then printf '%s\n' "$_uxl"; else printf '%s\n' "$_uxu"; fi | awk -v s="$([ "$_uxp" = tcp ] || echo /udp)" \
+              -v sys="$([ "$_uxp" = tcp ] || printf '%s' "$_uxs")" -v range="$_uxg" '
+              BEGIN { n = split(sys, x, " "); for (i = 1; i <= n; i++) own[x[i]] = 1
+                      lo = -1; if (split(range, r, " ") == 2 && r[1] ~ /^[0-9]+$/ && r[2] ~ /^[0-9]+$/) { lo = r[1] + 0; hi = r[2] + 0 } }
+              # The socket is a client of the system: in the local range, held by main processes of those units only.
+              function system_client(p,   u, k, q) {
+                  if (n == 0 || lo < 0 || p + 0 < lo || p + 0 > hi) return 0
+                  u = $0; if (!sub(/.*users:\(/, "", u)) return 0
+                  k = 0
+                  while (match(u, /pid=[0-9]+/)) {
+                      q = substr(u, RSTART + 4, RLENGTH - 4); if (!(q in own)) return 0
+                      k++; u = substr(u, RSTART + RLENGTH)
+                  }
+                  return k > 0
+              }
+              NR > 1 && $4 ~ /:[0-9]+$/ {
+                  a = $4; p = a; sub(/.*:/, "", p); h = substr(a, 1, length(a) - length(p) - 1); sub(/%.*/, "", h)
+                  if (h ~ /^127\./ || h == "[::1]" || h == "::1" || h ~ /^\[::ffff:127\./) next
+                  if (s != "" && system_client(p)) next
+                  print "port " h " " p s }'
+      done
+    } | LC_ALL=C sort -u
+}
+# undo_plan_frees WHAT: --plan predicts that --apply stops a listener of the installation before the access (the node container,
+# nginx, HAProxy): its TCP ports (UNDO_PLAN_FREE) do not count as new listeners when the plan judges whether UFW goes off, as
+# --apply sees them gone by then. Only the prediction: --apply reads the listeners again.
+UNDO_PLAN_FREE=
+undo_plan_frees() {
+    [ "$UNDO_RUN" = plan ] || return 0
+    case $1 in
+        node) _upf=$(conf_get NODE_PORT) ;;
+        nginx.service) _upf=80 ;;
+        haproxy.service) _upf=443 ;;
+        *) return 0 ;;
+    esac
+    case $_upf in ''|*[!0-9]*) return 0 ;; esac
+    UNDO_PLAN_FREE="$UNDO_PLAN_FREE $_upf"
+}
+# undo_ufw_new_exposure: what ufw_exposure shows now that was not there when the installer switched UFW on and is not a rule
+# of the installation (each on a line; nothing when there is none). Fails when it cannot be read or was not recorded.
+undo_ufw_new_exposure() {
+    _uxn=$(undo_lines ufwrules | head -n 1)
+    [ -n "$_uxn" ] && [ -f "$UNDO_DATA/$_uxn" ] || return 1
+    _uxo=$(undo_lines ufw | awk '$1 == "add" { r = $2; gsub(/,/, " ", r); print "rule ufw allow " r }')
+    _uxc=$(ufw_exposure) || return 1
+    printf '%s\n' "$_uxc" | grep . | grep -vxF -f "$UNDO_DATA/$_uxn" | { if [ -n "$_uxo" ]; then grep -vxF -- "$_uxo"; else cat; fi; } |
+        awk -v free=" $UNDO_PLAN_FREE " '!($1 == "port" && NF == 3 && index(free, " " $3 " "))' || :
+}
+# ufw_other_action RULE...: UFW has a deny, reject or limit rule for the same traffic, which ufw allow would replace.
+# Exit code 2 when the rules cannot be read (that is no proof that there is none).
+# Any deny, reject or limit rule that names the port of RULE in any form (with log, a direction, an address, a list, a range or
+# the name of the service) counts; one of an application profile, whose ports are not read, counts too.
+ufw_other_action() {
+    _uoa=$(ufw_added) || return 2
+    _uop=; case ${1:-} in [0-9]*/*) _uop=${1%%/*} ;; esac
+    [ -n "$_uop" ] || _uop=$(printf '%s\n' "$*" | awk '{ for (i = 1; i < NF; i++) if ($i == "port") { print $(i + 1); exit } }')
+    printf '%s\n' "$_uoa" | awk -v s="$*" -v p="$_uop" '
+        function names(t,   n, i, x, r) {
+            sub(/\/[a-z]+$/, "", t)
+            if ((t == "ssh" && p == 22) || (t == "http" && p == 80) || (t == "https" && p == 443)) return 1
+            n = split(t, x, ",")
+            for (i = 1; i <= n; i++) {
+                if (x[i] ~ /^[0-9]+$/ && x[i] + 0 == p + 0) return 1
+                if (x[i] ~ /^[0-9]+:[0-9]+$/) { split(x[i], r, ":"); if (p + 0 >= r[1] + 0 && p + 0 <= r[2] + 0) return 1 }
+            }
+            return 0
+        }
+        $1 == "ufw" && ($2 == "deny" || $2 == "reject" || $2 == "limit") {
+            r = $0; sub(/^ufw [a-z]+ /, "", r); if (r == s) f = 1
+            if (p != "") for (i = 3; i <= NF; i++) if ($i == "app" || $i ~ /["\047]/ || names($i)) f = 1
+        } END { exit !f }'
+}
+ufw_add() {
+    if [ "$UNDO_MODE" = record ] && ufw_families_differ "$@"; then
+        die "UFW allows $* in one address family (IPv4 or IPv6) but not in the other: ufw allow would add a rule uninstall cannot tell apart from the one that is there. Nothing more was changed: allow it in both, or remove it"
+    fi
+    if [ "$UNDO_MODE" = record ] && ! ufw_has "$@"; then
+        # Uninstall could not give back a rule that ufw allow replaces.
+        ufw_other_action "$@"
+        case $? in
+            1) ;;
+            2) die "Cannot read the rules of UFW (ufw show added), so it is not shown that ufw allow $* replaces none: nothing more was changed" ;;
+            *) die "UFW has a deny, reject or limit rule for $*, which ufw allow would replace (uninstall could not give it back): nothing more was changed. Remove that rule, or allow it yourself" ;;
+        esac
+        undo_put ufw add "$(undo_join "$@")"
+    fi
+    q ufw allow "$@"
+}
+ufw_del() {
+    if [ "$UNDO_MODE" = record ] && ufw_families_differ "$@"; then
+        die "UFW allows $* in one address family (IPv4 or IPv6) but not in the other: uninstall could not put back what ufw delete removes. Nothing more was changed: allow it in both, or remove it"
+    fi
+    if [ "$UNDO_MODE" = record ] && ufw_has "$@"; then
+        # A rule of before the installation comes back at the end of the rules: only one that is the last now comes back where
+        # it was (a rule the installation added goes as it came).
+        if ! undo_lines ufw | grep -qxF -- "add $(undo_join "$@")" &&
+            [ "$(ufw_added | grep '^ufw ' | tail -n 1)" != "ufw allow $*" ]; then
+            die "UFW rule allow $* was there before this installation and is not the last rule: uninstall could not put it back where it is, so it is not removed; nothing more was changed. Remove it yourself if it should go"
+        fi
+        undo_put ufw del "$(undo_join "$@")"
+    fi
+    q ufw delete allow "$@"
+}
+
+# undo_watch_begin TAG DIR...: before an apt command that adds files of its own choosing (add-apt-repository): what the
+# directories hold (names and checksums, never copies: a source may carry credentials). undo_watch_end TAG PATTERN: a file
+# that appeared with a name that matches PATTERN is the installer's; any other file that appeared, changed or went is named by
+# uninstall as not known (it is not touched).
+undo_watch_begin() {
+    [ "$UNDO_MODE" = record ] || return 0
+    _uwt=$1; _uwpat=$2; shift 2
+    # One that a killed run did not finish stays as it is: what appeared since it began is not known to be its command's (a
+    # file of somebody else may have appeared meanwhile), so uninstall names it when anything changed there.
+    _uwd=$(umask 077; mktemp "$UNDO_DATA/w.XXXXXX") || die "Cannot record the apt sources (a full disk?); nothing more was changed"
+    printf 'p %s\n' "$_uwpat" >"$_uwd" || die "Cannot record the apt sources (a full disk?); nothing more was changed"
+    for _uwdir in "$@"; do
+        for _uwf in "$_uwdir"/* "$_uwdir"/.[!.]*; do
+            [ -e "$_uwf" ] || [ -L "$_uwf" ] || continue
+            printf 'f %s %s\n' "$(undo_sig "$_uwf")" "${_uwf#"$R"}" >>"$_uwd" ||
+                die "Cannot record the apt sources (a full disk?); nothing more was changed"
+        done
+        printf 'd - %s\n' "${_uwdir#"$R"}" >>"$_uwd" || die "Cannot record the apt sources (a full disk?); nothing more was changed"
+    done
+    undo_put watch "$_uwt" "${_uwd##*/}"
+}
+undo_watch_end() {
+    [ "$UNDO_MODE" = record ] || return 0
+    _uwe=$(undo_lines watch | awk -v t="$1" '$1 == t { n = $2 } END { print n }')
+    [ -n "$_uwe" ] || return 0
+    _uwd=$UNDO_DATA/$_uwe
+    set -- "$1" "${2:-$(sed -n 's/^p //p' "$_uwd" | head -n 1)}"
+    [ -n "$2" ] || die "The record of an apt command ($1) has no pattern; nothing more was changed"
+    for _uwdir in $(awk '$1 == "d" { print $3 }' "$_uwd"); do
+        for _uwf in "$R$_uwdir"/* "$R$_uwdir"/.[!.]*; do
+            [ -e "$_uwf" ] || [ -L "$_uwf" ] || continue
+            _uwp=${_uwf#"$R"}
+            undo_word "$_uwp" || { warn "An apt command added a file with an unexpected name in $_uwdir: uninstall will not know it"; continue; }
+            _uwb=$(awk -v p="$_uwp" '$1 == "f" && $3 == p { print $2; exit }' "$_uwd")
+            _uwn=$(undo_sig "$_uwf")
+            if [ -z "$_uwb" ]; then
+                # shellcheck disable=SC2254
+                case ${_uwp##*/} in
+                    $2) undo_has file "$_uwp" || undo_put file "$_uwp" absent -; undo_wrote "$_uwp" "$_uwn" ;;
+                    *) undo_put unknown "$_uwp" new ;;
+                esac
+            elif [ "$_uwb" != "$_uwn" ]; then
+                undo_put unknown "$_uwp" changed
+            fi
+        done
+    done
+    for _uwp in $(awk '$1 == "f" { print $3 }' "$_uwd"); do
+        [ -e "$R$_uwp" ] || [ -L "$R$_uwp" ] || { ! undo_word "$_uwp" || undo_put unknown "$_uwp" removed; }
+    done
+    undo_put watched "$1" "$_uwe"
+}
+# undo_watch_finished NAME: the watch of data/NAME was finished (undo_watch_end).
+undo_watch_finished() { undo_lines watched | awk -v n="$1" '$2 == n { f = 1 } END { exit !f }'; }
+# undo_watch_changed NAME: something in the directories of the unfinished watch data/NAME appeared, changed or went since it began.
+undo_watch_changed() {
+    _uwd=$UNDO_DATA/$1
+    [ -f "$_uwd" ] || return 0
+    for _uwdir in $(awk '$1 == "d" { print $3 }' "$_uwd"); do
+        for _uwf in "$R$_uwdir"/* "$R$_uwdir"/.[!.]*; do
+            [ -e "$_uwf" ] || [ -L "$_uwf" ] || continue
+            # A file the installation recorded itself, with what it wrote there (written by a step, or taken by a finished
+            # watch), goes back with it; one with only the intent (killed before its content was recorded) does not.
+            undo_has after "${_uwf#"$R"}" && continue
+            [ "$(awk -v p="${_uwf#"$R"}" '$1 == "f" && $3 == p { print $2; exit }' "$_uwd")" = "$(undo_sig "$_uwf")" ] || return 0
+        done
+    done
+    for _uwp in $(awk '$1 == "f" { print $3 }' "$_uwd"); do
+        undo_has after "$_uwp" && continue
+        [ -e "$R$_uwp" ] || [ -L "$R$_uwp" ] || return 0
+    done
+    return 1
 }
 
 # Is somebody else working with the packages? The lock files say it (fuser, from psmisc: on Ubuntu and a usual Debian). The
@@ -1273,6 +1894,7 @@ fetch_key_into() {
         esac
     done
     [ -n "$_ka" ] || { echo "signing key: $1 holds no key with a pinned fingerprint" >&2; return 1; }
+    undo_mkdirs "$(dirname "$2")"
     mkdir -p "$(dirname "$2")" || return 1
     _ke=$(mktemp "$(dirname "$2")/.$(basename "$2").XXXXXX") || { _ke=; return 1; }
     gpg --batch --quiet --no-autostart --homedir "$_kh" --import "$_kt" || return 1
@@ -1280,6 +1902,7 @@ fetch_key_into() {
     # shellcheck disable=SC2086
     gpg --batch --quiet --no-autostart --homedir "$_kh" $_karm --export $_ka >"$_ke" || return 1
     gpg_only_fprs "$_ke" "$3" "$_kh" || { echo "signing key: the keyring made from $1 does not hold exactly the pinned keys" >&2; return 1; }
+    undo_write "$2" "$_ke"
     chmod 644 "$_ke" || return 1
     mv -fT "$_ke" "$2" || return 1
     _ke=
@@ -1316,7 +1939,9 @@ step_preflight() {
     if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ]; then res ok "Time synchronisation" "NTP works"; else res warn "Time synchronisation" "not synchronised (REALITY tolerates a skew of 60 s); the system step sets up NTP"; fi
     _busy=$(ss -tlnp 2>/dev/null | awk 'NR>1 && $4 ~ /:(80|443)$/ {print $4 " " $6}' | grep -Ev 'nginx|haproxy|docker-proxy' | head -n2 | tr '\n' ';')
     if [ -z "$_busy" ]; then res ok "Ports 80 and 443" "free, or held by the components of the node"; else res warn "Ports 80 and 443" "in use: $_busy"; fi
-    if ! docker_service_active && { command -v docker >/dev/null 2>&1 || node_state_on_disk || ! docker_is_fresh; }; then
+    if docker_held_owed; then
+        res warn "Docker service" "stopped by the uninstall of the earlier installation: the steps docker and full start it again once what it would start is known to be safe"
+    elif ! docker_service_active && { command -v docker >/dev/null 2>&1 || node_state_on_disk || ! docker_is_fresh; }; then
         res fail "Docker service" "docker.service is not active; the Docker socket was not used"
     fi
     if [ -f "$R/var/run/reboot-required" ]; then res warn "Pending reboot" "required (a kernel update is already installed)"; else res ok "Pending reboot" "none"; fi
@@ -1342,14 +1967,16 @@ step_base() {
 # bbr applies to new connections at once.
 step_system() {
     title "System tuning: sysctl (BBR), journald, NTP"
-    mkdir -p "$R/etc/systemd/journald.conf.d" "$R/etc/systemd/timesyncd.conf.d" "$R/etc/modules-load.d" "$R/etc/sysctl.d"
+    for _sys_dir in "$R/etc/systemd/journald.conf.d" "$R/etc/systemd/timesyncd.conf.d" "$R/etc/modules-load.d" "$R/etc/sysctl.d"; do
+        undo_mkdirs "$_sys_dir"; mkdir -p "$_sys_dir"
+    done
     # A service is restarted only when this run changed its configuration (a rerun restarts nothing).
     _sys_sig=$(files_sig "$R/etc/systemd/journald.conf.d/99-sw.conf")
     config_begin systemd-journald || die "Cannot write $PENDING_DIR"
-    printf '[Journal]\nSystemMaxUse=200M\nMaxRetentionSec=1month\n' | write_file "$R/etc/systemd/journald.conf.d/99-sw.conf"
+    printf '[Journal]\nSystemMaxUse=200M\n' | write_file "$R/etc/systemd/journald.conf.d/99-sw.conf"
     _sys_ch=$(sig_changed "$_sys_sig" "$R/etc/systemd/journald.conf.d/99-sw.conf")
     q service_apply systemd-journald "$_sys_ch" restart
-    q journalctl --vacuum-size=200M
+    # The limit applies as the journal grows; nothing that is in it already is deleted (uninstall could not bring it back).
     # The Ubuntu NTP server is unreachable from some networks (UDP 123 filtered), so there are fallback servers.
     _sys_sig=$(files_sig "$R/etc/systemd/timesyncd.conf.d/99-sw.conf")
     config_begin systemd-timesyncd || die "Cannot write $PENDING_DIR"
@@ -1378,6 +2005,7 @@ step_fail2ban() {
     title "fail2ban for SSH"
     ask_ssh_port; save_conf
     if ! command -v fail2ban-client >/dev/null 2>&1; then
+        undo_step fail2ban
         apt_install fail2ban python3-systemd
     elif ! python3 -c 'import systemd.journal' >/dev/null 2>&1; then
         apt_install python3-systemd
@@ -1386,6 +2014,7 @@ step_fail2ban() {
     [ -z "${PANEL_ALLOW_IP:-}" ] || _ign="$_ign $PANEL_ALLOW_IP"
     [ -z "${FAIL2BAN_IGNORE_EXTRA:-}" ] || _ign="$_ign $FAIL2BAN_IGNORE_EXTRA"
     _f2b_sig=$(files_sig "$R/etc/fail2ban/jail.d/sw-sshd.local")
+    undo_step fail2ban
     config_begin fail2ban || die "Cannot write $PENDING_DIR"
     write_file "$R/etc/fail2ban/jail.d/sw-sshd.local" <<EOF
 [DEFAULT]
@@ -1405,17 +2034,48 @@ EOF
     fail2ban-client status sshd 2>&1 | head -n 8 | dimcat
 }
 
+# undo_hostname NAME: /etc/hostname is recorded before hostnamectl gives the server the name NAME (it writes the file).
+undo_hostname() {
+    [ "$UNDO_MODE" = record ] || return 0
+    _uhn=$(umask 077; mktemp "$STAGE_DIR/.hostname.XXXXXX") || die "mktemp failed"
+    printf '%s\n' "$1" >"$_uhn" || { rm -f "$_uhn"; die "Could not stage the host name"; }
+    undo_write "$R/etc/hostname" "$_uhn"
+    rm -f "$_uhn"
+}
+# hostname_set NAME: the static and running host name; the pretty name stays what it was.
+hostname_set() {
+    # With --static and --transient only those two change: the pretty name is left untouched (hostnamectl(1)), so no moment
+    # exists in which it is gone and uninstall has nothing of it to give back.
+    hostnamectl set-hostname --static --transient "$1"
+}
+# hosts_append LINE: /etc/hosts gets LINE at its end (append_line), in a copy renamed over it.
+hosts_append() {
+    _hat=$(mktemp) || die "mktemp failed"
+    if [ -f "$R/etc/hosts" ]; then cat "$R/etc/hosts" >"$_hat" || { rm -f "$_hat"; die "Could not read /etc/hosts"; }; fi
+    append_line "$_hat" "$1"
+    hosts_write "$_hat"
+}
+# hosts_write FILE: /etc/hosts gets the content of FILE (which is removed), its old content in a backup.
+hosts_write() {
+    undo_file "$R/etc/hosts"
+    undo_hosts_edits "$R/etc/hosts" "$1"
+    undo_write "$R/etc/hosts" "$1"
+    backup_file "$R/etc/hosts"
+    replace_with "$1" "$R/etc/hosts" || { rm -f "$1"; die "Could not write /etc/hosts"; }
+    rm -f "$1"
+}
+
 step_hostname() {
     title "Host name and /etc/hosts"
     ask_domain; ask_node_ip; save_conf
-    hostnamectl set-hostname "$NODE_DOMAIN" || die "hostnamectl failed"
+    undo_hostname "$NODE_DOMAIN"
+    hostname_set "$NODE_DOMAIN" || die "hostnamectl failed"
     _short=${NODE_DOMAIN%%.*}
     # Is there already a line of this address that names the domain (a comment ends the names)?
     if awk -v ip="$NODE_IP" -v d="$NODE_DOMAIN" '$1 == ip { for (i = 2; i <= NF; i++) { if ($i ~ /^#/) break; if ($i == d) f = 1 } } END { exit !f }' "$R/etc/hosts" 2>/dev/null; then
         note "/etc/hosts already has $NODE_IP $NODE_DOMAIN"
     else
-        backup_file "$R/etc/hosts"
-        append_line "$R/etc/hosts" "$NODE_IP $NODE_DOMAIN $_short"
+        hosts_append "$NODE_IP $NODE_DOMAIN $_short"
         ok "added to /etc/hosts: $NODE_IP $NODE_DOMAIN $_short"
     fi
     kv "hostname" "$(hostname)"
@@ -1460,7 +2120,7 @@ no_ssh_port_overlap() {
 
 # A failed deletion can be harmless when there was no rule to delete; read UFW's own list to distinguish it.
 remove_public_ufw_rule() {
-    q ufw delete allow "$NODE_PORT/tcp" && return 0
+    ufw_del "$NODE_PORT/tcp" && return 0
     _ufw_added=$(LC_ALL=C ufw show added 2>/dev/null) || return 1
     printf '%s\n' "$_ufw_added" | awk -v port="$NODE_PORT/tcp" '
         NF == 3 && $1 == "ufw" && $2 == "allow" && $3 == port { found=1 }
@@ -1469,7 +2129,7 @@ remove_public_ufw_rule() {
 
 sync_ufw_panel_rules() {
     for _ufw_ip in $PANEL_ALLOW_IP; do
-        q ufw allow from "$_ufw_ip" to any port "$NODE_PORT" proto tcp ||
+        ufw_add from "$_ufw_ip" to any port "$NODE_PORT" proto tcp ||
             die "UFW could not allow the panel on port $NODE_PORT"
     done
     remove_public_ufw_rule || die "UFW could not remove the unrestricted rule for port $NODE_PORT"
@@ -1483,7 +2143,7 @@ sync_ufw_panel_rules() {
         _ufw_old=${_ufw_old%/32}
         v_ipv4 "$_ufw_old" || continue
         case " $PANEL_ALLOW_IP " in *" $_ufw_old "*) continue ;; esac
-        q ufw delete allow from "$_ufw_old" to any port "$NODE_PORT" proto tcp ||
+        ufw_del from "$_ufw_old" to any port "$NODE_PORT" proto tcp ||
             die "UFW could not remove an old panel rule for port $NODE_PORT"
     done
 }
@@ -1499,17 +2159,29 @@ step_firewall() {
     # run before the firewall is switched on.
     _ssh_ports=$(ssh_ports) || die "Could not read open SSH sessions; UFW was not changed"
     no_ssh_port_overlap "$_ssh_ports"
+    # The state before any change: only "Status: inactive" shows that UFW was off (uninstall would switch it off again); an
+    # error of ufw status shows nothing, and UFW is then not changed at all.
+    _fws=$(ufw_state)
+    [ "$_fws" != unknown ] || die "Cannot read the state of UFW (ufw status): UFW was not changed"
     for _sp in $_ssh_ports; do
         [ "$_sp" = "$SSH_PORT" ] || warn "SSH also uses port $_sp (sshd or an open session), not only $SSH_PORT: keeping $_sp open as well"
-        q ufw allow "$_sp/tcp" || die "UFW could not allow SSH on port $_sp: the firewall is not switched on (see the journal $LOG_FILE)"
+        ufw_add "$_sp/tcp" || die "UFW could not allow SSH on port $_sp: the firewall is not switched on (see the journal $LOG_FILE)"
     done
-    q ufw allow 80/tcp && q ufw allow 443/tcp || die "UFW could not allow HTTP and HTTPS"
+    ufw_add 80/tcp && ufw_add 443/tcp || die "UFW could not allow HTTP and HTTPS"
     # The node API port only for the panel: the panel's rules first, then an older rule that opened it to everyone is removed.
     if [ "${DEFER_PANEL_UFW:-0}" != 1 ]; then sync_ufw_panel_rules; fi
     # Rules added to an active UFW take effect at once; enabling it again would reload every rule for nothing.
-    if LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active'; then
+    if [ "$_fws" = active ]; then
         note "UFW is already on: not enabled again"
     else
+        if [ "$UNDO_MODE" = record ] && ! undo_has ufwon ufw; then
+            # What UFW would keep closed once uninstall switches it off again: its rules and the listening ports now. Something
+            # added later (a rule, a listener) is not exposed by uninstall: UFW then stays on.
+            _fwx=$(umask 077; mktemp "$UNDO_DATA/u.XXXXXX") || die "Cannot record the rules of UFW (a full disk?); UFW was not changed"
+            ufw_exposure >"$_fwx" || { rm -f "$_fwx"; die "Cannot read the rules of UFW and the listening ports; UFW was not changed"; }
+            undo_put ufwrules "${_fwx##*/}"
+            undo_put ufwon ufw
+        fi
         q ufw --force enable || die "UFW could not be enabled (see the journal $LOG_FILE)"
     fi
     save_conf firewall
@@ -1686,8 +2358,11 @@ step_apiacl() {
     no_ssh_port_overlap "$_ssh_ports"
     api_acl_helper_script | write_file "$R$API_ACL_BIN" 755 || die "Could not install the node API ACL helper"
 
+    undo_acl_rules "$NODE_PORT" "$PANEL_ALLOW_IP"
+    undo_acl_conf "$NODE_PORT" "$PANEL_ALLOW_IP"
     "$R$API_ACL_BIN" update "$NODE_PORT" "$PANEL_ALLOW_IP" "$(confirmed_panel)" ||
         die "Could not apply and verify the candidate node API ACL; saved panel addresses and UFW were not changed"
+    undo_wrote "$R$API_ACL_CONF" "$(undo_sig "$R$API_ACL_CONF")"
     PANEL_ALLOW_IP=$(confirmed_panel)
     save_conf apiacl || die "ACL verified, but its installer configuration mirror could not be written; retry apiacl"
 
@@ -1708,6 +2383,39 @@ step_apiacl() {
         ufw status | grep "$NODE_PORT" | dimcat
     fi
     warn "If the external address of the panel changes it loses the node (users keep working): run this step again with the new PANEL_ALLOW_IP"
+}
+
+# undo_acl_rules PORT SOURCES: the rules the ACL helper is about to put at the top of DOCKER-USER, recorded as the installer's (in
+# the form iptables -S lists them). Before the first of them: a rule for the port that is there already is not the installer's,
+# and the helper would replace it, so the step stops instead.
+undo_acl_rules() {
+    [ "$UNDO_MODE" = record ] || return 0
+    # The port, for uninstall: whether something that stays publishes it decides whether the ACL may go.
+    undo_has port "$1" || undo_put port "$1"
+    if [ "$(undo_count rule)" = 0 ]; then
+        _uar=$(iptables -w 10 -S DOCKER-USER 2>/dev/null) || _uar=
+        if printf '%s\n' "$_uar" | grep -qF -- "--ctorigdstport $1 "; then
+            die "DOCKER-USER already has rules for port $1 that this installation did not add, and the ACL helper would replace them: nothing was changed. Remove them, or choose another NODE_PORT"
+        fi
+    fi
+    for _uai in $2 ''; do
+        if [ -n "$_uai" ]; then
+            _uaw=$(undo_join "-A DOCKER-USER -s $_uai -p tcp -m conntrack --ctorigdstport $1 --ctdir ORIGINAL -j RETURN")
+        else
+            _uaw=$(undo_join "-A DOCKER-USER -p tcp -m conntrack --ctorigdstport $1 --ctdir ORIGINAL -j DROP")
+        fi
+        undo_lines rule | grep -qxF -- "$_uaw" || undo_put rule "$_uaw"
+    done
+}
+
+# undo_acl_conf PORT SOURCES: the configuration the ACL helper writes (its update, with the sources in their order, each once)
+# is recorded as the installer's before the helper writes it. When the sources are the saved ones in another order, the helper
+# keeps the file: its content is recorded after it has run.
+undo_acl_conf() {
+    [ "$UNDO_MODE" = record ] || return 0
+    undo_file "$R$API_ACL_CONF"
+    _uac=$(printf '%s\n' "$2" | awk '{for (i=1; i<=NF; i++) if (!seen[$i]++) {printf "%s%s", sep, $i; sep=" "}}')
+    undo_wrote "$R$API_ACL_CONF" "$(printf 'ALLOW_SRC="%s"\nNODE_PORT=%s\n' "$_uac" "$1" | cksum | tr ' ' _)"
 }
 
 api_acl_service_unit() {
@@ -1865,6 +2573,27 @@ vendor_apt_release() {
 }
 
 vendor_apt_repo() {
+    # A source with a user and password in its address (a private mirror) is neither replaced nor copied (for uninstall or as a
+    # backup): the installer would keep a credential it must not hold. Checked before anything changes.
+    if grep -Eq '://[^/[:space:]]*@' "$R/etc/apt/sources.list.d/$1.list" 2>/dev/null; then
+        echo "/etc/apt/sources.list.d/$1.list holds an address with credentials (a private mirror): the installer does not replace or copy it. Nothing was changed: remove it or point it to the vendor's repository yourself" >&2
+        return 1
+    fi
+    # A credential can also be a part of the path (a token): only a source of the vendor's public repository (the form of its
+    # instructions, the one of an earlier run of the installer) is replaced, and copied for uninstall.
+    if [ -e "$R/etc/apt/sources.list.d/$1.list" ] || [ -L "$R/etc/apt/sources.list.d/$1.list" ]; then
+        case "$1" in
+            docker) _ak_re='https?://download\.docker\.com/linux/(ubuntu|debian)/? [a-z]+ stable' ;;
+            nginx) _ak_re='https?://nginx\.org/packages/(mainline/)?(ubuntu|debian)/? [a-z]+ nginx' ;;
+            *) return 1 ;;
+        esac
+        if [ ! -f "$R/etc/apt/sources.list.d/$1.list" ] ||
+            grep -Ev '^[[:space:]]*(#.*)?$' "$R/etc/apt/sources.list.d/$1.list" 2>/dev/null |
+                grep -Evxq "deb(-src)? (\[[A-Za-z0-9=/._, -]*\] )?${_ak_re}[[:space:]]*"; then
+            echo "/etc/apt/sources.list.d/$1.list is not a source of the vendor's public repository (a private mirror, whose address may hold a credential): the installer does not replace or copy it. Nothing was changed: remove it or point it to the vendor's repository yourself" >&2
+            return 1
+        fi
+    fi
     _cn=${2:-}
     [ -n "$_cn" ] || _cn=$(vendor_apt_release "$1") || return 1
     case "$1" in
@@ -1903,19 +2632,24 @@ docker_apt_repo() {
 
 step_docker() {
     title "Docker"
+    DOCKER_RESUME=1
     # An interrupted installation or upgrade of Docker itself leaves it stopped, which the checks below refuse: it is finished
     # first, once the node is safe for it (apt_ready). Without Docker the installation below repairs first anyway.
-    if command -v docker >/dev/null 2>&1 && ! docker_service_active; then apt_ready; fi
+    if command -v docker >/dev/null 2>&1 && ! docker_service_active; then undo_step docker; apt_ready; fi
     # Do not bring up a stopped daemon with an existing uninspected node on disk.
     node_port_guard
     if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
         ok "Docker is already installed: $(docker --version)"
+        undo_step docker
         systemctl enable docker.service || die "Could not enable Docker for boot"
     elif command -v docker >/dev/null 2>&1; then
         die "Docker is installed without the compose plugin: install docker-compose-plugin (or remove the old Docker package) and run the step again"
     else
         docker_apt_repo
+        undo_step docker
         apt_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+        # This installation installed Docker (not only took it on): only then may its uninstall hold it for a later one.
+        undo_has dockerpkg docker || undo_put dockerpkg docker
         systemctl enable --now docker || die "docker did not start"
     fi
     kv "Docker" "$(docker --version)"
@@ -1951,6 +2685,9 @@ self_signed() (
     [ -s "$_ss_k" ] && [ -s "$_ss_c" ] || exit 1
     chmod "$_ss_kmode" "$_ss_k" && chmod 644 "$_ss_c" || exit 1
     [ -z "$_ss_owner" ] || chown "$_ss_owner" "$_ss_k" "$_ss_c" || exit 1
+    # The pair is the installer's: uninstall removes it while it is unchanged (a delivered certificate is not the installer's).
+    _ss_as=; [ -z "$_ss_owner" ] || [ "${_ss_owner%%:*}" = root ] || _ss_as=${_ss_owner%%:*}
+    undo_write "$_ss_dir/$_ss_key" "$_ss_k" $_ss_as && undo_write "$_ss_dir/$_ss_crt" "$_ss_c" $_ss_as || exit 1
     # Unlinking a name follows no link.
     rm -f "$_ss_dir/$_ss_crt" && mv -fT "$_ss_k" "$_ss_dir/$_ss_key" || exit 1
     _ss_k=
@@ -1961,6 +2698,9 @@ self_signed() (
 # A temporary self-signed certificate keeps nginx able to start until the real one is delivered to CERT_DIR.
 ensure_cert() {
     if [ -s "$R$CERT_DIR/$CERT_FILE" ] && [ -s "$R$CERT_DIR/$KEY_FILE" ]; then return 0; fi
+    undo_pair_guard "$R$CERT_DIR" "$CERT_FILE" "$KEY_FILE"
+    # A directory that is not there yet is the installation's (recorded before it is made): a later certsync step finds it so.
+    undo_mkdirs "$R$CERT_DIR"
     ask_domain
     warn "There is no certificate in $CERT_DIR yet: creating a temporary self-signed one (it is replaced when the real one is delivered)"
     _ec_owner=; if id "$CERT_USER" >/dev/null 2>&1; then _ec_owner="$CERT_USER:"; fi
@@ -1970,12 +2710,28 @@ ensure_cert() {
     _ec_dev=$(stat -c %d "$R$CERT_DIR" 2>/dev/null)
     if [ -n "$_ec_owner" ] && [ "$(stat -c %u "$R$CERT_DIR" 2>/dev/null)" != "$RUN_UID" ] &&
        [ "$(stat -c %d "$STAGE_DIR" 2>/dev/null)" != "$_ec_dev" ] && [ "$(stat -c %d "$(dirname "$R$CERT_DIR")" 2>/dev/null)" != "$_ec_dev" ]; then
+        undo_file "$R$CERT_DIR/$KEY_FILE" "$CERT_USER"; undo_file "$R$CERT_DIR/$CERT_FILE" "$CERT_USER"
         self_signed_as_receiver "$R$CERT_DIR" "$KEY_FILE" "$CERT_FILE" 30 "/CN=$NODE_DOMAIN" ||
             die "Could not create the temporary certificate in $CERT_DIR (as $CERT_USER)"
+        # The receiver made the pair, so its content is known only now: a run killed just before this line leaves a pair
+        # that uninstall does not take for the installer's (it stays, and uninstall says so).
+        undo_wrote "$R$CERT_DIR/$KEY_FILE" "$(undo_sig "$R$CERT_DIR/$KEY_FILE" "$CERT_USER")"
+        undo_wrote "$R$CERT_DIR/$CERT_FILE" "$(undo_sig "$R$CERT_DIR/$CERT_FILE" "$CERT_USER")"
         return 0
     fi
     self_signed "$R$CERT_DIR" "$KEY_FILE" 640 "$CERT_FILE" 30 "/CN=$NODE_DOMAIN" "${_ec_owner:-root:}" ||
         die "Could not create the temporary certificate in $CERT_DIR"
+}
+# undo_pair_guard DIR CERT KEY: before a temporary pair is made in DIR because one of the two files is missing or empty: the
+# other one, when it is there and is not the installer's, belongs to somebody (a delivery that is under way, a pair of another
+# service), and the installer stops instead of replacing it.
+undo_pair_guard() {
+    [ "$UNDO_MODE" = record ] || return 0
+    for _upg in "$1/$2" "$1/$3"; do
+        if { [ -e "$_upg" ] || [ -L "$_upg" ]; } && ! undo_ours "$_upg"; then
+            die "${_upg#"$R"} is there but its pair is missing or empty, and it is not this installation's: the installer does not replace it with a temporary pair. Nothing more was changed: complete the pair or remove it"
+        fi
+    done
 }
 # self_signed_as_receiver DIR KEY CERT DAYS SUBJECT: the pair of self_signed (key mode 640, certificate 644, the certificate
 # renamed in last), made in DIR by the receiver itself (runuser): a link it put there leads nowhere it could not write anyway.
@@ -1987,9 +2743,16 @@ self_signed_as_receiver() {
 # there: .ssh and the file are made and changed by the receiver itself (runuser), so a link leads nowhere it could not write
 # anyway; root does nothing there by name. An unchanged file is not written again.
 certsync_keys() {
+    _ckt=$(mktemp) || die "mktemp failed"
+    cat >"$_ckt" || { rm -f "$_ckt"; die "Could not stage the authorized_keys of $CERT_USER"; }
+    if [ "$UNDO_MODE" = record ]; then
+        [ -e "$1/.ssh" ] || [ -L "$1/.ssh" ] || { undo_has dir "${1#"$R"}/.ssh" || undo_put dir "${1#"$R"}/.ssh"; }
+        undo_file "$1/.ssh/authorized_keys" "$CERT_USER" && undo_wrote "$1/.ssh/authorized_keys" "$(undo_sig "$_ckt")"
+    fi
     # shellcheck disable=SC2016
-    _ck=$(runuser -u "$CERT_USER" -- sh -c 'umask 077; cd "$1" || exit 1; t=$(mktemp .sw-keys.XXXXXX) || exit 1; if ! cat >"$t" || ! { [ -d .ssh ] || mkdir .ssh; } || ! chmod 700 .ssh; then rm -f "$t"; exit 1; fi; if [ -f .ssh/authorized_keys ] && cmp -s "$t" .ssh/authorized_keys; then rm -f "$t"; chmod 600 .ssh/authorized_keys && echo unchanged; else mv -f "$t" .ssh/authorized_keys && echo written; fi' sh "$1") ||
-        die "Could not write the authorized_keys of $CERT_USER"
+    _ck=$(runuser -u "$CERT_USER" -- sh -c 'umask 077; cd "$1" || exit 1; t=$(mktemp .sw-keys.XXXXXX) || exit 1; if ! cat >"$t" || ! { [ -d .ssh ] || mkdir .ssh; } || ! chmod 700 .ssh; then rm -f "$t"; exit 1; fi; if [ -f .ssh/authorized_keys ] && cmp -s "$t" .ssh/authorized_keys; then rm -f "$t"; chmod 600 .ssh/authorized_keys && echo unchanged; else mv -f "$t" .ssh/authorized_keys && echo written; fi' sh "$1" <"$_ckt") ||
+        { rm -f "$_ckt"; die "Could not write the authorized_keys of $CERT_USER"; }
+    rm -f "$_ckt"
     case $_ck in
         unchanged) note "unchanged: ${1#"$R"}/.ssh/authorized_keys" ;;
         written) ok "written: ${1#"$R"}/.ssh/authorized_keys" ;;
@@ -1997,17 +2760,42 @@ certsync_keys() {
     esac
 }
 # The receiving end of certificate delivery: a user who can only write into CERT_DIR, through rrsync, with a restricted key.
+# certs_all_ours: every file in CERT_DIR is one this installation wrote and nobody changed since (its temporary pair).
+certs_all_ours() {
+    for _cao in "$R$CERT_DIR"/* "$R$CERT_DIR"/.[!.]*; do
+        [ -e "$_cao" ] || [ -L "$_cao" ] || continue
+        [ -f "$_cao" ] && [ ! -L "$_cao" ] && undo_has after "${_cao#"$R"}" || return 1
+        undo_fate "${_cao#"$R"}"; [ "$UF" = back ] || return 1
+    done
+}
 step_certsync() {
     title "Certificate receiver (restricted rsync key)"
     ask_domain; ask_certsync_pubkey; save_conf
+    # Its parent belongs to root, so the directory itself cannot be swapped; a link there is refused.
+    [ ! -L "$R$CERT_DIR" ] || die "$CERT_DIR is a symbolic link: refused"
+    # A directory that was there with files in it, before this installation first set it up, is somebody's: it is not given to
+    # the receiver (whose next delivery could replace them); this is refused before any change (the rsync package, the account).
+    # A rerun finds the directory recorded and goes on; an installation of an earlier version keeps no record and is not refused.
+    if [ "$UNDO_MODE" = record ] && [ -d "$R$CERT_DIR" ] && ! undo_has dir "$CERT_DIR" && ! undo_has dirmeta "$CERT_DIR" &&
+        ! certs_all_ours; then
+        die "$CERT_DIR was there before this installation and holds files: the installer does not give it to $CERT_USER (a delivery could replace them). Nothing more was changed: move them away, or deliver into it yourself"
+    fi
     command -v rsync >/dev/null 2>&1 || apt_install rsync
     command -v rrsync >/dev/null 2>&1 || die "rrsync not found (expected /usr/bin/rrsync from the rsync package)"
 
-    id "$CERT_USER" >/dev/null 2>&1 || useradd -r -m -s /bin/bash "$CERT_USER" || die "useradd $CERT_USER failed"
+    if id "$CERT_USER" >/dev/null 2>&1; then
+        # A receiver this installation did not create is somebody's: its keys are not replaced.
+        [ "$UNDO_MODE" != record ] || undo_has user "$CERT_USER" ||
+            die "The account $CERT_USER was there before this installation: the installer does not take it over (its keys would be replaced). Nothing more was changed"
+        undo_user_created "$CERT_USER"
+    else
+        undo_has user "$CERT_USER" || undo_put user "$CERT_USER"
+        undo_mkdirs "$R/home/$CERT_USER"
+        useradd -r -m -c "$(undo_account_mark)" -s /bin/bash "$CERT_USER" || die "useradd $CERT_USER failed"
+        undo_user_created "$CERT_USER"
+    fi
     _home=$(getent passwd "$CERT_USER" | cut -d: -f6)
     [ -n "$_home" ] || die "Cannot find the home directory of $CERT_USER"
-    # Its parent belongs to root, so the directory itself cannot be swapped; a link there is refused.
-    [ ! -L "$R$CERT_DIR" ] || die "$CERT_DIR is a symbolic link: refused"
     make_dir 755 "$CERT_USER:" "$R$CERT_DIR"
     command -v runuser >/dev/null 2>&1 || die "runuser not found (expected /usr/sbin/runuser from util-linux)"
     printf 'command="rrsync %s/",restrict %s\n' "$CERT_DIR" "$CERTSYNC_PUBKEY" | certsync_keys "$_home"
@@ -2021,12 +2809,15 @@ step_certsync() {
 step_nginx() {
     title "nginx (nginx.org): SelfSNI site and default site"
     ask_domain; save_conf
+    undo_service_pre nginx.service "$R/etc/nginx/conf.d/default.conf"
 
     _nginx_release=$(vendor_apt_release nginx 2>&1) || die "$_nginx_release"
     run_cmd "Preparing the nginx.org repository and pinned keyring" vendor_apt_repo nginx "$_nginx_release" ||
         die "Could not prepare the nginx.org repository with an expected signing key (journal: $LOG_FILE)"
     printf 'Package: *\nPin: origin nginx.org\nPin-Priority: 900\n\n' | write_file "$R/etc/apt/preferences.d/99nginx"
+    undo_step nginx
     apt_install nginx
+    undo_web_base nginx
     kv "nginx" "$(nginx -v 2>&1)"
 
     # What nginx reads: a change reloads it, an unchanged running nginx is left alone (the certificates only change together
@@ -2038,9 +2829,12 @@ step_nginx() {
     ensure_cert
 
     if [ ! -s "$R/etc/nginx/ssl-default/default.key" ] || [ ! -s "$R/etc/nginx/ssl-default/default.crt" ]; then
+        undo_pair_guard "$R/etc/nginx/ssl-default" default.crt default.key
+        undo_mkdirs "$R/etc/nginx/ssl-default"
         self_signed "$R/etc/nginx/ssl-default" default.key 600 default.crt 3650 "/CN=localhost" "" \
             -addext "subjectAltName=DNS:localhost" || die "Could not create the certificate of the default site"
     fi
+    undo_foreign_guard nginx.service "$R/etc/nginx/conf.d/default.conf"
     with_config_backup nginx_write_config "$R/etc/nginx/conf.d/default.conf" \
         "$R/etc/nginx/conf.d/selfsni.conf" "$R/etc/nginx/conf.d/default-decoy.conf" ||
         die "nginx configuration was not applied"
@@ -2117,6 +2911,7 @@ EOF
 }
 
 nginx_enable_services() {
+    undo_mkdirs "$R$SITE_ROOT"
     mkdir -p "$R$SITE_ROOT"
     if [ ! -f "$R$SITE_ROOT/index.html" ]; then
         echo '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Welcome</title></head><body><h1>Welcome</h1></body></html>' \
@@ -2160,6 +2955,72 @@ EOF
     if [ -S "$R$NGINX_SOCK" ]; then ok "SelfSNI socket exists: $NGINX_SOCK"; else warn "The socket $NGINX_SOCK did not appear"; fi
 }
 
+# undo_foreign_guard UNIT FILE: the service ran or started at boot before this installation, and FILE (what it serves) is not
+# the installer's: it belongs to somebody, and the installer stops before it replaces it.
+undo_foreign_guard() {
+    [ "$UNDO_MODE" = record ] || return 0
+    # shellcheck disable=SC2046
+    set -- "$1" "$2" $(undo_unit_pre "$1")
+    [ "${4:-}" = loaded ] && { [ "${5:-}" = enabled ] || [ "${6:-}" = active ]; } || return 0
+    if [ -e "$2" ] && ! undo_ours "$2"; then
+        die "${1%.service} was in use before this installation and ${2#"$R"} is not this installation's: the installer does not replace it. Nothing more was changed"
+    fi
+}
+
+# undo_unit_pre UNIT: the record of UNIT before the installation changed it: the one its step took right before its first change
+# (svc), else the one of the start of the record (a service installed in between by somebody else is theirs).
+undo_unit_pre() {
+    _uup=$(undo_first svc "$1"); [ -n "$_uup" ] || _uup=$(undo_first unit "$1")
+    printf '%s\n' "$_uup"
+}
+# undo_service_pre UNIT FILE: before the first change of its step (its apt source, its package, its configuration), the state
+# of UNIT now; then undo_foreign_guard for FILE, the live configuration, before anything is written.
+undo_service_pre() {
+    [ "$UNDO_MODE" = record ] || return 0
+    if ! undo_has step "${1%.service}" && ! undo_has svc "$1"; then
+        # shellcheck disable=SC2046
+        undo_put svc "$1" $(undo_unit_now "$1")
+    fi
+    undo_foreign_guard "$1" "$2"
+}
+# undo_web_list NAME: the files and links in /etc/NAME, a line each: the path and its checksum (or L:target), sorted. Fails when
+# they cannot be listed (that shows nothing about them).
+undo_web_list() {
+    [ -d "$R/etc/$1" ] || return 0
+    _uwll=$(find "$R/etc/$1" \( -type f -o -type l \) -print) || return 1
+    printf '%s\n' "$_uwll" | LC_ALL=C sort | while IFS= read -r _uwl; do
+        [ -n "$_uwl" ] || continue
+        if [ -L "$_uwl" ]; then printf '%s L:%s\n' "${_uwl#"$R"}" "$(readlink "$_uwl")"
+        else printf '%s %s\n' "${_uwl#"$R"}" "$(cksum <"$_uwl" | tr ' ' _)"; fi
+    done
+}
+# undo_web_base NAME: once, right after the installation brought the package of NAME (nginx or haproxy), or found it there, and
+# before it writes its own files: what /etc/NAME holds then, so that uninstall tells configuration added later by somebody else
+# apart. Also when the package was there before: a restore that would stop or disable it (it was stopped or not starting at
+# boot before) must not stop what serves somebody else's configuration either (undo_web_serving).
+undo_web_base() {
+    [ "$UNDO_MODE" = record ] || return 0
+    undo_has webbase "$1" && return 0
+    _uwbf=$(umask 077; mktemp "$UNDO_DATA/w.XXXXXX") || die "Cannot record the files of $1 (a full disk?); nothing more was changed"
+    undo_web_list "$1" >"$_uwbf" || { rm -f "$_uwbf"; die "Cannot record the files of $1; nothing more was changed"; }
+    undo_put webbase "$1" "${_uwbf##*/}"
+}
+# undo_web_foreign NAME: what in /etc/NAME is not the installer's and was not there when it brought the package (the paths, each
+# after a space; nothing when there is none), or "unknown: WHY" when that cannot be told apart.
+undo_web_foreign() {
+    _uwfb=$(undo_first webbase "$1" | awk '{ print $2 }')
+    if [ -z "$_uwfb" ] || [ ! -f "$UNDO_DATA/$_uwfb" ]; then
+        echo "unknown: what /etc/$1 held when the installation brought $1 is not recorded"; return 0
+    fi
+    for _uwfa in $(undo_lines after | awk -v d="/etc/$1/" 'index($1, d) == 1 { print $1 }' | LC_ALL=C sort -u); do
+        undo_fate "$_uwfa"
+        case $UF in keep|bad) echo "unknown: $_uwfa, which the installation wrote, was changed by something else"; return 0 ;; esac
+    done
+    _uwfl=$(undo_web_list "$1") || { echo "unknown: the files in /etc/$1 cannot be listed"; return 0; }
+    printf '%s\n' "$_uwfl" | grep . | grep -vxF -f "$UNDO_DATA/$_uwfb" | while read -r _uwfp _uwfs; do
+        undo_has after "$_uwfp" || printf ' %s' "$_uwfp"
+    done
+}
 haproxy_source() {
     case "$HAPROXY_SOURCE" in
         auto) if [ "${ID:-}" = ubuntu ]; then echo ppa; else echo distro; fi ;;
@@ -2170,22 +3031,29 @@ haproxy_source() {
 step_haproxy() {
     title "HAProxy"
     ask_domain; ask_node_ip; save_conf
+    undo_service_pre haproxy.service "$R/etc/haproxy/haproxy.cfg"
 
     _hsrc=$(haproxy_source)
     if [ "$_hsrc" = ppa ]; then
         [ "${ID:-}" = ubuntu ] || die "The HAProxy PPA is for Ubuntu: use HAPROXY_SOURCE=distro on ${ID:-this system}"
         if ! haproxy -v 2>/dev/null | grep -qF "version $HAPROXY_VERSION."; then
             command -v add-apt-repository >/dev/null 2>&1 || apt_install software-properties-common
+            undo_watch_begin ppa '*vbernat*haproxy*' "$R/etc/apt/sources.list.d" "$R/etc/apt/trusted.gpg.d" "$R/etc/apt/keyrings"
             apt_step "Adding the HAProxy $HAPROXY_VERSION repository (PPA vbernat)" apt_run add-apt-repository -y "ppa:vbernat/haproxy-$HAPROXY_VERSION" || die "add-apt-repository failed"
+            undo_watch_end ppa
             apt_step "Updating the package lists" apt_get update || die "apt-get update failed"
+            undo_step haproxy
             apt_install "haproxy=$HAPROXY_VERSION.*"
         fi
     else
-        command -v haproxy >/dev/null 2>&1 || apt_install haproxy
+        command -v haproxy >/dev/null 2>&1 || { undo_step haproxy; apt_install haproxy; }
     fi
     kv "HAProxy" "$(haproxy -v | head -n1)"
+    undo_web_base haproxy
 
     _hap_sig=$(files_sig "$R/etc/haproxy/haproxy.cfg")
+    undo_foreign_guard haproxy.service "$R/etc/haproxy/haproxy.cfg"
+    undo_step haproxy
     config_begin haproxy || die "Cannot write $PENDING_DIR"
     with_config_backup haproxy_write_config "$R/etc/haproxy/haproxy.cfg" || die "HAProxy configuration was not applied"
     q systemctl enable haproxy
@@ -2561,7 +3429,8 @@ node_port_guard() {
             die "The node API ACL port does not match the saved port; nothing was changed"
     fi
     if command -v docker >/dev/null 2>&1; then
-        docker_service_active || die "docker.service is not active; the Docker socket was not used"
+        if ! docker_service_active && [ "${DOCKER_RESUME:-0}" = 1 ] && docker_held_owed; then docker_held_resume; fi
+        docker_service_active || die "docker.service is not active; the Docker socket was not used (the installer does not start a Docker it did not just repair or that an uninstall of this installer stopped (the steps docker and full start that one): once what it would start is known to be safe, systemctl enable --now docker, then run again)"
         node_lifecycle probe "$_saved_node_port" "$NODE_PORT" || die "Could not verify existing node ownership or topology; nothing was changed"
     elif node_state_on_disk; then
         die "Docker is unavailable; cannot verify the existing node configuration"
@@ -2654,6 +3523,71 @@ docker_after_hold() {
     docker_service_active || die "Docker is not active after its start (journalctl -u docker.service)"
     rm -f "$DOCKER_START_MARK"
 }
+# undo_held_units: for the receipt, a line "held UNIT" for each unit of Docker that this uninstall leaves stopped and disabled
+# because the installation brought it (its package was not there before, or an earlier uninstall had held it so): a later
+# installation may start it again (docker_held_resume). A Docker that was there before stays as it was, and is not named.
+undo_held_units() {
+    undo_has step docker || return 0
+    # Only a Docker this installation installed (or one an earlier uninstall held, which its record took over).
+    undo_has dockerpkg docker || undo_has held docker.service || return 0
+    for _uhu in docker.socket docker.service containerd.service; do
+        # shellcheck disable=SC2046
+        set -- $(undo_first unit "$_uhu")
+        [ "${2:-}" != loaded ] || undo_has held "$_uhu" || continue
+        # Only what this uninstall itself stopped or disabled (undo_held_note), not a Docker found so.
+        [ -f "$UNDO_DIR/held-$_uhu" ] || continue
+        # shellcheck disable=SC2046
+        set -- $(undo_unit_now "$_uhu")
+        [ "$1" = loaded ] && [ "$2" = disabled ] && [ "$3" != active ] || continue
+        printf '\nheld %s' "$_uhu"
+    done
+}
+# undo_held_note UNIT: --apply stopped or disabled UNIT of Docker (kept until the record goes, through partial runs).
+undo_held_note() {
+    [ "$UNDO_RUN" = apply ] || return 0
+    case $1 in docker.socket|docker.service|containerd.service) undo_put_note "$UNDO_DIR/held-$1" stopped || : ;; esac
+}
+# docker_held_owed: Docker is stopped and disabled as the uninstall of an earlier installation left it (the receipt, or the
+# record that took it over from the receipt), and no run has started it since. Not a Docker that was enabled or started since.
+docker_held_owed() {
+    command -v docker >/dev/null 2>&1 && ! docker_service_active || return 1
+    [ "$(systemctl is-enabled docker.service 2>/dev/null | head -n 1)" = disabled ] || return 1
+    if [ -e "$UNDO_META" ]; then
+        undo_has held docker.service && ! undo_has heldstarted docker.service
+    else
+        [ -f "$UNDO_RECEIPT" ] && [ ! -L "$UNDO_RECEIPT" ] && grep -qx 'held docker.service' "$UNDO_RECEIPT"
+    fi
+}
+# docker_held_resume: the steps docker and full start such a Docker again, once what it would start by itself is known to be
+# safe, as after a repair (docker_disk_safe), and no container of somebody else would start with it (a restart policy).
+docker_held_resume() {
+    docker_disk_safe ||
+        die "docker.service is not active (the uninstall of the earlier installation stopped it), and it is not started: $DOCKER_DISK_WHY. Once what it would start is known to be safe, systemctl enable --now docker, then run again"
+    docker_disk_others ||
+        die "docker.service is not active (the uninstall of the earlier installation stopped it), and it is not started: $DOCKER_DISK_WHY. Once that is resolved, systemctl enable --now docker, then run again"
+    _dhu=docker.service
+    for _dhv in docker.socket containerd.service; do undo_has held "$_dhv" && _dhu="$_dhv $_dhu"; done
+    # The responsibility first: a run killed after the start leaves a Docker that the uninstall of this installation holds again.
+    undo_step docker
+    # shellcheck disable=SC2086
+    systemctl enable $_dhu || die "Could not enable Docker for boot"
+    run_cmd "Starting Docker again (the uninstall of the earlier installation stopped it; nothing would start with it by itself)" \
+        systemctl start docker.service || die "Docker did not start (journalctl -u docker.service)"
+    docker_service_active || die "Docker is not active after its start (journalctl -u docker.service)"
+    undo_put heldstarted docker.service
+}
+# docker_disk_others: no container in the store of a stopped Docker but the node would start by itself (a restart policy other
+# than no). Run after docker_disk_safe, which reads the store and the node. DOCKER_DISK_WHY says why not.
+docker_disk_others() {
+    DOCKER_DISK_WHY=
+    for _dd in "$R/var/lib/docker/containers"/*; do
+        [ -d "$_dd" ] || continue
+        ! grep -qF '"Name":"/remnanode"' "$_dd/config.v2.json" || continue
+        grep -qE '"RestartPolicy":\{"Name":"(no)?"' "$_dd/hostconfig.json" || {
+            DOCKER_DISK_WHY="a container that is not the installer's (${_dd##*/}) has a restart policy: Docker would start it by itself"; return 1; }
+    done
+    return 0
+}
 # docker_disk_safe: what a stopped Docker starts by itself is known without its socket: no container named remnanode in its
 # store has a restart policy other than no (Docker would start it before any ACL), and a node of this installer on disk has its
 # guard (the units, verified by node_host_paths), which starts it only behind its ACL. DOCKER_DISK_WHY says why not.
@@ -2735,7 +3669,21 @@ node_image_ready() {
 
 # The compose file of the replacement, in the installer state until it is published.
 node_write_candidate() {
-    state_put "$NODE_CANDIDATE" <<EOF
+    if [ -z "$UNDO_ID" ]; then
+        state_put "$NODE_CANDIDATE" <<EOF
+$(node_candidate_text)
+EOF
+    else
+        # The container of an installation that is recorded carries its ID: uninstall removes only a container that has it.
+        state_put "$NODE_CANDIDATE" <<EOF
+$(node_candidate_text)
+    labels:
+      com.swellwright.installation: "$UNDO_ID"
+EOF
+    fi
+}
+node_candidate_text() {
+    cat <<EOF
 services:
   $NODE_CONTAINER:
     container_name: $NODE_CONTAINER
@@ -2954,9 +3902,11 @@ node_apply() {
         _na_cid=
     fi
     if [ -z "$_na_cid" ]; then
+        undo_node_create
         run_cmd "Creating the node container (stopped)" node_compose create --pull never --no-build "$NODE_CONTAINER" ||
             die "docker compose create failed"
         _na_cid=$(node_cid) && [ -n "$_na_cid" ] || die "The new node container cannot be found"
+        undo_node_created "$_na_cid"
         [ "$(node_ids "$_na_cid")" = "$_na_want" ] ||
             die "The new node container does not have the image and configuration it was created for"
     fi
@@ -3026,8 +3976,9 @@ node_restore() {
     # The compose file of the previous node is the compose file again.
     if [ "$_nr" = ok ]; then write_file_inner "$R$NODE_DIR/docker-compose.yml" 600 secret <"$NODE_PREV_YML" >/dev/null || _nr=fail; fi
     if [ "$_nr" = ok ] && [ -z "$_nr_cid" ]; then
-        if node_previous_image "$_nr_img" && q node_compose create --pull never --no-build "$NODE_CONTAINER"; then
+        if node_previous_image "$_nr_img" && undo_node_create && q node_compose create --pull never --no-build "$NODE_CONTAINER"; then
             _nr_cid=$(node_cid) || _nr_cid=
+            [ -z "$_nr_cid" ] || undo_node_created "$_nr_cid"
             if [ -z "$_nr_cid" ] || [ "$(node_ids "$_nr_cid")" != "$_nr_img $_nr_hash" ]; then
                 warn "The container created for the previous node does not have its recorded image and configuration: it is removed, not started"
                 [ -z "$_nr_cid" ] || q node_docker container rm "$_nr_cid" || :
@@ -3070,6 +4021,25 @@ node_previous_image() {
     warn "$_npi_ref names another image now: it names the image of the previous node again"
     q node_docker tag "$1" "$_npi_ref" && [ "$(node_docker image inspect -f '{{.Id}}' "$_npi_ref" 2>/dev/null)" = "$1" ]
 }
+
+# undo_node_create: before Compose creates the node container (and its network when that is not there): that they may appear.
+# undo_node_created CID: what was created. A container or a network the record does not name is never removed by uninstall.
+undo_node_create() {
+    [ "$UNDO_MODE" = record ] || return 0
+    undo_has create "$NODE_CONTAINER" || undo_put create "$NODE_CONTAINER"
+    if [ -z "$(node_docker network ls --filter "name=^${NODE_CONTAINER}_default\$" --format '{{.Name}}' 2>/dev/null)" ]; then
+        undo_has netcreate "${NODE_CONTAINER}_default" || undo_put netcreate "${NODE_CONTAINER}_default"
+    fi
+}
+undo_node_created() {
+    [ "$UNDO_MODE" = record ] || return 0
+    undo_has container "$1" || undo_put container "$1"
+    undo_has netcreate "${NODE_CONTAINER}_default" || return 0
+    _unc=$(node_docker network inspect -f '{{.Id}}' "${NODE_CONTAINER}_default" 2>/dev/null) || return 0
+    valid_docker_id "$_unc" || return 0
+    undo_has network "$_unc" || undo_put network "$_unc"
+}
+valid_docker_id() { [ "${#1}" -eq 64 ] && case $1 in *[!0-9a-f]*) false ;; *) true ;; esac; }
 
 node_service_unit() {
     cat <<'EOF'
@@ -3126,6 +4096,7 @@ step_node() {
     node_lifecycle backend || die "The Docker firewall backend is not supported"
     save_conf node
 
+    undo_mkdirs "$R$NODE_DIR"
     (umask 077; mkdir -p "$R$NODE_DIR") || die "Could not create the private node directory"
     secure_secret_backups "$R$NODE_DIR/docker-compose.yml"
     # The replacement runs as a background job so that a signal to this process (TERM, or INT and HUP from the terminal) is
@@ -3750,20 +4721,31 @@ step_ssh() {
         ask NEW_USER_PUBKEY "Public SSH key of the administrator"
         ask NEW_USER_PUBKEY2 "Backup public SSH key" "" optional
 
+        _user_new=0
         if id "$NEW_USER" >/dev/null 2>&1; then
             _user_record=$(getent passwd "$NEW_USER") || die "Cannot inspect the existing account $NEW_USER"
             _user_reason=$(ordinary_uid_reason "$(printf '%s\n' "$_user_record" | cut -d: -f3)")
             [ -z "$_user_reason" ] || die "Refusing to modify $NEW_USER: $_user_reason"
+            # An account this installation created in an earlier run is still its own.
+            if undo_has user "$NEW_USER"; then _user_new=1; undo_user_created "$NEW_USER"; fi
         else
             # sudo asks for a password: an account without one would be an administrator who cannot administer.
             if [ -z "${NEW_USER_PASSWORD:-}" ] && [ "$NONINTERACTIVE" = 1 ]; then
                 die "NEW_USER_PASSWORD is required without a terminal when the account is created (sudo needs a password): give it, or NEW_USER_PASSWORD_FILE"
             fi
             command -v sudo >/dev/null 2>&1 || apt_install sudo
-            adduser --disabled-password --gecos "" "$NEW_USER" || die "adduser failed"
+            undo_has user "$NEW_USER" || undo_put user "$NEW_USER"
+            undo_mkdirs "$R/home/$NEW_USER"
+            adduser --disabled-password --gecos "$(undo_account_mark)" "$NEW_USER" || die "adduser failed"
+            undo_user_created "$NEW_USER"
+            _user_new=1
         fi
         if ! has_password "$NEW_USER"; then
-            if [ -n "${NEW_USER_PASSWORD:-}" ]; then
+            if [ "$_user_new" = 0 ]; then
+                # The password of an account the installer did not create is not the installer's to set (uninstall could
+                # not take it back).
+                warn "$NEW_USER has no password, and the installer does not set one for an account it did not create: sudo needs it, so set it yourself (passwd $NEW_USER)"
+            elif [ -n "${NEW_USER_PASSWORD:-}" ]; then
                 # The password goes in through the standard input of chpasswd: never in an argument, never in the journal.
                 printf '%s:%s\n' "$NEW_USER" "$NEW_USER_PASSWORD" | chpasswd || die "chpasswd failed"
                 ok "password of $NEW_USER set (sudo needs it)"
@@ -3772,15 +4754,14 @@ step_ssh() {
                 passwd "$NEW_USER" <&3 >&4 2>&1 || die "passwd failed"
             fi
         fi
+        if [ "$_user_new" = 0 ] && ! printf ' %s ' "$(id -Gn "$NEW_USER" 2>/dev/null)" | grep -q ' sudo '; then
+            undo_has group "$NEW_USER" || undo_put group "$NEW_USER" sudo
+        fi
         usermod -aG sudo "$NEW_USER" || die "usermod failed"
         _home=$(getent passwd "$NEW_USER" | cut -d: -f6)
         [ -n "$_home" ] || die "Cannot find the home directory of $NEW_USER"
         make_dir 700 "$NEW_USER:" "$_home/.ssh"
-        touch "$_home/.ssh/authorized_keys"
-        grep -qxF "$NEW_USER_PUBKEY" "$_home/.ssh/authorized_keys" || append_line "$_home/.ssh/authorized_keys" "$NEW_USER_PUBKEY"
-        if [ -n "${NEW_USER_PUBKEY2:-}" ]; then
-            grep -qxF "$NEW_USER_PUBKEY2" "$_home/.ssh/authorized_keys" || append_line "$_home/.ssh/authorized_keys" "$NEW_USER_PUBKEY2"
-        fi
+        ssh_user_keys "$_home/.ssh/authorized_keys"
         chown "$NEW_USER:" "$_home/.ssh/authorized_keys"
         chmod 600 "$_home/.ssh/authorized_keys"
         ok "keys of $NEW_USER written ($(grep -c . "$_home/.ssh/authorized_keys") in authorized_keys)"
@@ -3808,6 +4789,25 @@ step_ssh() {
     [ "$_close_root$_close_pw" = 00 ] || ssh_close "$_close_root" "$_close_pw"
 }
 
+# ssh_user_keys FILE: the key file of NEW_USER gets NEW_USER_PUBKEY (and NEW_USER_PUBKEY2) when it lacks them. The file is in a
+# directory of the account, which could have put a link there: it is read and replaced by the account itself (runuser).
+ssh_user_keys() {
+    _suk=$(mktemp) || die "mktemp failed"
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        runuser -u "$NEW_USER" -- cat "$1" >"$_suk" || { rm -f "$_suk"; die "Cannot read the authorized_keys of $NEW_USER"; }
+    fi
+    _suk0=$(cksum <"$_suk")
+    grep -qxF "$NEW_USER_PUBKEY" "$_suk" || append_line "$_suk" "$NEW_USER_PUBKEY"
+    if [ -n "${NEW_USER_PUBKEY2:-}" ]; then grep -qxF "$NEW_USER_PUBKEY2" "$_suk" || append_line "$_suk" "$NEW_USER_PUBKEY2"; fi
+    if [ ! -f "$1" ] || [ "$(cksum <"$_suk")" != "$_suk0" ]; then
+        undo_file "$1" "$NEW_USER"; undo_wrote "$1" "$(undo_sig "$_suk")"
+        # shellcheck disable=SC2016
+        runuser -u "$NEW_USER" -- sh -c 'umask 077; t=$(mktemp "$1.sw-new.XXXXXX") || exit 1; if cat >"$t" && mv -f "$t" "$1"; then exit 0; fi; rm -f "$t"; exit 1' sh "$1" <"$_suk" ||
+            { rm -f "$_suk"; die "Could not write the authorized_keys of $NEW_USER"; }
+    fi
+    rm -f "$_suk"
+}
+
 # ssh_close ROOT PASSWORD (1 or 0 each): closes root login and/or password login as one change that undoes itself unless it is
 # shown to work. First the evidence, before anything is written: the administrator named by NEW_USER counts (the rules above),
 # for a login from where the open SSH sessions come from, and the key NEW_USER_PUBKEY, which the operator holds, gives it a
@@ -3828,6 +4828,12 @@ ssh_close() {
 
     command -v systemctl >/dev/null 2>&1 || die "Refusing to close $_cl_what: systemctl is missing, so no automatic rollback can be armed. Nothing was changed"
     command -v flock >/dev/null 2>&1 || die "Refusing to close $_cl_what: flock is missing, so the change and its rollback cannot be kept apart. Nothing was changed"
+    ssh_rollback_ready
+    ssh_close_change "$1" "$2"
+}
+# ssh_rollback_ready: the lock of an SSH change is held (descriptor 8) and no rollback of an earlier change is pending or
+# unfinished; what an earlier change left complete is cleaned up. Stops the run otherwise (nothing changed).
+ssh_rollback_ready() {
     exec 8>>"$R$SSH_RB_LOCK" || die "Cannot open $SSH_RB_LOCK. Nothing was changed"
     flock -n 8 || die "Another SSH change or its rollback is in progress. Nothing was changed"
     # A receipt is written only after the restored service is checked and the units are removed.
@@ -3862,6 +4868,9 @@ ssh_close() {
         fi
     fi
     q systemctl reset-failed "$SSH_RB_UNIT.service" "$SSH_RB_UNIT.timer"
+}
+# ssh_close_change ROOT PASSWORD: the change of ssh_close, with the lock held (ssh_rollback_ready).
+ssh_close_change() {
     ssh_rollback_prepare || die "Could not save the SSH configuration for the rollback. Nothing was changed"
     if ! ssh_rollback_arm || ! ssh_rb_record pending; then
         ssh_rollback_cleanup || warn "Could not remove the unused rollback plan; inspect $SSH_RB_DIR from the console"
@@ -3873,7 +4882,13 @@ ssh_close() {
     if [ "$1" = 1 ]; then
         if [ -f "$R/etc/ssh/sshd_config" ]; then
             backup_file "$R/etc/ssh/sshd_config"
-            sed -i 's/^#*PermitRootLogin.*/PermitRootLogin no/' "$R/etc/ssh/sshd_config"
+            _cl_main=$(mktemp) || ssh_rollback_now norestart "mktemp failed; the change was reverted"
+            if sed 's/^#*PermitRootLogin.*/PermitRootLogin no/' "$R/etc/ssh/sshd_config" >"$_cl_main" &&
+               ! cmp -s "$_cl_main" "$R/etc/ssh/sshd_config"; then
+                undo_write "$R/etc/ssh/sshd_config" "$_cl_main"
+                replace_with "$_cl_main" "$R/etc/ssh/sshd_config" || { rm -f "$_cl_main"; ssh_rollback_now norestart "Could not write /etc/ssh/sshd_config; the change was reverted"; }
+            fi
+            rm -f "$_cl_main"
         fi
         # A drop-in of sshd_config.d is read first and wins over the main file.
         echo "PermitRootLogin no" | write_file "$R/etc/ssh/sshd_config.d/00-sw-hardening.conf"
@@ -4008,6 +5023,8 @@ EOF
                 printf "rm -f '%s' || ok=0\n" "$R$_rb_f"
             fi
         done
+        # The UFW rules for SSH that an uninstall removes come back with the SSH configuration (fixed words, see undo_access).
+        [ -z "${SSH_RB_EXTRA:-}" ] || printf '%s\n' "$SSH_RB_EXTRA"
         cat <<'EOF'
 [ "$ok" = 1 ] || restore_failed "could not restore configuration files"
 sshd -t || restore_failed "sshd rejected the restored configuration"
@@ -4105,11 +5122,15 @@ ssh_rollback_now() {
     if [ -f "$R$SSH_RB_DIR/done" ]; then
         ssh_rollback_cleanup_restored ||
             die "$2; rollback completion could not be verified; the remaining snapshot was retained"
+        # shellcheck disable=SC2086
+        undo_mark_undone $SSH_RB_FILES
         die "$2 (the automatic rollback had already put the old configuration back)"
     fi
     if sh "$R$SSH_RB_DIR/rollback.sh" "$1" claimed >>"$LOG_FILE" 2>&1; then
         ssh_rollback_cleanup_restored ||
             die "$2; rollback completion or cleanup could not be verified; check the remaining state from the console"
+        # shellcheck disable=SC2086
+        undo_mark_undone $SSH_RB_FILES
         die "$2"
     fi
     die "$2; but the rollback did not complete: the saved files stay in $SSH_RB_DIR; check SSH from the console (journal: $LOG_FILE)"
@@ -4224,7 +5245,8 @@ step_rename() {
         "$R/etc/nginx/conf.d/selfsni.conf" "$R/etc/haproxy/haproxy.cfg" ||
         die "The rename configuration was not applied"
 
-    hostnamectl set-hostname "$_new" || die "hostnamectl failed"
+    undo_hostname "$_new"
+    hostname_set "$_new" || die "hostnamectl failed"
     _short=${_new%%.*}; _fshort=${_from%%.*}
     if awk -v of="$_from" '{ for (i = 2; i <= NF; i++) if ($i == of) f = 1 } END { exit !f }' "$R/etc/hosts" 2>/dev/null; then
         _tmp=$(mktemp) || die "mktemp failed"
@@ -4234,15 +5256,13 @@ step_rename() {
               print }' "$R/etc/hosts" >"$_tmp" || die "awk failed"
         if cmp -s "$_tmp" "$R/etc/hosts"; then
             note "/etc/hosts already has $_new"
+            rm -f "$_tmp"
         else
-            backup_file "$R/etc/hosts"
-            replace_with "$_tmp" "$R/etc/hosts" || { rm -f "$_tmp"; die "Could not write /etc/hosts"; }
+            hosts_write "$_tmp"
             ok "/etc/hosts: $_from -> $_new"
         fi
-        rm -f "$_tmp"
     elif [ -n "${NODE_IP:-}" ]; then
-        backup_file "$R/etc/hosts"
-        append_line "$R/etc/hosts" "$NODE_IP $_new $_short"
+        hosts_append "$NODE_IP $_new $_short"
         ok "added to /etc/hosts: $NODE_IP $_new $_short"
     fi
 
@@ -4381,6 +5401,7 @@ step_full() {
     _full_dpkg=0
     # Also a Docker start that a repair still owes (a run killed between the repair and that start, docker_after_hold).
     if dpkg_unfinished || [ -e "$DOCKER_START_MARK" ]; then _full_dpkg=1; note "An interrupted package installation is finished first (dpkg --configure -a, then the start of Docker it needs), after the confirmation"
+    elif docker_held_owed; then _full_dpkg=1; note "Docker was stopped by the uninstall of the earlier installation: it is started again after the confirmation, once what it would start is known to be safe"
     else node_port_guard; fi
     ask_secret
     _full_panel=$(confirmed_panel)
@@ -4395,7 +5416,7 @@ step_full() {
     step_preflight || warn "The preflight checks found problems (see above)"
     _n=0; for _ph in $_phases; do _n=$((_n + 1)); done
     confirm "Start the installation ($_n steps)?" y || { warn "Cancelled"; return 0; }
-    if [ "$_full_dpkg" = 1 ]; then apt_ready; node_port_guard; fi
+    if [ "$_full_dpkg" = 1 ]; then DOCKER_RESUME=1; apt_ready; node_port_guard; fi
     # Package upgrades can restart Docker: a node that Docker would restart by itself loses that policy first (it keeps running
     # only behind a verified ACL).
     node_safe_for_packages
@@ -4431,6 +5452,1291 @@ step_full() {
     return "$_frc"
 }
 
+# ---------------------------------------------------------------- uninstall
+
+# uninstall --plan says what uninstall --apply would do and changes nothing (no journal, no lock, no secret is read, a stopped
+# Docker stays stopped). uninstall --apply does it under the lock of the installer, in this order: the node (no start at boot,
+# its guard unit stopped and removed, its container and network removed by their recorded identity), and only once no path is
+# left that could start it again, the ACL of its API port; the web services, the system settings, Docker; then the access (SSH
+# and UFW, under a rollback timer that brings the access back unless a new login proves it); then the accounts, files and
+# directories of the installation. Every resource is compared with the record: as before the installation, done; as the
+# installer wrote it, put back; anything else stays and is named (the result is then partial). The same command goes on with
+# an uninstall that was interrupted, and does nothing after one that finished. Exit codes: 0 restored (or nothing to do),
+# 1 refused or stopped (what was done stays done, the record stays), 3 a new login has to prove the access, 4 partial (what
+# stays is listed).
+UNINSTALL_MODE=
+ACCESS_CONFIRMED=0
+UNDO_RUN=plan
+UNDO_LEFT=
+UNDO_SEEN=
+UNDO_DONE=0
+UNDO_BLOCK=
+UNDO_NODE_GONE=0
+UNDO_ACCESS_KEPT=0
+UNDO_HOMES_GONE=
+
+# undo_left TEXT: something of the installation stays (the result is partial).
+undo_left() {
+    UNDO_LEFT="$UNDO_LEFT$1$NL"
+    if [ "$UNDO_RUN" = plan ]; then printf '   %s%s stays: %s%s\n' "$C_Y" "$S_WARN" "$1" "$C_0"; else warn "stays: $1"; fi
+}
+# undo_keep TEXT: what uninstall leaves on purpose (not the installation's, or a declared exception).
+undo_keep() { printf '   %s%s %s%s\n' "$C_GR" "$S_RING" "$1" "$C_0"; logf "KEEP $1"; }
+# undo_block TEXT: --apply cannot go on (--plan says so; --apply stops here, the record stays for the next run).
+undo_block() {
+    UNDO_BLOCK=$1
+    [ "$UNDO_RUN" = plan ] || die "$1. Nothing more was changed; run uninstall --apply again once that is resolved"
+    printf '   %s%s blocks: %s%s\n' "$C_R" "$S_ERR" "$1" "$C_0"
+}
+# undo_do TEXT COMMAND...: --plan says it, --apply does it (the output goes to the journal).
+undo_do() {
+    _udt=$1; shift
+    UNDO_DONE=$((UNDO_DONE + 1))
+    if [ "$UNDO_RUN" = plan ]; then printf '   %s%s%s %s\n' "$C_C" "$S_ARROW" "$C_0" "$_udt"; return 0; fi
+    if q "$@"; then ok "$_udt"; return 0; fi
+    undo_left "$_udt: failed (journal: $LOG_FILE)"
+    return 1
+}
+# undo_put_note FILE TEXT: a small file of the uninstall in the record directory, renamed into place and synced.
+undo_put_note() {
+    _unp=$(umask 077; mktemp "$UNDO_DIR/.note.XXXXXX") || return 1
+    if printf '%s\n' "$2" >"$_unp" && mv -fT "$_unp" "$1" && sync -f "$UNDO_DIR"; then return 0; fi
+    rm -f "$_unp"; return 1
+}
+ufw_active() { LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active'; }
+# ufw_state: active, inactive, or unknown when ufw status fails or says neither (an error is no proof that UFW is off).
+ufw_state() {
+    _ufs=$(LC_ALL=C ufw status 2>/dev/null) || { echo unknown; return 0; }
+    case $(printf '%s\n' "$_ufs" | sed -n 's/^Status: //p' | head -n 1) in active) echo active ;; inactive) echo inactive ;; *) echo unknown ;; esac
+}
+conf_word() { sed -n "s/^$1='\\([0-9A-Za-z.:-]*\\)'\$/\\1/p" "$CONF_FILE" 2>/dev/null | head -n 1; }
+
+# undo_rm FILE USER / undo_restore FILE COPY MODE UID:GID USER: a file of the installation goes, one from before comes back (as
+# USER in a directory of that account, through a copy renamed over it).
+undo_rm() { if [ "$2" != - ]; then runuser -u "$2" -- rm -f "$1"; else rm -f "$1"; fi; }
+undo_restore() {
+    if [ "$5" != - ]; then
+        # shellcheck disable=SC2016
+        runuser -u "$5" -- sh -c 'umask 077; t=$(mktemp "$1.sw-undo.XXXXXX") || exit 1; if cat >"$t" && chmod "$2" "$t" && mv -f "$t" "$1"; then exit 0; fi; rm -f "$t"; exit 1' sh "$1" "$3" <"$2"
+        return
+    fi
+    _urt=$(mktemp "$(dirname "$1")/.$(basename "$1").sw-undo.XXXXXX") || return 1
+    if cp "$2" "$_urt" && chmod "$3" "$_urt" && chown "$4" "$_urt" && mv -fT "$_urt" "$1"; then
+        if [ "$1" = "$R/etc/hostname" ]; then
+            # The running name goes back too (hostnamectl gave both).
+            _urh=$(head -n 1 "$2")
+            case $_urh in ''|*[!A-Za-z0-9.-]*) ;; *) hostnamectl set-hostname --transient "$_urh" || return 1 ;; esac
+        fi
+        return 0
+    fi
+    rm -f "$_urt"; return 1
+}
+
+# undo_before PATH: sets UB_SIG (the content before the installation: absent or a checksum) and UB_USER, UB_COPY, UB_MODE,
+# UB_OWNER. Fails for a record it cannot read.
+undo_before() {
+    _ubr=$(undo_pre "$1"); _ubr=${_ubr#"$1 "}
+    UB_COPY=; UB_MODE=; UB_OWNER=; UB_SIG=; UB_USER=-
+    # shellcheck disable=SC2086
+    set -- $_ubr
+    case ${1:-} in
+        absent) UB_SIG=absent; UB_USER=${2:--} ;;
+        data) UB_COPY=$UNDO_DATA/$2; UB_MODE=$3; UB_OWNER=$4:$5; UB_USER=${6:--}
+              [ -f "$UB_COPY" ] || return 1
+              UB_SIG=$(cksum <"$UB_COPY" | tr ' ' _) ;;
+        *) return 1 ;;
+    esac
+}
+# undo_fate PATH: sets UF, what uninstall does with a file the installer wrote: done (it is as before), back (put it back), keep
+# (somebody else changed it after the installer), or bad (the record cannot be read); UF_NOW: its content now, and the UB_*
+# of undo_before. Runs in the shell that uses them (never in a command substitution).
+undo_fate() {
+    if ! undo_before "$1"; then UF=bad; return 0; fi
+    UF_NOW=$(undo_sig "$R$1" "$UB_USER" 2>/dev/null) || UF_NOW=unknown
+    if [ "$UF_NOW" = "$UB_SIG" ]; then UF='done'
+    elif undo_known "$1" "$UF_NOW"; then UF=back
+    else UF=keep; fi
+}
+# undo_key_used KEYRING: an apt source that stays after uninstall names the keyring (it is then not removed).
+undo_key_used() {
+    for _ukf in "$R/etc/apt/sources.list" "$R"/etc/apt/sources.list.d/*; do
+        [ -f "$_ukf" ] && grep -qF -- "$1" "$_ukf" 2>/dev/null || continue
+        _ukp=${_ukf#"$R"}
+        if undo_has after "$_ukp"; then
+            undo_fate "$_ukp"
+            [ "$UF" = back ] && [ "$UB_SIG" = absent ] && continue
+        fi
+        return 0
+    done
+    return 1
+}
+
+# undo_file_back PATH: one file the installer wrote, put back as it was before the installation.
+undo_file_back() {
+    _ub=$1
+    case " $UNDO_SEEN " in *" $_ub "*) return 0 ;; esac
+    UNDO_SEEN="$UNDO_SEEN $_ub"
+    undo_has after "$_ub" || return 0
+    # The units of the SSH rollback belong to it (it removes them itself; what stays is named at the end).
+    case $_ub in /etc/systemd/system/"$SSH_RB_UNIT".*) return 0 ;; /etc/hosts) undo_hosts_back; return 0 ;; esac
+    undo_fate "$_ub"
+    case $UF in
+        done) return 0 ;;
+        bad) undo_left "$_ub: its record from before the installation cannot be read"; return 0 ;;
+        keep)
+            case $_ub in
+                "$CERT_DIR"/*) undo_keep "$_ub: delivered, not the installer's" ;;
+                *) undo_left "$_ub: changed by something else after the installation had written it (kept as it is)" ;;
+            esac
+            return 0 ;;
+    esac
+    if [ "$UB_SIG" = absent ]; then
+        case $_ub in
+            /usr/share/keyrings/*|/etc/apt/keyrings/*|/etc/apt/trusted.gpg.d/*)
+                if undo_key_used "$_ub"; then undo_keep "$_ub: an apt source that is not the installer's uses it (kept)"; return 0; fi
+                undo_fate "$_ub" ;;
+        esac
+        undo_do "remove $_ub" undo_rm "$R$_ub" "$UB_USER" || return 0
+    else
+        undo_do "put back $_ub as it was before the installation" undo_restore "$R$_ub" "$UB_COPY" "$UB_MODE" "$UB_OWNER" "$UB_USER" || return 0
+    fi
+    [ "$UNDO_RUN" = plan ] || [ "$(undo_sig "$R$_ub" "$UB_USER" 2>/dev/null)" = "$UB_SIG" ] ||
+        undo_left "$_ub: not as before the installation after it was put back"
+}
+# undo_files PATTERN...: undo_file_back for each file the installer wrote whose path matches one of the shell patterns, the
+# file written last first.
+undo_files() {
+    _ufl=$(undo_lines after | awk '!s[$1]++ { print $1 }' | undo_reverse)
+    for _uff in $_ufl; do
+        for _ufpat in "$@"; do
+            # shellcheck disable=SC2254
+            case $_uff in $_ufpat) undo_file_back "$_uff"; break ;; esac
+        done
+    done
+}
+
+# undo_hosts_back: /etc/hosts as before the installation. Unchanged since the installer wrote it: the copy from before comes back
+# whole. Changed by something else as well: only the lines the installer changed go back (newest first), the rest stays as it is;
+# a line of the installer that is gone and not as before is a conflict (the file then stays).
+undo_hosts_back() {
+    undo_fate /etc/hosts
+    case $UF in
+        done) return 0 ;;
+        bad) undo_left "/etc/hosts: its record from before the installation cannot be read"; return 0 ;;
+        back)
+            if [ "$UB_SIG" = absent ]; then undo_do "remove /etc/hosts" undo_rm "$R/etc/hosts" - || return 0
+            else undo_do "put back /etc/hosts as it was before the installation" undo_restore "$R/etc/hosts" "$UB_COPY" "$UB_MODE" "$UB_OWNER" - || return 0; fi
+            return 0 ;;
+    esac
+    _uhl=
+    for _uhn in $(undo_lines hostsedit); do
+        [ -f "$UNDO_DATA/$_uhn" ] || { undo_left "/etc/hosts: a record of its lines cannot be read"; return 0; }
+        _uhl="$_uhl $UNDO_DATA/$_uhn"
+    done
+    # shellcheck disable=SC2086
+    if ! _uho=$(undo_hosts_reverse $_uhl); then
+        undo_left "/etc/hosts: a line the installation changed was changed again by something else (kept as it is)"
+        return 0
+    fi
+    [ "$_uho" != "$(cat "$R/etc/hosts" 2>/dev/null)" ] || return 0
+    undo_do "/etc/hosts: only the lines the installation changed go back (the file was changed by something else as well)" \
+        undo_hosts_write "$_uho"
+}
+# undo_hosts_reverse EDIT...: /etc/hosts with the edits (oldest first) taken back, newest first; fails on a conflict.
+undo_hosts_reverse() {
+    [ "$#" -gt 0 ] || { cat "$R/etc/hosts"; return; }
+    awk -v cur="$R/etc/hosts" 'BEGIN { while ((getline l < cur) > 0) L[++n] = l }
+        FNR == 1 { f++ }
+        { E[f, ++c[f]] = $0 }
+        END {
+            for (k = f; k >= 1; k--) for (i = c[k]; i >= 1; i--) {
+                if (substr(E[k, i], 1, 1) != "+") exit 3
+                nw = substr(E[k, i], 2); had = 0
+                if (i > 1 && substr(E[k, i - 1], 1, 1) == "-") { od = substr(E[k, i - 1], 2); had = 1; i-- }
+                hit = 0; for (j = 1; j <= n; j++) if (!D[j] && L[j] == nw) { hit = j; break }
+                if (hit) { if (had) L[hit] = od; else D[hit] = 1; continue }
+                if (had) { back = 0; for (j = 1; j <= n; j++) if (!D[j] && L[j] == od) back = 1; if (!back) exit 3 }
+            }
+            for (j = 1; j <= n; j++) if (!D[j]) print L[j]
+        }' "$@"
+}
+undo_hosts_write() {
+    _uhw=$(mktemp "$R/etc/.hosts.sw-undo.XXXXXX") || return 1
+    if printf '%s\n' "$1" >"$_uhw" && chmod "$(stat -c %a "$R/etc/hosts")" "$_uhw" && mv -fT "$_uhw" "$R/etc/hosts"; then return 0; fi
+    rm -f "$_uhw"; return 1
+}
+
+# undo_unit_back UNIT [reload|restart [CHECK]]: the unit as it was before the installation. One the installation brought (its
+# package stays, or its unit file went) neither runs nor starts at boot. reload or restart: its configuration was put back, and
+# a running unit takes it (after CHECK, a command that must accept the configuration; a reload must be shown to be taken).
+undo_unit_back() {
+    _uun=$1; _uuh=${2:-}; _uuc=${3:-}
+    _uur=$(undo_unit_pre "$_uun"); [ -n "$_uur" ] || return 0
+    # A service is the installation's business only when its step ran: the state it had before is no proof of that (one
+    # installed later for something else is not touched).
+    case $_uun in
+        nginx.service) _uus=nginx ;; haproxy.service) _uus=haproxy ;; fail2ban.service) _uus=fail2ban ;;
+        docker.service|docker.socket|containerd.service) _uus=docker ;; *) _uus= ;;
+    esac
+    if [ -n "$_uus" ] && ! undo_has step "$_uus"; then
+        undo_keep "$_uun: the installation did not set it up (its step $_uus did not run): not touched"
+        return 0
+    fi
+    # shellcheck disable=SC2086
+    set -- $_uur; _uul0=${2:--}; _uue0=${3:--}; _uua0=${4:--}
+    # shellcheck disable=SC2046
+    set -- $(undo_unit_now "$_uun"); _uul=$1; _uue=$2; _uua=$3
+    if [ "$_uul0" != loaded ]; then
+        [ "$_uul" = loaded ] || return 0
+        ! undo_web_serving "$_uun" "$_uua" || return 0
+        [ "$_uue" != enabled ] || { undo_do "$_uun: no start at boot (it was not there before the installation)" systemctl disable "$_uun" && undo_held_note "$_uun"; }
+        case $_uua in active|activating|reloading) undo_plan_frees "$_uun"; undo_do "stop $_uun (it was not there before the installation)" systemctl stop "$_uun" && undo_held_note "$_uun" ;; esac
+    else
+        # A restore that stops or disables the service (it was there before, stopped or not starting at boot) must not stop
+        # what serves configuration of somebody else either.
+        if { [ "$_uua0" != active ] && case $_uua in active|activating|reloading) true ;; *) false ;; esac; } ||
+           { [ "$_uue0" = disabled ] && [ "$_uue" = enabled ]; }; then
+            ! undo_web_serving "$_uun" "$_uua" || return 0
+        fi
+        case $_uue0:$_uue in
+            enabled:enabled|disabled:disabled|disabled:-|*:static|static:*|-:*|*:-) ;;
+            enabled:*) undo_do "$_uun: start at boot again" systemctl enable "$_uun" ;;
+            disabled:enabled) undo_do "$_uun: no start at boot again" systemctl disable "$_uun" && undo_held_note "$_uun" ;;
+        esac
+        if [ "$_uua0" = active ]; then
+            if [ "$_uua" != active ]; then
+                undo_do "start $_uun again" systemctl start "$_uun"
+            elif [ -n "$_uuh" ]; then
+                if [ -n "$_uuc" ] && [ "$UNDO_RUN" = apply ] && ! q "$_uuc"; then
+                    undo_left "$_uun: the configuration from before the installation is refused ($_uuc): it was not applied"
+                elif [ "$_uuh" = reload ]; then
+                    undo_do "reload $_uun (it takes the configuration from before the installation)" reload_checked "${_uun%.service}"
+                else
+                    undo_do "restart $_uun (it takes the configuration from before the installation)" systemctl restart "$_uun"
+                fi
+            fi
+        else
+            case $_uua in active|activating) undo_plan_frees "$_uun"; undo_do "stop $_uun again" systemctl stop "$_uun" && undo_held_note "$_uun" ;; esac
+        fi
+    fi
+    [ "$UNDO_RUN" = plan ] || undo_unit_ok "$_uun" || undo_left "$_uun: not as before the installation (systemctl status $_uun)"
+}
+# undo_web_serving UNIT ACTIVE: nginx or HAProxy, which the restore would stop or disable, also serves configuration of somebody
+# else: only the installer's files went, the service takes that (a checked reload) and keeps running and starting at boot (0);
+# when the two cannot be told apart it is not stopped either (0, partial). 1: nothing of somebody else, the restore goes on.
+undo_web_serving() {
+    case $1 in nginx.service|haproxy.service) ;; *) return 1 ;; esac
+    _uuw=$(undo_web_foreign "${1%.service}")
+    case $_uuw in
+        '') return 1 ;;
+        unknown:*)
+            undo_left "$1 is not stopped: it may serve configuration that is not the installer's (${_uuw#unknown: })"
+            return 0 ;;
+    esac
+    case $2 in
+        active|reloading)
+            if [ "$UNDO_RUN" = apply ] && ! q "${1%.service}_check"; then
+                undo_left "$1: its configuration without the installer's files is refused (${1%.service}_check): not reloaded"
+                return 0
+            fi
+            undo_do "reload $1 (the configuration that is not the installer's stays)" reload_checked "${1%.service}" || return 0 ;;
+    esac
+    undo_keep "$1 keeps running and starting at boot: it serves configuration that is not the installer's:$_uuw"
+    return 0
+}
+undo_unit_ok() {
+    _uok=$(undo_first unit "$1")
+    # shellcheck disable=SC2086
+    set -- $_uok; _uol0=${2:--}; _uoe0=${3:--}; _uoa0=${4:--}
+    # shellcheck disable=SC2046
+    set -- $(undo_unit_now "$1")
+    if [ "$_uol0" != loaded ]; then [ "$2" != enabled ] && [ "$3" != active ]; return; fi
+    case $_uoe0 in enabled) [ "$2" = enabled ] || return 1 ;; disabled) [ "$2" != enabled ] || return 1 ;; esac
+    case $_uoa0 in active) [ "$3" = active ] ;; *) [ "$3" != active ] ;; esac
+}
+nginx_check() { nginx -t; }
+haproxy_check() { haproxy -c -f "$R/etc/haproxy/haproxy.cfg"; }
+
+# undo_sysctls_back: the kernel settings the installation set, back to what they were (only those that still have the value it
+# set; the module is not unloaded).
+undo_sysctls_back() {
+    for _usd in $UNDO_SYSCTLS; do
+        _usk=${_usd%%=*}; _usw=${_usd#*=}
+        _usv=$(undo_lines sysctl | awk -v k="$_usk" '$1 == k { print $2; exit }')
+        [ -n "$_usv" ] && [ "$_usv" != - ] || continue
+        _usn=$(sysctl -n "$_usk" 2>/dev/null | head -n 1)
+        [ "$_usn" != "$_usv" ] || continue
+        if [ "$_usn" != "$_usw" ]; then undo_keep "$_usk is $_usn now, not what the installation set: kept"; continue; fi
+        undo_do "$_usk back to $_usv" sysctl -q -w "$_usk=$_usv"
+    done
+}
+
+# The node. Every path that could start it again ends first: its guard unit no longer starts at boot, is stopped, and its unit
+# file goes; then its container (by the recorded ID, or by the label with the ID of this installation: a container the
+# installation did not create is never touched) and its network (by the recorded ID, or the one that container used). Only when
+# that is shown (UNDO_NODE_GONE) may the ACL of its API port go.
+undo_node_label() { node_docker container inspect -f '{{index .Config.Labels "com.swellwright.installation"}}' "$1" 2>/dev/null; }
+undo_node_ours() {
+    undo_has container "$1" && return 0
+    undo_has create "$NODE_CONTAINER" && [ -n "$UNDO_ID" ] && [ "$(undo_node_label "$1")" = "$UNDO_ID" ]
+}
+undo_node_guard_off() {
+    [ -e "$R$NODE_START_UNIT" ] || [ -L "$R$NODE_START_UNIT" ] || return 0
+    # shellcheck disable=SC2046
+    set -- $(undo_unit_now sw-node.service)
+    [ "$2" != enabled ] || undo_do "sw-node.service: no start at boot" systemctl disable sw-node.service
+    case $3 in active|activating|reloading|deactivating) undo_do "stop sw-node.service (it stops the node container)" systemctl stop sw-node.service ;; esac
+    if [ "$UNDO_RUN" = apply ]; then
+        # shellcheck disable=SC2046
+        set -- $(undo_unit_now sw-node.service)
+        if [ "$2" = enabled ] || [ "$3" = active ] || [ "$3" = activating ]; then
+            undo_block "sw-node.service still starts or runs the node (systemctl status sw-node.service): the node and the ACL of its API port stay"
+            return 0
+        fi
+    fi
+    undo_files "$NODE_START_UNIT" "$NODE_START_BIN"
+    if [ "$UNDO_RUN" = apply ] && [ ! -e "$R$NODE_START_UNIT" ]; then q systemctl daemon-reload || :; fi
+}
+undo_node_back() {
+    sect "The node"
+    UNDO_NODE_GONE=0; UNDO_NET_WAIT=0
+    # What stays of the node from here on (its network too) keeps the record "gone" unwritten, so the next run looks again.
+    UNDO_NODE_L0=$UNDO_LEFT
+    if [ "$(cat "$UNDO_NODEDONE" 2>/dev/null)" = gone ]; then
+        ok "the node and the ACL of its API port were removed by an earlier run of this uninstall"
+        UNDO_NODE_GONE=1
+        return 0
+    fi
+    undo_node_guard_off
+    [ -z "$UNDO_BLOCK" ] || return 0
+    _unc=; _unet=
+    if [ -n "$(undo_lines create)" ] && ! command -v docker >/dev/null 2>&1 && docker_service_active; then
+        undo_block "docker.service runs, but the docker command is missing, so the node container cannot be checked"
+        return 0
+    fi
+    if [ -n "$(undo_lines create)" ] && command -v docker >/dev/null 2>&1; then
+        if ! docker_service_active; then
+            undo_block "docker.service is not active, so the node container cannot be checked (the node no longer starts with it: systemctl start docker is safe), then run uninstall again"
+            return 0
+        fi
+        _unc=$(node_cid) || { undo_block "Cannot list the containers of Docker"; return 0; }
+        if [ -n "$_unc" ]; then
+            if undo_node_ours "$_unc"; then
+                _unet=$(node_docker container inspect -f "{{with index .NetworkSettings.Networks \"${NODE_CONTAINER}_default\"}}{{.NetworkID}}{{end}}" "$_unc" 2>/dev/null) || _unet=
+                if valid_docker_id "$_unet" && [ "$UNDO_RUN" = apply ]; then
+                    undo_put_note "$UNDO_NODENET" "$_unet" || die "Could not record the network of the node (a full disk?); nothing more was changed"
+                fi
+                _unr=$(node_docker container inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$_unc" 2>/dev/null) || _unr=unknown
+                case $_unr in no|'') ;; *) undo_do "the node container: Docker no longer restarts it" node_docker update --restart=no "$_unc" ;; esac
+                _uns=$(node_docker container inspect -f '{{.State.Status}}' "$_unc" 2>/dev/null) || _uns=unknown
+                case $_uns in created|exited|dead) ;; *) undo_do "stop the node container" node_docker container stop "$_unc" ;; esac
+                undo_plan_frees node
+                undo_do "remove the node container $(printf '%.12s' "$_unc") (created by the installation; its image stays)" node_docker container rm "$_unc"
+            else
+                undo_keep "the container $NODE_CONTAINER ($(printf '%.12s' "$_unc")) is not the one the installation created: not touched"
+            fi
+        fi
+        if undo_has netcreate "${NODE_CONTAINER}_default"; then
+            if ! _unn=$(node_docker network inspect -f '{{.Id}}' "${NODE_CONTAINER}_default" 2>/dev/null); then
+                # A failing inspect is no proof that the network is gone: only a listing without it is (Docker keeps running).
+                _unn=
+                _unl=$(node_docker network ls --filter "name=^${NODE_CONTAINER}_default\$" --format '{{.Name}}' 2>/dev/null) && [ -z "$_unl" ] ||
+                    { UNDO_NET_WAIT=1; undo_left "the network ${NODE_CONTAINER}_default: it cannot be inspected, so it is not shown to be gone"; }
+            fi
+            if [ -n "$_unn" ]; then
+                _unown=0
+                if undo_has network "$_unn" || [ "$_unn" = "$(cat "$UNDO_NODENET" 2>/dev/null)" ] || [ "$_unn" = "${_unet:-}" ]; then
+                    _unown=1
+                elif [ -z "$(undo_lines network)" ] && [ -z "$(undo_lines container)" ]; then
+                    # A run killed between the network and the container may have left it, but nothing names it as the
+                    # installation's (a name or a Compose label is not an identity): not touched, and not "as before".
+                    _unown=2
+                fi
+                if [ "$_unown" = 2 ]; then
+                    UNDO_NET_WAIT=1
+                    undo_left "the network ${NODE_CONTAINER}_default: an interrupted run of the installation may have created it, but it is not shown to be the installation's, so it is not touched (docker network rm ${NODE_CONTAINER}_default when it is nobody's, then run uninstall again)"
+                elif [ "$_unown" = 0 ]; then
+                    undo_keep "the network ${NODE_CONTAINER}_default is not the one the installation created: not touched"
+                elif [ "$UNDO_RUN" = apply ] && [ -n "$(node_docker network inspect -f '{{range $id, $_ := .Containers}}{{println $id}}{{end}}' "$_unn" 2>/dev/null | grep .)" ]; then
+                    undo_left "the network ${NODE_CONTAINER}_default: containers that are not the installer's use it"
+                else
+                    # Docker keeps running until the removal is shown (it is needed for docker network rm).
+                    undo_do "remove the network ${NODE_CONTAINER}_default (created by the installation)" node_docker network rm "$_unn" || UNDO_NET_WAIT=1
+                fi
+            fi
+        fi
+    fi
+    undo_files "$NODE_DIR/*"
+    # The proof, before the ACL may go: no unit starts the node, no container of the installation is there, and nothing that
+    # stays publishes its API port (the port from the record; a listing that fails proves nothing). --plan checks what it can.
+    if [ "$UNDO_RUN" = apply ] && [ -e "$R$NODE_START_UNIT" ]; then
+        # shellcheck disable=SC2046
+        set -- $(undo_unit_now sw-node.service)
+        [ "$2" != enabled ] && [ "$3" != active ] && [ "$3" != activating ] || return 0
+    fi
+    # Without the docker command nothing shows what Docker publishes (a missing unit shows nothing either): the ACL stays unless
+    # Docker is gone, with no dockerd and no DOCKER-USER chain (iptables readable). Without that chain no rule of the ACL is left.
+    if [ -n "$(undo_lines create)$(undo_lines rule)" ] && ! command -v docker >/dev/null 2>&1 &&
+        { docker_service_active || command -v dockerd >/dev/null 2>&1 || [ -e "$R/usr/bin/dockerd" ] ||
+          ! iptables -w 10 -S >/dev/null 2>&1 || iptables -w 10 -S DOCKER-USER >/dev/null 2>&1; }; then
+        undo_left "the ACL of the node API port: the docker command is missing, so it cannot be shown that nothing publishes the port (install the docker CLI, then run uninstall again)"
+        return 0
+    fi
+    if [ -n "$(undo_lines create)$(undo_lines rule)" ] && command -v docker >/dev/null 2>&1; then
+        if ! docker_service_active; then
+            undo_left "the ACL of the node API port: docker.service is not active, so it cannot be shown that nothing publishes the port (start Docker, then run uninstall again)"
+            return 0
+        fi
+        _unc=$(node_cid) || { undo_left "the ACL of the node API port: the containers of Docker cannot be listed"; return 0; }
+        if [ "$UNDO_RUN" = apply ] && [ -n "$_unc" ] && undo_node_ours "$_unc"; then return 0; fi
+        if [ -n "$(undo_lines rule)" ]; then
+            _unps=$(undo_lines port | awk '{ print $1 }' | LC_ALL=C sort -u)
+            [ -n "$_unps" ] || { undo_left "the ACL of the node API port: its port is not in the record"; return 0; }
+            _unx=; [ -z "$_unc" ] || ! undo_node_ours "$_unc" || _unx=$_unc
+            # Every port the ACL was ever set up for (a rerun may have moved it), by the host ports of every container.
+            for _unp in $_unps; do
+                _unpub=$(undo_port_publishers "$_unp" "$_unx") ||
+                    { undo_left "the ACL of the node API port $_unp: the containers that publish it cannot be listed"; return 0; }
+                if [ -n "$_unpub" ]; then
+                    undo_left "the ACL of the node API port $_unp: a container that is not the installer's publishes the port"
+                    return 0
+                fi
+            done
+        fi
+    fi
+    UNDO_NODE_GONE=1
+}
+# undo_acl_port: the node API port of the ACL, from the record (the last one recorded).
+undo_acl_port() { undo_lines port | awk '{ p = $1 } END { print p }'; }
+# undo_port_publishers PORT [CID]: the containers (but CID) whose host side may be PORT: by the bindings they have now and the
+# ones they get at their next start. Docker's publish= filter is not used: it matches the port inside the container. A binding
+# without a host port gets one from the ephemeral range at its start, which counts when PORT is in it. Fails when a container
+# cannot be listed or inspected (that proves nothing).
+undo_port_publishers() {
+    _upl=$(node_docker ps -aq --no-trunc 2>/dev/null) || return 1
+    for _upc in $_upl; do
+        [ "$_upc" != "${2:-}" ] || continue
+        for _upf in HostConfig.PortBindings NetworkSettings.Ports; do
+            _upb=$(node_docker container inspect -f "{{range \$port, \$bindings := .$_upf}}{{range \$bindings}}{{printf \"%s|%s|%s\\n\" \$port .HostIp .HostPort}}{{end}}{{end}}" "$_upc" 2>/dev/null) ||
+                return 1
+            if printf '%s\n' "$_upb" | awk -F'|' -v p="$1" '
+                NF >= 3 { h = $3
+                    if (h == "") { if (p >= 32768 && p <= 60999) f = 1; next }
+                    n = split(h, r, "-"); if ((n == 1 && h == p) || (n == 2 && p >= r[1] + 0 && p <= r[2] + 0)) f = 1 }
+                END { exit !f }'; then
+                printf '%s\n' "$_upc"; break
+            fi
+        done
+    done
+}
+
+# undo_acl_back: the ACL of the node API port, only when the node is gone: its unit, its rules (by the record, deleted in one
+# iptables-restore transaction: a rule the record does not name is not the installer's), its helper and configuration.
+undo_acl_rule_lines() {
+    iptables -w 10 -S DOCKER-USER 2>/dev/null | awk -v rec="$UNDO_LOG" '
+        function norm(line,   t, n, i, s, x) {
+            n = split(line, t, " ")
+            if (t[3] == "-s") sub(/\/32$/, "", t[4])
+            for (i = 1; i + 3 <= n; i++) if (t[i] == "--ctdir" && t[i + 2] == "--ctorigdstport") {
+                x = t[i]; t[i] = t[i + 2]; t[i + 2] = x; x = t[i + 1]; t[i + 1] = t[i + 3]; t[i + 3] = x
+            }
+            s = t[1]; for (i = 2; i <= n; i++) s = s " " t[i]
+            return s
+        }
+        BEGIN { while ((getline l < rec) > 0) { split(l, w, " "); if (w[1] == "rule" && w[3] == ".") { r = w[2]; gsub(/,/, " ", r); want[norm(r)] = 1 } } }
+        $1 == "-A" && (norm($0) in want) && !seen[norm($0)]++ { sub(/^-A /, "-D "); print }'
+}
+undo_acl_delete() { { echo '*filter'; printf '%s\n' "$1"; echo COMMIT; } | iptables-restore --wait 10 --noflush; }
+undo_acl_back() {
+    sect "The ACL of the node API port"
+    if [ "$UNDO_NODE_GONE" != 1 ]; then
+        [ -z "$(undo_lines rule)" ] || undo_left "the ACL of the node API port: the node is not shown to be gone, so the ACL stays in place"
+        # Its files stay with it: without them the ACL would not come back after a reboot (the later pass over all files
+        # skips them; the helper reads the saved parameters too).
+        UNDO_SEEN="$UNDO_SEEN $API_ACL_CONF $API_ACL_BIN $API_ACL_UNIT ${CONF_FILE#"$R"}"
+        return 0
+    fi
+    _ual0=$UNDO_LEFT
+    undo_unit_back sw-node-api-acl.service
+    if [ -n "$(undo_lines rule)" ] && ! iptables -w 10 -S DOCKER-USER >/dev/null 2>&1 && iptables -w 10 -S >/dev/null 2>&1; then
+        :   # no DOCKER-USER chain (Docker is gone): no rule of the installation is left in it
+    elif [ -n "$(undo_lines rule)" ] && ! iptables -w 10 -S >/dev/null 2>&1; then
+        undo_left "the ACL of the node API port: the rules of iptables cannot be read"
+    else
+        _uad=$(undo_acl_rule_lines)
+        if [ -n "$_uad" ]; then
+            undo_do "delete the rules of the installation from DOCKER-USER ($(printf '%s\n' "$_uad" | grep -c .))" undo_acl_delete "$_uad"
+            [ "$UNDO_RUN" = plan ] || [ -z "$(undo_acl_rule_lines)" ] || undo_left "rules of the installation in DOCKER-USER (iptables -S DOCKER-USER)"
+        fi
+    fi
+    if [ "$UNDO_LEFT" != "$_ual0" ]; then
+        # The ACL is not shown to be gone: its files stay with what stays of it.
+        UNDO_SEEN="$UNDO_SEEN $API_ACL_CONF $API_ACL_BIN $API_ACL_UNIT ${CONF_FILE#"$R"}"
+        return 0
+    fi
+    undo_files "$API_ACL_CONF" "$API_ACL_BIN" "$API_ACL_UNIT"
+    if [ "$UNDO_RUN" = apply ]; then
+        q systemctl daemon-reload || :
+        [ "$UNDO_LEFT" != "$UNDO_NODE_L0" ] || undo_put_note "$UNDO_NODEDONE" gone ||
+            die "Could not record that the node and its ACL are gone (a full disk?); run uninstall --apply again"
+    fi
+}
+
+# undo_conf_back UNIT HOW CHECK PATTERN...: the files of a service that match PATTERN go back, then the service takes them (HOW:
+# reload or restart, after CHECK when it is not -). Before the first file goes back a note says so, and it goes only once the
+# service is as before: a run killed between the two takes them on the next run although no file changes any more.
+undo_conf_back() {
+    _ucu=$1; _uch=$2; _ucc=$3; shift 3
+    _ucn=$UNDO_DIR/reload-$_ucu; _ucl=$UNDO_LEFT; _ucd=$UNDO_DONE; _ucp=0
+    [ ! -f "$_ucn" ] || _ucp=1
+    if [ "$UNDO_RUN" = apply ] && [ "$_ucp" = 0 ]; then
+        for _ucf in $(undo_lines after | awk '{ print $1 }' | LC_ALL=C sort -u); do
+            for _ucq in "$@"; do
+                # shellcheck disable=SC2254
+                case $_ucf in $_ucq) undo_put_note "$_ucn" pending || die "Could not record the change of $_ucu (a full disk?); nothing more was changed"; break 2 ;; esac
+            done
+        done
+    fi
+    undo_files "$@"
+    [ "$_ucc" != - ] || _ucc=
+    # shellcheck disable=SC2086
+    if [ "$UNDO_DONE" != "$_ucd" ] || [ "$_ucp" = 1 ]; then undo_unit_back "$_ucu" "$_uch" $_ucc; else undo_unit_back "$_ucu"; fi
+    [ "$UNDO_RUN" != apply ] || [ "$UNDO_LEFT" != "$_ucl" ] || rm -f "$_ucn"
+}
+# undo_keep_used DIR: a file of the installation in DIR that somebody else changed stays (undo_file_back keeps it), and so does
+# every file of the installation it names (a certificate, a key): what uses them still works after a restart or a reboot.
+undo_keep_used() {
+    [ -d "$R$1" ] || return 0
+    # Every file in DIR that stays: one of somebody else (never in the record), or one of the installation changed since.
+    # -L: a configuration included through a symbolic link counts as well (with what it names).
+    if ! _ukl=$(find -L "$R$1" -type f); then
+        # Not shown what in DIR uses them: the files of the installation in DIR and in CERT_DIR stay as they are.
+        for _uku in $(undo_lines after | awk -v d="$1/" -v c="$CERT_DIR/" 'index($1, d) == 1 || index($1, c) == 1 { print $1 }' | LC_ALL=C sort -u); do
+            UNDO_SEEN="$UNDO_SEEN $_uku"
+        done
+        undo_left "$1: its files cannot be listed, so the files of the installation there and in $CERT_DIR stay"
+        return 0
+    fi
+    _ukl=$(printf '%s\n' "$_ukl" | LC_ALL=C sort)
+    while IFS= read -r _ukk; do
+        [ -n "$_ukk" ] || continue
+        _ukp=${_ukk#"$R"}
+        if undo_has after "$_ukp"; then undo_fate "$_ukp"; [ "$UF" = keep ] || continue; fi
+        for _uku in $(undo_lines after | awk '{ print $1 }' | LC_ALL=C sort -u); do
+            [ "$_uku" != "$_ukp" ] || continue
+            case " $UNDO_SEEN " in *" $_uku "*) continue ;; esac
+            grep -qF -- "$_uku" "$_ukk" 2>/dev/null || continue
+            UNDO_SEEN="$UNDO_SEEN $_uku"
+            undo_left "$_uku: it stays, since $_ukp (not the installer's, kept) uses it"
+        done
+    done <<EOF
+$_ukl
+EOF
+}
+undo_web_back() {
+    sect "nginx, HAProxy and the certificates"
+    # The watcher first: nothing reloads nginx while its configuration goes back.
+    undo_unit_back sw-certs-reload.path
+    undo_unit_back sw-certs-reload.service
+    undo_files "/etc/systemd/system/sw-certs-reload.*"
+    undo_keep_used /etc/nginx
+    undo_keep_used /etc/haproxy
+    undo_conf_back nginx.service reload nginx_check "/etc/nginx/*" "$SITE_ROOT/*"
+    undo_conf_back haproxy.service reload haproxy_check "/etc/haproxy/*"
+    undo_files "$CERT_DIR/*"
+    if [ "$UNDO_RUN" = apply ]; then q systemctl daemon-reload || :; fi
+}
+
+undo_system_back() {
+    sect "System settings, host name and apt sources"
+    undo_conf_back fail2ban.service restart - "/etc/fail2ban/*"
+    undo_conf_back systemd-journald.service restart - "/etc/systemd/journald.conf.d/*"
+    undo_conf_back systemd-timesyncd.service restart - "/etc/systemd/timesyncd.conf.d/*"
+    undo_files "/etc/sysctl.d/*" "/etc/modules-load.d/*"
+    undo_sysctls_back
+    undo_files /etc/hostname /etc/hosts
+    undo_files "/etc/apt/*" "/usr/share/keyrings/*" /usr/sbin/policy-rc.d
+    # An apt command of the installation that was interrupted: when nothing changed in its directories, it left nothing.
+    for _usw in $(undo_lines watch | awk '{ print $1 ":" $2 }'); do
+        undo_watch_finished "${_usw#*:}" && continue
+        undo_watch_changed "${_usw#*:}" || continue
+        undo_left "an apt command of the installation (${_usw%%:*}) was interrupted: files it may have added to the apt sources are not known as the installer's (/etc/apt/sources.list.d, /etc/apt/trusted.gpg.d); remove them, then run uninstall again"
+    done
+    _usu=$(undo_lines unknown)
+    while read -r _usp _usk; do
+        [ -n "$_usp" ] || continue
+        if [ "$_usk" = new ] && [ ! -e "$R$_usp" ] && [ ! -L "$R$_usp" ]; then continue; fi
+        undo_left "$_usp: an apt command of the installation changed it ($_usk), and it is not known as the installer's (kept as it is)"
+    done <<EOF
+$_usu
+EOF
+}
+
+undo_docker_back() {
+    sect "Docker"
+    _udr=$(undo_first unit docker.service)
+    # shellcheck disable=SC2086
+    set -- $_udr
+    # Docker would stop (it did not run before the installation, or was not there): not while it has a container that is not
+    # the installer's, and not when that cannot be listed (somebody's workload would stop with it).
+    if { [ "${2:-}" != loaded ] || [ "${4:-}" != active ]; } && undo_has step docker && command -v docker >/dev/null 2>&1 && docker_service_active; then
+        # The node container does not count (--apply has removed it by now).
+        _udn=$(node_cid 2>/dev/null) || _udn=
+        if [ -n "$_udn" ] && ! undo_node_ours "$_udn"; then _udn=; fi
+        if ! _udl=$(node_docker ps -aq --no-trunc 2>/dev/null); then
+            undo_left "Docker keeps running: its containers cannot be listed, so it is not shown that only the installer's would stop with it"
+            return 0
+        fi
+        if [ -n "$(printf '%s\n' "$_udl" | grep -vxF -e "${_udn:-none}" | grep .)" ]; then
+            undo_left "Docker keeps running (the installation set it up): it has containers that are not the installer's"
+            return 0
+        fi
+    fi
+    # A network that waits for its removal by hand (docker network rm) needs Docker running.
+    if [ "$UNDO_NET_WAIT" = 1 ] && docker_service_active; then
+        undo_left "Docker keeps running: the network ${NODE_CONTAINER}_default waits for its removal by hand"
+        return 0
+    fi
+    for _udu in docker.socket docker.service containerd.service; do undo_unit_back "$_udu"; done
+}
+
+# The access: SSH and the UFW rules, as before the installation. Before anything changes, a rollback timer (the one of the ssh
+# step, which counts again after a reboot) is armed: it brings the access of before the uninstall back unless a new login
+# proves the new access in time. The proof is read from the journal of sshd: a login accepted after the change, from another
+# computer, as root (with the password when sshd allowed that before the installation), while the SSH host keys are the ones
+# the record was made with. With --access-confirmed the login must be the session that runs the command (SSH_CONNECTION).
+undo_ufw_rule_back() {  # undo_ufw_rule_back add|del RULE
+    _uwr=$(printf '%s' "$2" | tr , ' ')
+    # shellcheck disable=SC2086
+    case $1 in
+        add) if ufw_has $_uwr; then undo_do "UFW: delete the rule allow $_uwr" ufw delete allow $_uwr; fi ;;
+        del) if ! ufw_has $_uwr; then undo_do "UFW: add the rule allow $_uwr again" ufw allow $_uwr; fi ;;
+    esac
+}
+undo_ufw_back() {
+    command -v ufw >/dev/null 2>&1 || return 0
+    # UFW is switched off first when it was off before (nothing is closed while the rules go); removed rules come back first. Not
+    # while it keeps closed a rule or a listening port that came after it was switched on (not the installation's), and no rule
+    # goes until it is shown to be off.
+    if undo_has ufwon ufw; then
+        case $(ufw_state) in
+            inactive) ;;
+            active) undo_ufw_off || return 0 ;;
+            *) undo_left "UFW (the installation switched it on): ufw status cannot be read, so it is not shown to be off; its rules stay"; return 0 ;;
+        esac
+    fi
+    _uap=$(undo_lines ufw | undo_reverse)
+    while read -r _uak _uar; do [ "$_uak" != del ] || undo_ufw_rule_back del "$_uar"; done <<EOF
+$_uap
+EOF
+    while read -r _uak _uar; do [ "$_uak" != add ] || undo_ufw_rule_back add "$_uar"; done <<EOF
+$_uap
+EOF
+}
+# undo_ufw_off: UFW, which the installation switched on, goes off (returns 1 when it stays on, or is not shown to be off).
+undo_ufw_off() {
+    _ufx=$(undo_ufw_new_exposure) || { undo_left "UFW stays on: its rules and the listening ports cannot be read"; return 1; }
+    if [ -n "$_ufx" ]; then
+        undo_left "UFW stays on (the installation switched it on): it keeps closed what came after it: $(printf '%s' "$_ufx" | tr '\n' ';')"
+        return 1
+    fi
+    undo_do "UFW off (it was off before the installation)" ufw disable || return 1
+    # Only "Status: inactive" shows it: an error of ufw status does not.
+    if [ "$UNDO_RUN" = apply ] && [ "$(ufw_state)" != inactive ]; then
+        undo_left "UFW is not shown to be off after ufw disable (ufw status): its rules stay"
+        return 1
+    fi
+}
+undo_access_pending() {
+    if command -v ufw >/dev/null 2>&1; then
+        if undo_has ufwon ufw && [ "$(ufw_state)" != inactive ]; then return 0; fi
+        _uap=$(undo_lines ufw)
+        while read -r _uak _uar; do
+            [ -n "$_uak" ] || continue
+            _uar=$(printf '%s' "$_uar" | tr , ' ')
+            # shellcheck disable=SC2086
+            case $_uak in add) ! ufw_has $_uar || return 0 ;; del) ufw_has $_uar || return 0 ;; esac
+        done <<EOF
+$_uap
+EOF
+    fi
+    for _uaf in $SSH_RB_FILES; do
+        undo_has after "$_uaf" || continue
+        undo_fate "$_uaf"; [ "$UF" != back ] || return 0
+    done
+    return 1
+}
+# undo_access_risky: what goes back could close a way in: an SSH file, or a UFW rule while UFW stays on. UFW that goes off
+# first (the installation switched it on) closes nothing, so its rules then go without a rollback.
+undo_access_risky() {
+    for _uaf in $SSH_RB_FILES; do
+        undo_has after "$_uaf" || continue
+        undo_fate "$_uaf"; [ "$UF" != back ] || return 0
+    done
+    command -v ufw >/dev/null 2>&1 && ! undo_has ufwon ufw && [ "$(ufw_state)" != inactive ] || return 1
+    _uap=$(undo_lines ufw)
+    while read -r _uak _uar; do
+        [ -n "$_uak" ] || continue
+        _uar=$(printf '%s' "$_uar" | tr , ' ')
+        # shellcheck disable=SC2086
+        case $_uak in add) ! ufw_has $_uar || return 0 ;; del) ufw_has $_uar || return 0 ;; esac
+    done <<EOF
+$_uap
+EOF
+    return 1
+}
+# undo_sshd_differs: what sshd -T says now differs from what it said before the installation (the keys it named then).
+undo_sshd_differs() {
+    _usb=$(undo_lines sshd | LC_ALL=C sort)
+    [ -n "$_usb" ] || return 1
+    _usc=$(undo_sshd_now | awk -v want="$(undo_lines sshd | awk '{ print $1 }' | tr '\n' ' ')" 'index(" " want, " " $1 " ")')
+    [ "$_usb" != "$_usc" ]
+}
+undo_ssh_port() { _usp=$(sshd -T 2>/dev/null | awk '$1 == "port" { print $2; exit }'); printf '%s\n' "${_usp:-22}"; }
+undo_root_password_before() {
+    [ "$(undo_lines sshd | awk '$1 == "permitrootlogin" { print $2 }')" = yes ] &&
+        [ "$(undo_lines sshd | awk '$1 == "passwordauthentication" { print $2 }')" = yes ]
+}
+undo_access_howto() {
+    _uaa=$(conf_word NODE_IP); [ -n "$_uaa" ] || _uaa=$(host_ip)
+    if undo_root_password_before; then _uam="as root with the root password"; else _uam="the way you logged in before the installation"; fi
+    note "From another computer (not this session, not this server): ssh -p $(undo_ssh_port) root@${_uaa:-this-server}, $_uam;"
+    note "check that the host key is one of these:"
+    for _uak in "$R"/etc/ssh/ssh_host_*_key.pub; do
+        [ -f "$_uak" ] || continue
+        note "  $(ssh-keygen -l -f "$_uak" 2>/dev/null | awk '{ print $2 " " $NF }')"
+    done
+    note "and that id -u prints 0. Keep that session open."
+}
+# undo_access_proof SINCE MODE: prints why the new access is not shown (nothing when it is): a login accepted by sshd at SINCE
+# (seconds since 1970) or later, from another computer, of root (with the password when that was the access before the
+# installation), the SSH host keys unchanged. MODE session: that login is the session of this command.
+undo_access_proof() {
+    undo_host_keys_kept || { echo "an SSH host key of the record is gone or changed"; return 0; }
+    if [ -z "$R" ] && [ "$RUN_UID" != 0 ]; then echo "this command does not run as root"; return 0; fi
+    command -v journalctl >/dev/null 2>&1 || { echo "journalctl is missing, so the new login cannot be read from the journal of sshd"; return 0; }
+    _uaw='(password|publickey|keyboard-interactive/pam)'; undo_root_password_before && _uaw=password
+    _uaj=$(journalctl -q --no-pager -o cat --since "@$1" SYSLOG_IDENTIFIER=sshd SYSLOG_IDENTIFIER=sshd-session 2>/dev/null |
+        grep -E "^Accepted $_uaw for root from [0-9A-Fa-f.:]+ port [0-9]+( |$)" |
+        grep -vE ' from (127\.[0-9.]+|::1|::ffff:127\.[0-9.]+) port ')
+    if [ "$2" = session ]; then
+        # shellcheck disable=SC2086
+        set -- ${SSH_CONNECTION:-}
+        [ "$#" = 4 ] || { echo "this command does not run in an SSH session (SSH_CONNECTION is not set; log in as root directly, without sudo)"; return 0; }
+        printf '%s\n' "$_uaj" | grep -qE "^Accepted $_uaw for root from $1 port $2( |\$)" ||
+            { echo "the journal of sshd shows no such login of this session after the change (from $1 port $2)"; return 0; }
+    elif [ -z "$_uaj" ]; then
+        echo "the journal of sshd shows no such login after the change"
+    fi
+}
+# undo_access_confirm T0 T1: the proof, then the rollback is disarmed (0); 3 when it is still missing (the timer stays).
+undo_access_confirm() {
+    _cl_t0=$1
+    if [ "$ACCESS_CONFIRMED" = 1 ]; then
+        _uap=$(undo_access_proof "$2" session)
+    elif [ "$NONINTERACTIVE" != 1 ]; then
+        undo_access_howto
+        confirm "Did the new login work, with that host key, and id -u print 0? (No, or no answer in $SSH_RB_SECONDS s, brings the access of before the uninstall back)" n ||
+            ssh_rollback_now restart "The new login was not confirmed: the access of before the uninstall is back"
+        _uap=$(undo_access_proof "$2" any)
+    else
+        _uap="nothing was confirmed yet"
+    fi
+    if [ -n "$_uap" ]; then
+        warn "The new access is not shown: $_uap"
+        undo_access_wait
+        return 3
+    fi
+    ssh_rollback_disarm
+    undo_put_note "$UNDO_ACCESS" confirmed || die "Could not record the confirmed access (a full disk?): run uninstall --apply --access-confirmed again"
+    ok "The new login is shown: the access is as it was before the installation"
+    return 0
+}
+undo_access_wait() {
+    warn "The access is as it was before the installation, and a new login has to show it within $SSH_RB_SECONDS s of the change:"
+    undo_access_howto
+    note "Then, in that new session: sh install.sh uninstall --apply --access-confirmed (it finishes the uninstall)."
+    note "Without it, the access of before the uninstall comes back by itself, and uninstall --apply changes it again."
+}
+# undo_admin_goes: uninstall would take away an administrative way in that the installation gave: an account it created (not
+# the receiver), the sudo membership it gave, or keys it wrote for an account. Root may have been closed meanwhile by something
+# else (another drop-in), so that way in may be the last one.
+undo_admin_goes() {
+    for _uag in $(undo_lines user | awk '{ print $1 }'); do
+        [ "$_uag" = "$CERT_USER" ] || ! id "$_uag" >/dev/null 2>&1 || return 0
+    done
+    for _uag in $(undo_lines group | awk '{ print $1 ":" $2 }'); do
+        ! printf ' %s ' "$(id -Gn "${_uag%%:*}" 2>/dev/null)" | grep -q " ${_uag#*:} " || return 0
+    done
+    for _uag in $(undo_lines after | awk '$1 ~ /\/\.ssh\/authorized_keys$/ { print $1 }'); do
+        case $_uag in "/home/$CERT_USER/"*) continue ;; esac
+        [ ! -e "$R$_uag" ] || return 0
+    done
+    # The mode or owner of a login path (~/.ssh, the home above it) that goes back: with StrictModes it may close that login.
+    while read -r _uag _uagm _uagu _uagg _; do
+        case $_uag in ''|"/home/$CERT_USER"|"/home/$CERT_USER/"*) continue ;; */.ssh) ;; *) [ -d "$R$_uag/.ssh" ] || continue ;; esac
+        [ ! -d "$R$_uag" ] || [ "$(stat -c '%a %u %g' "$R$_uag" 2>/dev/null)" = "$_uagm $_uagu $_uagg" ] || return 0
+    done <<EOF
+$(undo_lines dirmeta)
+EOF
+    return 1
+}
+# undo_access_settle: nothing of the access changes under a rollback. When an administrative way in of the installation goes
+# next, a new login has to show the access of before the installation first (undo_access_prove); otherwise it is as before.
+undo_access_settle() {
+    if ! undo_admin_goes; then
+        undo_put_note "$UNDO_ACCESS" confirmed || die "Could not record the access (a full disk?); nothing more was changed"
+        return 0
+    fi
+    _uast=$(date +%s)
+    undo_put_note "$UNDO_ACCESS" "proof $_uast" || die "Could not record the access (a full disk?); nothing more was changed"
+    undo_access_prove "$_uast"
+}
+# undo_access_prove T0: a login accepted at T0 or later shows the access of before the installation (0); 3 while it does not.
+undo_access_prove() {
+    if [ "$ACCESS_CONFIRMED" = 1 ]; then
+        _uap=$(undo_access_proof "$1" session)
+    elif [ "$NONINTERACTIVE" != 1 ]; then
+        undo_access_howto
+        if confirm "Did the new login work, with that host key, and id -u print 0?" n; then _uap=$(undo_access_proof "$1" any)
+        else _uap="the new login was not confirmed"; fi
+    else
+        _uap="nothing was confirmed yet"
+    fi
+    if [ -n "$_uap" ]; then
+        warn "The access of before the installation is not shown: $_uap"
+        warn "The administrative access the installation gave (accounts, keys, sudo) stays until a new login shows it, since it may be the last way in:"
+        undo_access_howto
+        note "Then, in that new session: sh install.sh uninstall --apply --access-confirmed (it finishes the uninstall)."
+        return 3
+    fi
+    undo_put_note "$UNDO_ACCESS" confirmed || die "Could not record the confirmed access (a full disk?): run uninstall --apply --access-confirmed again"
+    ok "The new login is shown: the access is as it was before the installation"
+}
+undo_access_back() {
+    sect "Access: SSH and UFW"
+    UNDO_ACCESS_KEPT=0
+    _uas=$(cat "$UNDO_ACCESS" 2>/dev/null) || _uas=
+    if [ "$_uas" = confirmed ]; then ok "the access is as it was before the installation (shown by a new login)"; return 0; fi
+    _uab=
+    for _uaf in $SSH_RB_FILES; do
+        undo_has after "$_uaf" || continue
+        undo_fate "$_uaf"; case $UF in keep|bad) _uab="$_uab $_uaf" ;; esac
+    done
+    if [ -n "$_uab" ] && { [ -z "$_uas" ] || [ "${_uas%% *}" = proof ]; }; then
+        UNDO_ACCESS_KEPT=1
+        undo_left "the access (SSH and UFW) stays as it is: changed by something else after the installation had written it:$_uab"
+        return 0
+    fi
+    if [ "$UNDO_RUN" = plan ]; then
+        case $_uas in
+            armed\ *|changed\ *) note "an uninstall changed the access and waits for a new login to show it (or for its rollback): --apply goes on with that" ;;
+        esac
+        _uarisk=0; ! undo_access_risky || _uarisk=1
+        _ual0=$UNDO_LEFT
+        undo_ufw_back
+        # shellcheck disable=SC2086
+        undo_files $SSH_RB_FILES
+        if [ "$_uarisk" = 0 ] && [ "$UNDO_LEFT" != "$_ual0" ] && undo_admin_goes; then
+            # As --apply: while UFW is not back, the administrative access of the installation stays.
+            UNDO_ACCESS_KEPT=1
+            undo_left "the administrative access the installation gave (accounts, keys, sudo): it stays until UFW is back and a new login shows the access of before the installation"
+        elif [ "$_uarisk" = 1 ]; then
+            note "--apply changes the access under a rollback timer ($SSH_RB_SECONDS s, it counts again after a reboot), then a new login has to show it:"
+            undo_access_howto
+            note "Without a terminal, run in that new session: sh install.sh uninstall --apply --access-confirmed"
+        elif undo_admin_goes; then
+            note "before the administrative access the installation gave (accounts, keys, sudo) goes, a new login of root has to show the access of before the installation:"
+            undo_access_howto
+            note "Without a terminal, run in that new session: sh install.sh uninstall --apply --access-confirmed"
+        fi
+        return 0
+    fi
+    exec 8>>"$R$SSH_RB_LOCK" || die "Cannot open $SSH_RB_LOCK; nothing more was changed"
+    case $_uas in
+        proof\ *)
+            # Nothing of SSH changed, but an administrative way in of the installation goes next: a new login shows first.
+            # shellcheck disable=SC2086
+            set -- $_uas
+            case ${2:-} in ''|*[!0-9]*) die "The state of the access change cannot be read (${UNDO_ACCESS#"$R"}); nothing more was changed" ;; esac
+            undo_access_prove "$2"
+            return $? ;;
+        armed\ *|changed\ *)
+            # shellcheck disable=SC2086
+            set -- $_uas
+            case ${2:-}:${3:-0} in *[!0-9:]*|:*) die "The state of the access change cannot be read (${UNDO_ACCESS#"$R"}); nothing more was changed" ;; esac
+            _uat0=$2; _uat1=${3:-}
+            _uars=$(ssh_rb_state)
+            if [ "$_uars" = keep ]; then
+                # Confirmed by a run that stopped before it said so here.
+                if flock -n 8; then ssh_rollback_cleanup || warn "The rollback of the confirmed access could not be cleaned up; a later timer run cleans up without restoring"; flock -u 8; fi
+                undo_put_note "$UNDO_ACCESS" confirmed || die "Could not record the confirmed access (a full disk?); run again"
+                return 0
+            fi
+            if [ "$_uars" = pending ] && [ ! -e "$R$SSH_RB_DIR/done" ] && [ ! -f "$R$SSH_RB_DIR.completed" ]; then
+                if [ "$1" = armed ]; then
+                    flock 8 || die "Cannot lock the SSH rollback; nothing more was changed"
+                    ssh_rollback_now restart "An interrupted uninstall had not finished changing the access: the access of before the uninstall is back. Run uninstall --apply again"
+                fi
+                undo_access_confirm "$_uat0" "$_uat1"
+                return $?
+            fi
+            if [ "$_uars" = rollback ] && [ -f "$R$SSH_RB_DIR/done" ]; then
+                flock -n 8 || die "An SSH change or its rollback is in progress; nothing more was changed"
+                ssh_rollback_cleanup_restored || die "Could not verify or clean up the completed SSH rollback; see $LOG_FILE"
+                flock -u 8
+            elif [ -d "$R$SSH_RB_DIR" ] && [ ! -f "$R$SSH_RB_DIR.completed" ]; then
+                die "The automatic rollback of the access started and did not finish ($SSH_RB_DIR): check SSH from the console; nothing more was changed"
+            fi
+            warn "The new access was not shown in time: the automatic rollback brought the access of before the uninstall back. It is changed again now"
+            rm -f "$UNDO_ACCESS" ;;
+    esac
+    if [ -n "$_uab" ]; then
+        UNDO_ACCESS_KEPT=1
+        undo_left "the access (SSH and UFW) stays as it is: changed by something else after the installation had written it:$_uab"
+        return 0
+    fi
+    if ! undo_access_pending; then
+        undo_access_settle
+        return $?
+    fi
+    if ! undo_access_risky; then
+        _ual0=$UNDO_LEFT
+        undo_ufw_back
+        if [ "$UNDO_LEFT" != "$_ual0" ]; then
+            # UFW is not back yet (a later run tries again): the access is not as before, so no new login can show it, and the
+            # administrative access of the installation stays with it, whatever is removed besides.
+            if undo_admin_goes; then
+                UNDO_ACCESS_KEPT=1
+                undo_left "the administrative access the installation gave (accounts, keys, sudo): it stays until UFW is back and a new login shows the access of before the installation"
+            fi
+            return 0
+        fi
+        undo_access_settle
+        return $?
+    fi
+    command -v systemctl >/dev/null 2>&1 && command -v flock >/dev/null 2>&1 ||
+        die "systemctl and flock are needed to change the access under a rollback; nothing more was changed"
+    [ "$ACCESS_CONFIRMED" != 1 ] ||
+        die "--access-confirmed confirms a change of the access that a run of uninstall --apply made; there is none waiting. Run uninstall --apply first; nothing more was changed"
+    ssh_rollback_ready
+    # When UFW stays on, the rules for SSH that go come back with a rollback (fixed words: a port and tcp).
+    SSH_RB_EXTRA=
+    if ! undo_has ufwon ufw && command -v ufw >/dev/null 2>&1 && [ "$(ufw_state)" != inactive ]; then
+        for _uar in $(undo_lines ufw | awk '$1 == "add" { print $2 }'); do
+            case $_uar in [0-9]*/tcp) case ${_uar%/tcp} in *[!0-9]*) continue ;; esac ;; *) continue ;; esac
+            ufw_has "$_uar" && SSH_RB_EXTRA="${SSH_RB_EXTRA}ufw allow '$_uar' >/dev/null 2>&1 || ok=0$NL"
+        done
+    fi
+    ssh_rollback_prepare || die "Could not save the access for the rollback; nothing more was changed"
+    SSH_RB_EXTRA=
+    if ! ssh_rollback_arm || ! ssh_rb_record pending; then
+        ssh_rollback_cleanup || warn "Could not remove the unused rollback plan; inspect $SSH_RB_DIR from the console"
+        die "Could not arm the automatic rollback; nothing more was changed"
+    fi
+    _cl_t0=$(date +%s)
+    undo_put_note "$UNDO_ACCESS" "armed $_cl_t0" || ssh_rollback_now restart "Could not record the access change (a full disk?); nothing of the access was changed"
+    note "automatic rollback armed: unless a new login shows the new access, the access of before the uninstall comes back in $SSH_RB_SECONDS s"
+    _ual0=$UNDO_LEFT
+    undo_ufw_back
+    # shellcheck disable=SC2086
+    undo_files $SSH_RB_FILES
+    [ "$UNDO_LEFT" = "$_ual0" ] || ssh_rollback_now restart "Part of the access could not be put back; the access of before the uninstall is back"
+    sshd -t || ssh_rollback_now norestart "sshd -t refuses the SSH configuration from before the installation; the access of before the uninstall is back"
+    ! undo_sshd_differs || ssh_rollback_now norestart "sshd -T does not show the login settings it showed before the installation (see the record); the access of before the uninstall is back"
+    systemctl restart ssh 2>/dev/null || systemctl restart sshd || ssh_rollback_now restart "Could not restart SSH; the access of before the uninstall is back"
+    ssh_service_active || ssh_rollback_now restart "sshd is not running after the restart; the access of before the uninstall is back"
+    _uat1=$(date +%s)
+    undo_put_note "$UNDO_ACCESS" "changed $_cl_t0 $_uat1" || ssh_rollback_now restart "Could not record the access change (a full disk?); the access of before the uninstall is back"
+    flock -u 8 || ssh_rollback_now restart "Could not release the SSH rollback lock; the access of before the uninstall is back"
+    undo_access_confirm "$_cl_t0" "$_uat1"
+}
+
+# What stays on purpose, said by --plan and at the end of --apply.
+undo_exceptions() {
+    sect "What stays on purpose"
+    _uep=$(undo_lines packages | head -n 1)
+    if [ -n "$_uep" ] && [ -f "$UNDO_DATA/$_uep" ] && command -v dpkg-query >/dev/null 2>&1; then
+        _uea=$(dpkg-query -W -f '${db:Status-Abbrev} ${binary:Package}\n' 2>/dev/null | awk '$1 == "ii" { print $2 }' | LC_ALL=C sort -u |
+            awk 'NR == FNR { b[$0] = 1; next } !($0 in b)' "$UNDO_DATA/$_uep" - | tr '\n' ' ')
+        [ -z "$_uea" ] || undo_keep "packages the installation installed (not removed): $_uea"
+        _ueo=
+        for _uex in $_uea; do
+            case $_uex in docker-ce*|containerd.io|docker-*-plugin|nginx|nginx-*|haproxy) _ueo="$_ueo $_uex" ;; esac
+        done
+        [ -z "$_ueo" ] || undo_keep "once their apt sources are gone, these get no more updates:$_ueo"
+    fi
+    undo_keep "upgraded packages, the kernel, the package and image caches (the image remnawave/node), the journals (${LOG_FILE_REAL#"$R"})"
+    undo_keep "the BBR module stays loaded until a reboot; runtime files under /run (the locks of the installer) go at the next reboot"
+    if undo_has after /etc/systemd/journald.conf.d/99-sw.conf; then
+        undo_keep "journal archives that journald removed under the size limit of the installation (SystemMaxUse) do not come back"
+    fi
+    undo_keep "a receipt of the uninstall: ${UNDO_RECEIPT#"$R"}"
+}
+
+# The accounts the installation created: the files it put in their homes are gone by now (copies of /etc/skel go too); an
+# account whose home or certificate directory holds anything else, or whose user ID is not the recorded one, stays. Then the
+# directories it created, deepest first.
+undo_dir_would_empty() {
+    # UDW_OURS=1: what stays in it is a file the installation wrote that stays on purpose (a key of the access that stays).
+    UDW_OURS=0
+    for _udw in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        [ -e "$_udw" ] || [ -L "$_udw" ] || continue
+        _udp=${_udw#"$R"}
+        if [ -d "$_udw" ] && [ ! -L "$_udw" ] && undo_has dir "$_udp"; then undo_dir_would_empty "$_udw" "${2:-}" || return 1; continue; fi
+        if [ "$UNDO_RUN" = plan ] && undo_has after "$_udp"; then
+            undo_fate "$_udp"; [ "$UF" = back ] && [ "$UB_SIG" = absent ] && continue
+        fi
+        [ -n "${2:-}" ] && [ -f "$_udw" ] && [ -f "$R/etc/skel/${_udw##*/}" ] && [ "$_udw" = "$1/${_udw##*/}" ] &&
+            runuser -u "$2" -- cat "$_udw" 2>/dev/null | cmp -s - "$R/etc/skel/${_udw##*/}" && continue
+        [ -n "${2:-}" ] && [ "$1" = "$(undo_home "$2")" ] && undo_login_trace "$_udw" && continue
+        ! undo_has after "$_udp" || UDW_OURS=1
+        return 1
+    done
+    return 0
+}
+# undo_home USER: the home directory of USER (under the root of the tests).
+undo_home() {
+    _uhd=$(getent passwd "$1" | cut -d: -f6)
+    case $_uhd in "$R"/*) ;; /*) _uhd=$R$_uhd ;; esac
+    printf '%s\n' "$_uhd"
+}
+# undo_login_trace PATH: what Ubuntu itself leaves in the home of an account on its login and first sudo, which the ssh step
+# asks for: the empty ~/.sudo_as_admin_successful, ~/.cache with nothing but the empty motd.legal-displayed (or nothing), and
+# ~/.bash_history. Regular files and a directory, no links; a marker that is not empty is not such a trace.
+undo_login_trace() {
+    [ ! -L "$1" ] || return 1
+    case ${1##*/} in
+        .sudo_as_admin_successful) [ -f "$1" ] && [ ! -s "$1" ] ;;
+        .bash_history) [ -f "$1" ] ;;
+        .cache)
+            [ -d "$1" ] || return 1
+            for _ult in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+                [ -e "$_ult" ] || [ -L "$_ult" ] || continue
+                [ "${_ult##*/}" = motd.legal-displayed ] && [ -f "$_ult" ] && [ ! -L "$_ult" ] && [ ! -s "$_ult" ] || return 1
+            done ;;
+        *) return 1 ;;
+    esac
+}
+undo_users_back() {
+    # The homes of the accounts that go, as "HOME USER" lines: their copies of /etc/skel go with them (in --plan they are still there).
+    UNDO_HOMES_GONE=
+    for _uun in $(undo_lines user | undo_reverse); do
+        id "$_uun" >/dev/null 2>&1 || continue
+        if [ "$UNDO_ACCESS_KEPT" = 1 ] && [ "$_uun" != "$CERT_USER" ]; then
+            undo_left "the account $_uun: it stays with the access that stays"; continue
+        fi
+        if ! undo_user_ours "$_uun"; then
+            undo_left "the account $_uun: not shown to be the one the installation created (its user ID is not the recorded one, or it does not carry the mark of the installation): it and its files are not touched"; continue
+        fi
+        _uuh=$(getent passwd "$_uun" | cut -d: -f6)
+        case $_uuh in "$R"/*) ;; /*) _uuh=$R$_uuh ;; esac
+        if [ "$_uun" = "$CERT_USER" ] && [ -d "$R$CERT_DIR" ] && ! undo_dir_would_empty "$R$CERT_DIR"; then
+            undo_left "the account $_uun: $CERT_DIR holds files that are not the installer's (delivered certificates)"; continue
+        fi
+        if [ -n "$_uuh" ] && [ -d "$_uuh" ]; then
+            if ! undo_has dir "${_uuh#"$R"}"; then
+                undo_left "the account $_uun: its home directory was not created by the installation"; continue
+            fi
+            if ! undo_dir_would_empty "$_uuh" "$_uun"; then
+                if [ "$UDW_OURS" = 1 ]; then undo_left "the account $_uun: its home directory holds files of the installation that stay"
+                else undo_left "the account $_uun: its home directory holds files that are not the installer's"; fi
+                continue
+            fi
+            for _uuf in "$_uuh"/* "$_uuh"/.[!.]*; do
+                [ -f "$_uuf" ] && [ ! -L "$_uuf" ] && [ -f "$R/etc/skel/${_uuf##*/}" ] || continue
+                undo_do "remove ${_uuf#"$R"} (a copy of /etc/skel)" undo_rm "$_uuf" "$_uun" || :
+            done
+            # What Ubuntu left there on the login and sudo of the account, as the account (no link is followed).
+            for _uuf in "$_uuh"/.sudo_as_admin_successful "$_uuh"/.bash_history "$_uuh"/.cache; do
+                [ -e "$_uuf" ] && undo_login_trace "$_uuf" || continue
+                if [ -d "$_uuf" ]; then
+                    undo_do "remove ${_uuf#"$R"} (left by the login of the account)" \
+                        runuser -u "$_uun" -- sh -c '[ ! -L "$1" ] && rm -f "$1/motd.legal-displayed" && rmdir "$1"' sh "$_uuf" || :
+                else
+                    undo_do "remove ${_uuf#"$R"} (left by the login of the account)" undo_rm "$_uuf" "$_uun" || :
+                fi
+            done
+            UNDO_HOMES_GONE="$UNDO_HOMES_GONE$_uuh $_uun$NL"
+        fi
+        undo_do "remove the account $_uun (created by the installation)" userdel "$_uun" || :
+    done
+    for _uun in $(undo_lines group | awk '{ print $1 ":" $2 }'); do
+        printf ' %s ' "$(id -Gn "${_uun%%:*}" 2>/dev/null)" | grep -q " ${_uun#*:} " || continue
+        if undo_has user "${_uun%%:*}" && ! undo_user_ours "${_uun%%:*}"; then
+            undo_left "${_uun%%:*} stays in the group ${_uun#*:}: not the account the installation created"; continue
+        fi
+        if [ "$UNDO_ACCESS_KEPT" = 1 ]; then
+            undo_left "${_uun%%:*} stays in the group ${_uun#*:}: it stays with the access that stays"; continue
+        fi
+        undo_do "take ${_uun%%:*} out of the group ${_uun#*:} again" gpasswd -d "${_uun%%:*}" "${_uun#*:}" || :
+    done
+}
+# undo_dir_account DIR: the account the installation created that still exists and has its home at DIR, or under it (~/.ssh).
+undo_dir_account() {
+    for _uda in $(undo_lines user | awk '{ print $1 }'); do
+        id "$_uda" >/dev/null 2>&1 || continue
+        _udh=$(getent passwd "$_uda" | cut -d: -f6); _udh=${_udh#"$R"}
+        [ -n "$_udh" ] && [ "$_udh" != / ] || continue
+        case $1 in "$_udh"|"$_udh"/*) printf '%s\n' "$_uda"; return 0 ;; esac
+    done
+    return 1
+}
+undo_dirs_back() {
+    for _udd in $(undo_lines dir | undo_reverse); do
+        [ -d "$R$_udd" ] && [ ! -L "$R$_udd" ] || continue
+        _udu=$(printf '%s' "$UNDO_HOMES_GONE" | awk -v h="$R$_udd" '$1 == h { print $2; exit }')
+        if undo_dir_would_empty "$R$_udd" "$_udu"; then undo_do "remove the directory $_udd (created by the installation)" rmdir "$R$_udd" || :
+        elif _udk=$(undo_dir_account "$_udd"); then undo_left "$_udd: it stays with the account $_udk"
+        elif [ "$UDW_OURS" = 1 ]; then undo_left "$_udd: a directory the installation created holds files of the installation that stay"
+        else undo_left "$_udd: a directory the installation created holds files that are not the installer's"; fi
+    done
+    _udm=$(undo_lines dirmeta)
+    while read -r _udd _udmm _udmu _udmg _udmi; do
+        [ -n "$_udd" ] && { [ -e "$R$_udd" ] || [ -L "$R$_udd" ]; } || continue
+        # The way to the keys of the access that stays (~/.ssh and the home above it) keeps its mode and owner, whether or not
+        # the key file changed: sshd with StrictModes would refuse the keys otherwise, and that may be the only administrative login.
+        if [ "$UNDO_ACCESS_KEPT" = 1 ] && { case $_udd in */.ssh) true ;; *) [ -d "$R$_udd/.ssh" ] ;; esac; }; then
+            undo_left "$_udd: its mode and owner stay with the keys of the access that stays"
+            continue
+        fi
+        if [ -L "$R$_udd" ] || [ ! -d "$R$_udd" ] || [ "$(stat -c '%d:%i' "$R$_udd" 2>/dev/null)" != "${_udmi:-none}" ]; then
+            undo_left "$_udd: not the directory whose mode and owner the installation changed (replaced, or a link): its mode and owner are not changed"
+            continue
+        fi
+        [ "$(stat -c '%a %u %g' "$R$_udd" 2>/dev/null)" != "$_udmm $_udmu $_udmg" ] || continue
+        # In the directory itself (cd -P, then the same device and inode again): a link put there meanwhile changes nothing. The
+        # owner first: a change of owner may clear set-ID bits, which the mode then gives back exactly.
+        # shellcheck disable=SC2016
+        undo_do "$_udd: mode and owner as before the installation" \
+            sh -c 'cd -P "$1" && [ "$(stat -c %d:%i .)" = "$2" ] && chown "$4" . && chmod "$3" .' sh "$R$_udd" "$_udmi" "$_udmm" "$_udmu:$_udmg" || :
+    done <<EOF
+$_udm
+EOF
+}
+
+# undo_identity: the record is this server's and complete. Prints why not.
+undo_identity() {
+    undo_safe || { echo "the record directory ${UNDO_DIR#"$R"} is not safe (a link, or not owned by root)"; return 1; }
+    [ "$(undo_meta format)" = "$UNDO_FORMAT" ] || { echo "the record has another format than this installer reads"; return 1; }
+    [ "$(undo_meta machine)" = "$(undo_machine_sig)" ] || { echo "the record was made on another server (the machine ID differs)"; return 1; }
+    undo_host_keys_kept || { echo "an SSH host key this server had when the installation began is gone or changed, so a new login could not show the access of before (put the old host keys back)"; return 1; }
+    undo_word "$(undo_meta id)" || { echo "the record has no ID"; return 1; }
+}
+
+step_uninstall() {
+    # Without a record the journal is not opened either (see below).
+    if [ ! -e "$UNDO_META" ] && [ ! -L "$UNDO_META" ]; then LOG_FILE=/dev/null; fi
+    case $UNINSTALL_MODE in
+        plan) UNDO_RUN=plan; LOG_FILE=/dev/null; title "Uninstall plan (nothing is changed)" ;;
+        apply) UNDO_RUN=apply; title "Uninstall: the server as it was before the installation" ;;
+        *) die "uninstall needs --plan (what would be done; nothing is changed) or --apply (do it)" ;;
+    esac
+    # Without a record nothing is changed, not even the journal or the lock file (a server this installer never touched stays
+    # untouched). Only a receipt shows that the server is as before; without one "nothing to remove" would be a claim it cannot
+    # show (traces of an earlier version may not be recognisable), so that ends with exit code 1.
+    if [ ! -e "$UNDO_META" ] && [ ! -L "$UNDO_META" ]; then
+        LOG_FILE=/dev/null
+        _ust=$(undo_legacy_trace)
+        if [ -n "$_ust" ]; then
+            warn "A version of the installer before 1.3.0 worked on this server and left no record of the server before it"
+            note "first trace: $_ust"
+            note "Uninstall cannot restore this server (what came before is not known): nothing was changed. Reinstall the operating system to start clean"
+            return 1
+        fi
+        if [ -f "$UNDO_RECEIPT" ] && [ ! -L "$UNDO_RECEIPT" ]; then
+            ok "This installation was removed already ($(sed -n 's/^removed //p' "$UNDO_RECEIPT" | head -n 1)): nothing to do"
+            return 0
+        fi
+        warn "No record of an installation by this installer (1.3.0 or later) is on this server, and no receipt of an uninstall"
+        note "Uninstall cannot show what to restore: nothing was changed. If an earlier version of the installer worked here, its traces were not recognised; reinstall the operating system to start clean"
+        return 1
+    fi
+    [ "$UNDO_RUN" = plan ] || journal_and_lock
+    # A run that held the lock may have finished an uninstall between the check above and the lock: read it again under the lock.
+    if [ ! -e "$UNDO_META" ] && [ ! -L "$UNDO_META" ]; then
+        if [ -f "$UNDO_RECEIPT" ]; then ok "This installation was removed already: nothing to do"; return 0; fi
+        die "The record of the installation went while this run began; nothing was changed. Run uninstall --plan again"
+    fi
+    _usi=$(undo_identity) || { warn "Uninstall refuses: $_usi. Nothing was changed"; return 1; }
+    UNDO_ID=$(undo_meta id)
+    kv "Installation" "$UNDO_ID, version $(undo_meta artifact), begun $(undo_meta started)"
+    if [ "$UNDO_RUN" = apply ]; then
+        if apt_busy; then die "Another package manager is at work (apt, dpkg or unattended-upgrades): wait until it has finished, then run again; nothing was changed"; fi
+        if [ ! -e "$UNDO_ACCESS" ] && { [ "$(systemctl is-active "$SSH_RB_UNIT.timer" 2>/dev/null)" = active ] ||
+            [ "$(systemctl is-active "$SSH_RB_UNIT.service" 2>/dev/null)" = active ]; }; then
+            die "An automatic SSH rollback is still pending ($SSH_RB_UNIT.timer, at most $SSH_RB_SECONDS s): let it run or confirm its change first; nothing was changed"
+        fi
+        undo_put_note "$UNDO_BUSY" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" ||
+            die "Could not record that the uninstall begins (a full disk?); nothing was changed"
+        logf "=== uninstall of $UNDO_ID"
+    elif [ -e "$UNDO_BUSY" ]; then
+        note "an uninstall of this installation began $(cat "$UNDO_BUSY" 2>/dev/null) and has not finished: --apply goes on with it"
+    fi
+    undo_node_back
+    if [ -z "$UNDO_BLOCK" ]; then
+        undo_acl_back
+        undo_web_back
+        undo_system_back
+        undo_docker_back
+        if [ "$UNDO_RUN" = apply ]; then
+            undo_access_back; _usa=$?
+            [ "$_usa" = 0 ] || return "$_usa"
+        else
+            undo_access_back
+        fi
+        sect "Accounts, files and directories of the installation"
+        if [ "$UNDO_ACCESS_KEPT" = 1 ]; then
+            # The access stays whole: no SSH file goes back outside the rollback timer (the later pass over all files skips them).
+            UNDO_SEEN="$UNDO_SEEN $SSH_RB_FILES"
+            # The keys, the sudo membership and the accounts of the administrators stay with the access that stays: of the
+            # accounts it created and of those that were there (they may be the only administrative login left).
+            # Not the delivery key of the certificate receiver: it is no administrative access, and its account goes as usual.
+            for _usf in $(undo_lines after | awk -v c="/home/$CERT_USER/" '$1 ~ /\/\.ssh\/authorized_keys$/ && index($1, c) != 1 { print $1 }'); do
+                UNDO_SEEN="$UNDO_SEEN $_usf"
+            done
+        fi
+        # An account of the same name that replaced one the installation created is somebody else's: its files stay as they are.
+        for _usu in $(undo_lines user | awk '{ print $1 }'); do
+            id "$_usu" >/dev/null 2>&1 && ! undo_user_ours "$_usu" || continue
+            _ush=$(getent passwd "$_usu" | cut -d: -f6); _ush=${_ush#"$R"}
+            [ -n "$_ush" ] && [ "$_ush" != / ] || continue
+            for _usf in $(undo_lines after | awk -v d="$_ush/" 'index($1, d) == 1 { print $1 }'); do UNDO_SEEN="$UNDO_SEEN $_usf"; done
+        done
+        undo_files '*'
+        undo_users_back
+        undo_dirs_back
+        if [ "$UNDO_RUN" = apply ] && { [ -e "$R$SSH_RB_DIR" ] || [ -e "$R/etc/systemd/system/$SSH_RB_UNIT.timer" ] ||
+            [ -e "$R/etc/systemd/system/$SSH_RB_UNIT.service" ]; }; then
+            undo_left "the SSH rollback ($SSH_RB_DIR, $SSH_RB_UNIT.timer) is not cleaned up: its timer removes it, or remove it from the console once SSH works"
+        fi
+    fi
+    undo_exceptions
+    if [ "$UNDO_RUN" = plan ]; then
+        rule
+        if [ -n "$UNDO_BLOCK" ]; then warn "--apply would stop: $UNDO_BLOCK"; return 1; fi
+        if [ -n "$UNDO_LEFT" ]; then warn "--apply would leave what is marked \"stays\" (the result would be partial)"
+        else ok "--apply would put the server back as it was before the installation"; fi
+        return 0
+    fi
+    if [ -n "$UNDO_LEFT" ]; then
+        rule
+        warn "Uninstall is partial. What stays:"
+        printf '%s' "$UNDO_LEFT" | sed 's/^/     - /' >&2
+        note "The record stays: once what is named above is resolved, run sh install.sh uninstall --apply again"
+        logf "=== uninstall partial"
+        return 4
+    fi
+    rm -rf "$PENDING_DIR" "$STAGE_DIR" "$NODE_STATE" || die "Could not remove the state of the installer"
+    undo_put_note "$UNDO_RECEIPT" "removed $(date -u +%Y-%m-%dT%H:%M:%SZ) installation $UNDO_ID$(undo_held_units)" || die "Could not write the receipt (a full disk?)"
+    rm -rf "$UNDO_DIR" || die "Could not remove the record ${UNDO_DIR#"$R"}"
+    sync -f "$STATE_DIR" 2>/dev/null || :
+    rule
+    ok "The server is as it was before the installation (except what stays on purpose, listed above)"
+    logf "=== uninstall complete"
+    return 0
+}
+
 # ---------------------------------------------------------------- help and demonstration
 
 usage() {
@@ -4453,6 +6759,11 @@ ${C_Y}${C_B}Access and control${C_0}
   ${C_C}ssh${C_0}             administrator, keys, close root and password login once an administrator can log in (not in full)
   ${C_C}rename${C_0}          rename the node on this server (NODE_DOMAIN = new, RENAME_FROM, RENAME_ALIAS)
   ${C_C}verify${C_0}          read-only checks of a finished node (exit code 2 on a failure)
+${C_Y}${C_B}Uninstall${C_0}
+  ${C_C}uninstall --plan${C_0}   what uninstall would remove, put back, keep, and what blocks it (changes nothing)
+  ${C_C}uninstall --apply${C_0}  the server as before this installation; the same command goes on after an interruption
+                     (exit codes: 0 done, 1 refused or stopped, 3 a new login has to show the access, 4 partial)
+  ${C_C}uninstall --apply --access-confirmed${C_0}  run in the new SSH session that shows the access
 ${C_Y}${C_B}Help${C_0}
   ${C_C}menu${C_0}  ${C_C}help${C_0}  ${C_C}version${C_0}  ${C_C}demo${C_0} (shows the appearance, changes nothing)
 
@@ -4610,6 +6921,18 @@ lock_holders() {
         "$LOCK_FILE" "${_lh_list:-a process that has just ended (try again)}"
 }
 
+# journal_and_lock: the journal is open (mode 600) and this run holds the lock of the installer.
+journal_and_lock() {
+    mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$LOCK_FILE")" 2>/dev/null
+    ( umask 077; : >>"$LOG_FILE" ) 2>/dev/null || die "Cannot write the journal $LOG_FILE"
+    chmod 600 "$LOG_FILE" 2>/dev/null
+    # One installer at a time: two runs would write the same files.
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$LOCK_FILE" || die "Cannot open the lock file $LOCK_FILE"
+        flock -n 9 || die "Another run of the installer is in progress: $(lock_holders)"
+    fi
+}
+
 main() {
     ACTION=
     SW_ENV_FILE=${SW_ENV_FILE:-}
@@ -4619,9 +6942,12 @@ main() {
         case $1 in
             --env-file) [ $# -ge 2 ] || die "--env-file needs a file name"; SW_ENV_FILE=$2; shift 2 ;;
             --env-file=*) SW_ENV_FILE=${1#*=}; shift ;;
-            --secret-file) [ $# -ge 2 ] || die "--secret-file needs NAME=PATH"; secret_file_option "$2"; shift 2 ;;
-            --secret-file=*) secret_file_option "${1#*=}"; shift ;;
+            --secret-file) [ $# -ge 2 ] || die "--secret-file needs NAME=PATH"; secret_file_option "$2"; _opt_secret=1; shift 2 ;;
+            --secret-file=*) secret_file_option "${1#*=}"; _opt_secret=1; shift ;;
             --non-interactive) NONINTERACTIVE=1; shift ;;
+            --plan) UNINSTALL_MODE=plan; shift ;;
+            --apply) UNINSTALL_MODE=apply; shift ;;
+            --access-confirmed) ACCESS_CONFIRMED=1; shift ;;
             -h|--help) ACTION=help; shift ;;
             -V|--version) ACTION=version; shift ;;
             --) shift; break ;;
@@ -4642,13 +6968,24 @@ main() {
     esac
 
     case $ACTION in
-        menu|full|redeploy|preflight|base|system|hostname|firewall|fail2ban|docker|apiacl|certsync|nginx|haproxy|node|verify|ssh|rename) ;;
+        menu|full|redeploy|preflight|base|system|hostname|firewall|fail2ban|docker|apiacl|certsync|nginx|haproxy|node|verify|ssh|rename|uninstall) ;;
         *) die "Unknown action: $ACTION (help: sh install.sh help)" ;;
     esac
+    if [ "$ACTION" = uninstall ]; then
+        # --plan writes nothing, not even the journal.
+        [ "$UNINSTALL_MODE" = apply ] || LOG_FILE=/dev/null
+        [ -n "$UNINSTALL_MODE" ] || die "uninstall needs --plan (what would be done; nothing is changed) or --apply (do it)"
+        [ "$UNINSTALL_MODE" = apply ] || [ "$ACCESS_CONFIRMED" = 0 ] || die "--access-confirmed belongs to uninstall --apply"
+        [ -z "$SW_ENV_FILE" ] && [ -z "${_opt_secret:-}" ] ||
+            die "uninstall reads no parameters: it works from the record of the installation (no --env-file or --secret-file)"
+    elif [ -n "$UNINSTALL_MODE" ] || [ "$ACCESS_CONFIRMED" = 1 ]; then
+        die "--plan, --apply and --access-confirmed belong to the action uninstall"
+    fi
     [ "$RUN_UID" = 0 ] || [ -n "$R" ] || die "Root is needed: sudo sh install.sh $ACTION"
 
     # The read-only actions never ask anything, so they never need a terminal.
     case $ACTION in preflight|verify) NONINTERACTIVE=1 ;; esac
+    [ "$UNINSTALL_MODE" != plan ] || NONINTERACTIVE=1
     if [ "$NONINTERACTIVE" != 1 ]; then
         _tin=/dev/tty; _tout=/dev/tty
         if [ -n "$R" ]; then _tin=${SW_TTY_IN:-$_tin}; _tout=${SW_TTY_OUT:-$_tout}; fi
@@ -4660,14 +6997,9 @@ main() {
         die "The menu needs a terminal"
     fi
 
-    mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$LOCK_FILE")" 2>/dev/null
-    ( umask 077; : >>"$LOG_FILE" ) 2>/dev/null || die "Cannot write the journal $LOG_FILE"
-    chmod 600 "$LOG_FILE" 2>/dev/null
-    # One installer at a time: two runs would write the same files.
-    if command -v flock >/dev/null 2>&1; then
-        exec 9>"$LOCK_FILE" || die "Cannot open the lock file $LOCK_FILE"
-        flock -n 9 || die "Another run of the installer is in progress: $(lock_holders)"
-    fi
+    # Uninstall reads no parameter and no secret; --plan writes nothing, not even the journal (uninstall --apply opens it).
+    if [ "$ACTION" = uninstall ]; then step_uninstall; exit $?; fi
+    journal_and_lock
     if [ -r "$R/etc/os-release" ]; then
         case "${ID:-}" in ubuntu|debian) ;; *) warn "Written for Debian and Ubuntu, found: ${PRETTY_NAME:-unknown}" ;; esac
     fi
@@ -4686,8 +7018,9 @@ main() {
     case $ACTION in preflight|verify) ;; *) resolve_secret_files ;; esac
     apply_defaults
     validate_params
-    # A changing action starts from a clean installer state (staging copies and holds a killed run left are removed).
-    case $ACTION in preflight|verify) ;; *) state_clean ;; esac
+    # A changing action makes or checks the record of the server before the installation first, then starts from a clean
+    # installer state (staging copies and holds a killed run left are removed).
+    case $ACTION in preflight|verify) ;; *) undo_init; state_clean ;; esac
 
     case $ACTION in
         menu) menu ;;

@@ -44,7 +44,7 @@ NODE_PORT='62051'
 EOF
     run_inst_args --non-interactive --env-file "$T/p.env" hostname
     assert_rc 0
-    assert_called "hostnamectl set-hostname node1.example.com"
+    assert_called "hostnamectl set-hostname --static --transient node1.example.com"
     assert_contains "$R/etc/hosts" "192.0.2.10 node1.example.com node1"
 }
 
@@ -52,7 +52,7 @@ t_env_file_option_forms() {
     printf 'NODE_DOMAIN=node1.example.com\nNODE_IP=192.0.2.10\n' | write_env "$T/p.env"
     run_inst_args --non-interactive --env-file="$T/p.env" hostname
     assert_rc 0
-    assert_called "hostnamectl set-hostname node1.example.com"
+    assert_called "hostnamectl set-hostname --static --transient node1.example.com"
 }
 
 t_env_file_with_loose_mode_is_refused() {
@@ -61,7 +61,7 @@ t_env_file_with_loose_mode_is_refused() {
     run_inst_args --non-interactive --env-file "$T/p.env" hostname
     assert_rc 1
     assert_out "must have mode 600"
-    assert_not_called "hostnamectl set-hostname node1.example.com"
+    assert_not_called "hostnamectl set-hostname --static --transient node1.example.com"
 }
 
 t_env_file_is_never_executed() {
@@ -107,7 +107,7 @@ t_precedence_environment_then_file_then_saved() {
         "$SHELL_UNDER_TEST" "$INSTALLER" --non-interactive --env-file "$T/p.env" hostname >"$T/out" 2>"$T/err" </dev/null
     RC=$?
     assert_rc 0
-    assert_called "hostnamectl set-hostname env.example.com"
+    assert_called "hostnamectl set-hostname --static --transient env.example.com"
     assert_contains "$R/etc/hosts" "192.0.2.99 env.example.com env"
     # A host-only step does not persist a port override. Without a configured node,
     # the firewall can still use the port specified in the env file.
@@ -166,7 +166,7 @@ t_invalid_secret_is_not_echoed() {
 t_values_are_normalised() {
     run_inst hostname NODE_DOMAIN=Node1.EXAMPLE.com NODE_IP=" 192.0.2.10 "
     assert_rc 0
-    assert_called "hostnamectl set-hostname node1.example.com"
+    assert_called "hostnamectl set-hostname --static --transient node1.example.com"
     run_inst firewall PANEL_ALLOW_IP='192.0.2.20,198.51.100.7'
     assert_rc 0
     assert_called "ufw allow from 192.0.2.20 to any port 62050 proto tcp"
@@ -198,7 +198,7 @@ t_prompts_validate_and_retry() {
     assert_rc 0
     assert_out "Not valid"
     assert_out "A value is required"
-    assert_called "hostnamectl set-hostname node1.example.com"
+    assert_called "hostnamectl set-hostname --static --transient node1.example.com"
     assert_contains "$T/tty" "Node domain"
     # Without an answer the default (the address that matches the A record) is taken.
     assert_contains "$T/tty" "[192.0.2.10]"
