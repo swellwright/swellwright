@@ -1813,3 +1813,59 @@ t_uninstall_holds_no_docker_the_installation_did_not_install() {
     assert_not_called 'systemctl start docker.service'
     [ -f "$STATE/docker_inactive" ] || fail "the installation started a Docker of the operator"
 }
+
+# E1 (Ubuntu 24.04): the login and sudo that the ssh step asks of the administrator leave ~/.sudo_as_admin_successful and
+# ~/.cache/motd.legal-displayed (both empty) and ~/.bash_history in its home. For an account the installation created they go
+# with it; anything else in the home (also in ~/.cache) keeps it, and a resumed uninstall finishes once that is gone.
+t_uninstall_removes_the_login_traces_of_the_administrator_it_created() {
+    un_env
+    run_inst ssh SSH_PHASE=user NEW_USER=swadmin NEW_USER_PUBKEY="$KEY2" NEW_USER_PASSWORD=SENTINELadminPASSWORD9
+    assert_rc 0
+    run_ssh_confirmed root NEW_USER=swadmin NEW_USER_PUBKEY="$KEY2"
+    assert_rc 0
+    assert_file "$R/home/swadmin/.sudo_as_admin_successful"
+    assert_file "$R/home/swadmin/.cache/motd.legal-displayed"
+    printf 'other\n' >"$R/home/swadmin/.cache/other"
+    run_un uninstall --apply --non-interactive
+    assert_rc 3
+    un_login
+    : >"$STUB_LOG"
+    run_un uninstall --apply --access-confirmed
+    UN_CONN=
+    [ "$RC" = 4 ] || { cat "$T/out" "$T/err" >&2; fail "with a file of somebody else in ~/.cache: exit code $RC, expected 4"; }
+    assert_out "the account swadmin: its home directory holds files that are not the installer's"
+    assert_not_called 'userdel swadmin'
+    rm -f "$R/home/swadmin/.cache/other"
+    : >"$STUB_LOG"
+    run_un uninstall --apply --non-interactive
+    [ "$RC" = 0 ] || { cat "$T/out" "$T/err" >&2; fail "the resumed uninstall: exit code $RC"; }
+    assert_called 'userdel swadmin'
+    assert_no_file "$R/home/swadmin"
+    assert_no_secret SENTINELadminPASSWORD9
+}
+# A marker that is not empty, or a link, is not such a trace: the account stays.
+un_login_trace_not_ours() {
+    un_env
+    run_inst ssh SSH_PHASE=user NEW_USER=swadmin NEW_USER_PUBKEY="$KEY2" NEW_USER_PASSWORD=SENTINELadminPASSWORD9
+    assert_rc 0
+    run_ssh_confirmed root NEW_USER=swadmin NEW_USER_PUBKEY="$KEY2"
+    assert_rc 0
+    case $1 in
+        content) printf 'x\n' >"$R/home/swadmin/.sudo_as_admin_successful" ;;
+        link)
+            rm -f "$R/home/swadmin/.sudo_as_admin_successful"
+            ln -s "$R/etc/hostname" "$R/home/swadmin/.sudo_as_admin_successful" 2>/dev/null &&
+                [ -L "$R/home/swadmin/.sudo_as_admin_successful" ] || skip "this file system has no symbolic links" ;;
+    esac
+    run_un uninstall --apply --non-interactive
+    assert_rc 3
+    un_login
+    : >"$STUB_LOG"
+    run_un uninstall --apply --access-confirmed
+    UN_CONN=
+    [ "$RC" = 4 ] || { cat "$T/out" "$T/err" >&2; fail "$1: exit code $RC, expected 4"; }
+    assert_not_called 'userdel swadmin'
+    assert_out "the account swadmin: its home directory holds files that are not the installer's"
+}
+t_uninstall_keeps_an_account_whose_login_marker_is_not_empty() { un_login_trace_not_ours content; }
+t_uninstall_keeps_an_account_whose_login_marker_is_a_link() { un_login_trace_not_ours link; }

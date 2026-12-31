@@ -1207,6 +1207,20 @@ run_ssh_confirmed() {
         *)   printf '\n\n\n\ny\ny\n' ;;
     esac >"$T/confirm.in"
     run_inst ssh SSH_PHASE="$_rsc_phase" SW_NONINTERACTIVE=0 SW_TTY_IN="$T/confirm.in" SW_TTY_OUT="$T/tty" "$@"
+    # The confirmation is a login of the administrator with sudo: on Ubuntu that leaves its markers in the home (here of an
+    # account the installer created, the one with the comment of adduser).
+    _rsc_rc=$RC; _rsc_u=
+    for _rsc_a in "$@"; do case $_rsc_a in NEW_USER=*) _rsc_u=${_rsc_a#NEW_USER=} ;; esac; done
+    if [ "$_rsc_rc" = 0 ] && [ -n "$_rsc_u" ] && [ -f "$STATE/gecos_$_rsc_u" ]; then login_traces "$_rsc_u"; fi
+    RC=$_rsc_rc
+}
+# login_traces NAME: what Ubuntu leaves in the home of NAME on a login and its first sudo: ~/.sudo_as_admin_successful and
+# ~/.cache/motd.legal-displayed (both empty), and ~/.bash_history.
+login_traces() {
+    [ -d "$R/home/$1" ] || return 0
+    : >"$R/home/$1/.sudo_as_admin_successful"
+    mkdir -p "$R/home/$1/.cache"; : >"$R/home/$1/.cache/motd.legal-displayed"
+    printf 'sudo -i\n' >>"$R/home/$1/.bash_history"
 }
 
 # run_inst_args ARG...: the same with command line arguments and no default action.

@@ -6489,10 +6489,34 @@ undo_dir_would_empty() {
         fi
         [ -n "${2:-}" ] && [ -f "$_udw" ] && [ -f "$R/etc/skel/${_udw##*/}" ] && [ "$_udw" = "$1/${_udw##*/}" ] &&
             runuser -u "$2" -- cat "$_udw" 2>/dev/null | cmp -s - "$R/etc/skel/${_udw##*/}" && continue
+        [ -n "${2:-}" ] && [ "$1" = "$(undo_home "$2")" ] && undo_login_trace "$_udw" && continue
         ! undo_has after "$_udp" || UDW_OURS=1
         return 1
     done
     return 0
+}
+# undo_home USER: the home directory of USER (under the root of the tests).
+undo_home() {
+    _uhd=$(getent passwd "$1" | cut -d: -f6)
+    case $_uhd in "$R"/*) ;; /*) _uhd=$R$_uhd ;; esac
+    printf '%s\n' "$_uhd"
+}
+# undo_login_trace PATH: what Ubuntu itself leaves in the home of an account on its login and first sudo, which the ssh step
+# asks for: the empty ~/.sudo_as_admin_successful, ~/.cache with nothing but the empty motd.legal-displayed (or nothing), and
+# ~/.bash_history. Regular files and a directory, no links; a marker that is not empty is not such a trace.
+undo_login_trace() {
+    [ ! -L "$1" ] || return 1
+    case ${1##*/} in
+        .sudo_as_admin_successful) [ -f "$1" ] && [ ! -s "$1" ] ;;
+        .bash_history) [ -f "$1" ] ;;
+        .cache)
+            [ -d "$1" ] || return 1
+            for _ult in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+                [ -e "$_ult" ] || [ -L "$_ult" ] || continue
+                [ "${_ult##*/}" = motd.legal-displayed ] && [ -f "$_ult" ] && [ ! -L "$_ult" ] && [ ! -s "$_ult" ] || return 1
+            done ;;
+        *) return 1 ;;
+    esac
 }
 undo_users_back() {
     # The homes of the accounts that go, as "HOME USER" lines: their copies of /etc/skel go with them (in --plan they are still there).
@@ -6522,6 +6546,16 @@ undo_users_back() {
             for _uuf in "$_uuh"/* "$_uuh"/.[!.]*; do
                 [ -f "$_uuf" ] && [ ! -L "$_uuf" ] && [ -f "$R/etc/skel/${_uuf##*/}" ] || continue
                 undo_do "remove ${_uuf#"$R"} (a copy of /etc/skel)" undo_rm "$_uuf" "$_uun" || :
+            done
+            # What Ubuntu left there on the login and sudo of the account, as the account (no link is followed).
+            for _uuf in "$_uuh"/.sudo_as_admin_successful "$_uuh"/.bash_history "$_uuh"/.cache; do
+                [ -e "$_uuf" ] && undo_login_trace "$_uuf" || continue
+                if [ -d "$_uuf" ]; then
+                    undo_do "remove ${_uuf#"$R"} (left by the login of the account)" \
+                        runuser -u "$_uun" -- sh -c '[ ! -L "$1" ] && rm -f "$1/motd.legal-displayed" && rmdir "$1"' sh "$_uuf" || :
+                else
+                    undo_do "remove ${_uuf#"$R"} (left by the login of the account)" undo_rm "$_uuf" "$_uun" || :
+                fi
             done
             UNDO_HOMES_GONE="$UNDO_HOMES_GONE$_uuh $_uun$NL"
         fi
