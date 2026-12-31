@@ -88,7 +88,9 @@ function addPicker(current: PreviewScenarioName): void {
   }
   // A reload: the console reads the server of the scenario from the address, once.
   picker.addEventListener('change', () => {
-    window.location.assign(`${PAGE}?scenario=${picker.value}`);
+    // The name comes from the list by position, so no text of the page reaches the address.
+    const name = PREVIEW_SCENARIO_NAMES[picker.selectedIndex] ?? PREVIEW_SCENARIO_NAMES[0];
+    window.location.assign(`${PAGE}?scenario=${name}`);
   });
   document.body.append(picker);
 }
