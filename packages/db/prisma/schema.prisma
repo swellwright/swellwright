@@ -1858,6 +1858,7 @@ model EnrollmentPreflightAttempt {
   auditSeq            BigInt   @map("audit_seq")
 
   result EnrollmentPreflightResult?
+  stagePlans EnrollmentStagePlan[]
 
   @@index([serverId, requestedAt], map: "enrollment_preflight_attempts_server_idx")
   @@map("enrollment_preflight_attempts")
@@ -1880,4 +1881,130 @@ model EnrollmentPreflightResult {
   attempt EnrollmentPreflightAttempt @relation(fields: [attemptId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "enrollment_preflight_results_attempt_fkey")
 
   @@map("enrollment_preflight_results")
+}
+
+// ---- The right to one send of the first enrollment (ADR 0061, migration 20261231120000_enrollment_stage_guard) ----
+// History again: the runtime login adds rows and never changes or removes one, and there is no trigger. The guard of a
+// physical target is the unique `(slot, epoch)` of its attempts; an epoch above the first names the release of the one
+// before it; a release names an `abandon` event of its own attempt.
+
+/// What is to be placed, immutable. `planHash` is the SHA-256 of its canonical body; the same body is the same row.
+model EnrollmentStagePlan {
+  id                 String   @id @map("id") @db.Uuid
+  planHash           String   @unique(map: "enrollment_stage_plans_hash_key") @map("plan_hash") @db.VarChar(64)
+  serverId           String   @map("server_id") @db.Uuid
+  accessId           String   @map("access_id") @db.Uuid
+  destinationRevision Int     @map("destination_revision")
+  fingerprintSha256  String   @map("fingerprint_sha256") @db.VarChar(50)
+  secretId           String   @map("secret_id") @db.Uuid
+  secretRevision     Int      @map("secret_revision")
+  preflightAttemptId String   @map("preflight_attempt_id") @db.Uuid
+  artifactVersion    String   @map("artifact_version") @db.VarChar(40)
+  artifactSha256     String   @map("artifact_sha256") @db.VarChar(64)
+  windowNotBefore    DateTime @map("window_not_before") @db.Timestamptz(3)
+  windowNotAfter     DateTime @map("window_not_after") @db.Timestamptz(3)
+  evidence           Json
+  policy             Json
+  hostFacts          Json     @map("host_facts")
+  createdById        String   @map("created_by_id") @db.Uuid
+  createdByName      String?  @map("created_by_name") @db.VarChar(64)
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  auditSeq           BigInt   @map("audit_seq")
+
+  preflight EnrollmentPreflightAttempt @relation(fields: [preflightAttemptId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "enrollment_stage_plans_preflight_fkey")
+  attempts  EnrollmentStageAttempt[]
+
+  @@map("enrollment_stage_plans")
+}
+
+/// The binding of one physical target (a name the operator chose) to one generation of the control plane and one cluster.
+model EnrollmentStageTarget {
+  id         String   @id @map("id") @db.Uuid
+  slot       String   @db.VarChar(64)
+  generation Int
+  clusterId  String   @map("cluster_id") @db.VarChar(20)
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  auditSeq   BigInt   @map("audit_seq")
+
+  attempts EnrollmentStageAttempt[]
+
+  @@unique([slot, generation, clusterId], map: "enrollment_stage_targets_key")
+  @@unique([id, slot, generation], map: "enrollment_stage_targets_ref_key")
+  @@map("enrollment_stage_targets")
+}
+
+/// A reservation with its approval, and the guard of its target: `(slot, epoch)` is unique whatever the generation.
+model EnrollmentStageAttempt {
+  id                String    @id @map("id") @db.Uuid
+  requestId         String    @unique(map: "enrollment_stage_attempts_request_key") @map("request_id") @db.Uuid
+  /// SHA-256 of the canonical request, so the same ID with another body is told from a repeat.
+  requestDigest     String    @map("request_digest") @db.VarChar(64)
+  planId            String    @map("plan_id") @db.Uuid
+  targetId          String    @map("target_id") @db.Uuid
+  slot              String    @db.VarChar(64)
+  generation        Int
+  epoch             Int
+  prevEpoch         Int?      @map("prev_epoch")
+  /// The names the request used for the machine; all of them were aliases of `slot`.
+  serverId          String    @map("server_id") @db.Uuid
+  address           String    @db.VarChar(255)
+  fingerprintSha256 String    @map("fingerprint_sha256") @db.VarChar(50)
+  requestedById     String    @map("requested_by_id") @db.Uuid
+  approvedById      String    @map("approved_by_id") @db.Uuid
+  approvedByName    String?   @map("approved_by_name") @db.VarChar(64)
+  selfApproved      Boolean   @map("self_approved")
+  decidedAt         DateTime  @map("decided_at") @db.Timestamptz(3)
+  clockUncertaintyMs Int      @map("clock_uncertainty_ms")
+  auditSeq          BigInt    @map("audit_seq")
+
+  plan    EnrollmentStagePlan             @relation(fields: [planId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "enrollment_stage_attempts_plan_fkey")
+  target  EnrollmentStageTarget           @relation(fields: [targetId, slot, generation], references: [id, slot, generation], onDelete: Restrict, onUpdate: Restrict, map: "enrollment_stage_attempts_target_fkey")
+  prev    EnrollmentStageRelease?         @relation("StageAttemptPrev", fields: [slot, prevEpoch], references: [slot, epoch], onDelete: Restrict, onUpdate: Restrict, map: "enrollment_stage_attempts_prev_fkey")
+  events  EnrollmentStageEvent[]
+  /// At most one (the primary key of a release is the place of its attempt); a list because only a one-to-many relation needs no key of its own.
+  releases EnrollmentStageRelease[]       @relation("StageReleaseAttempt")
+
+  @@unique([slot, epoch], map: "enrollment_stage_attempts_guard_key")
+  @@unique([id, slot, epoch], map: "enrollment_stage_attempts_ref_key")
+  @@map("enrollment_stage_attempts")
+}
+
+/// One thing that happened to an attempt: the decision, `READY`, the one choice (`dispatch` or `abandon`), an observation,
+/// `lost`. `choiceKey` and `readyKey` equal the attempt's ID exactly for the choice and for `READY`: their unique keys
+/// are what allows one choice and one `READY` per attempt.
+model EnrollmentStageEvent {
+  id        String   @id @map("id") @db.Uuid
+  attemptId String   @map("attempt_id") @db.Uuid
+  seq       Int
+  kind      String   @db.VarChar(24)
+  choiceKey String?  @unique(map: "enrollment_stage_events_choice_key") @map("choice_key") @db.Uuid
+  readyKey  String?  @unique(map: "enrollment_stage_events_ready_key") @map("ready_key") @db.Uuid
+  body      Json
+  occurredAt DateTime @default(now()) @map("occurred_at") @db.Timestamptz(3)
+  auditSeq  BigInt   @map("audit_seq")
+
+  attempt  EnrollmentStageAttempt   @relation(fields: [attemptId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "enrollment_stage_events_attempt_fkey")
+  releases EnrollmentStageRelease[]
+
+  @@unique([attemptId, seq], map: "enrollment_stage_events_seq_key")
+  @@unique([id, attemptId, kind], map: "enrollment_stage_events_ref_key")
+  @@map("enrollment_stage_events")
+}
+
+/// The release of the guard of an attempt that abandoned its choice (nothing was sent). A lost attempt has none.
+model EnrollmentStageRelease {
+  slot       String   @db.VarChar(64)
+  epoch      Int
+  attemptId  String   @map("attempt_id") @db.Uuid
+  eventId    String   @map("event_id") @db.Uuid
+  kind       String   @db.VarChar(16)
+  releasedAt DateTime @default(now()) @map("released_at") @db.Timestamptz(3)
+  auditSeq   BigInt   @map("audit_seq")
+
+  attempt EnrollmentStageAttempt   @relation("StageReleaseAttempt", fields: [attemptId, slot, epoch], references: [id, slot, epoch], onDelete: Restrict, onUpdate: Restrict, map: "enrollment_stage_releases_attempt_fkey")
+  event   EnrollmentStageEvent     @relation(fields: [eventId, attemptId, kind], references: [id, attemptId, kind], onDelete: Restrict, onUpdate: Restrict, map: "enrollment_stage_releases_event_fkey")
+  next    EnrollmentStageAttempt[] @relation("StageAttemptPrev")
+
+  @@id([slot, epoch], map: "enrollment_stage_releases_pkey")
+  @@map("enrollment_stage_releases")
 }

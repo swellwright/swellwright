@@ -70,6 +70,9 @@ importers:
       '@swellwright/plugin-api':
         specifier: workspace:*
         version: link:../../packages/plugin-api
+      '@swellwright/policy':
+        specifier: workspace:*
+        version: link:../../packages/policy
       '@swellwright/remnawave':
         specifier: workspace:*
         version: link:../../packages/remnawave

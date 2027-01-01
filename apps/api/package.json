@@ -26,6 +26,7 @@
     "@swellwright/db": "workspace:*",
     "@swellwright/engine": "workspace:*",
     "@swellwright/plugin-api": "workspace:*",
+    "@swellwright/policy": "workspace:*",
     "@swellwright/remnawave": "workspace:*",
     "@swellwright/ssh": "workspace:*",
     "@swellwright/steps": "workspace:*",

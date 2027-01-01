@@ -1,5 +1,16 @@
 export { Database, type DatabaseOptions } from './database.js';
 export { DatabaseNotReadyError, type SchemaProblem } from './errors.js';
+export {
+  assertDurableCommit,
+  confirmIssueBarrier,
+  type DatabaseSession,
+  DatabaseSessionError,
+  durabilityProblem,
+  ISSUE_LOCK_NAME,
+  openDatabaseSession,
+  takeIssueLock,
+  WRITER_LOCK_NAME,
+} from './session.js';
 export { appliedMigrations, schemaProblem, shippedMigrations } from './migrations.js';
 export {
   applyRuntimeAcl,

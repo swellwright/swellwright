@@ -142,6 +142,9 @@ where only what a container without systemd and a user who is not `root` cannot 
 - **Covered:** the probe is run against a real `sshd` and a real `/bin/sh` by key login as an unprivileged user
   (`enrollment-preflight.integration.test.ts`, the `sshd` job of CI): it is read as a report and no file under the watched
   directories is newer than a marker taken before it. The script's POSIX syntax is checked on Linux (skipped on Windows).
+- **Observed on the disposable Ubuntu 24.04 server (acceptance of block 1):** the preflight's read of `NTPSynchronized` through
+  `timedatectl` woke `systemd-timedated` for about 30 seconds; the probe installed no service and changed no persistent
+  configuration. It was the only trace of the check seen on that server.
 - **Not proven:** the password login of `root` on **Ubuntu 24.04** through PAM, and the facts only `root` can read (the CI
   image is Ubuntu 26.04 and logs in by key); the script's behaviour on a real Ubuntu 24.04 server; the one-connection
   guarantee under a connection that is cut at the very moment of the deadline.

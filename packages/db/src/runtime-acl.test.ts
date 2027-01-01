@@ -4,6 +4,10 @@ import { readFile } from 'node:fs/promises';
 import { it } from 'node:test';
 
 import { ENROLLMENT_TABLES } from './enrollment-catalog.js';
+import {
+  ENROLLMENT_STAGE_RELATION_NAMES,
+  ENROLLMENT_STAGE_TABLES,
+} from './enrollment-stage-catalog.js';
 import { M4A_AUDIT_ROUTINE, M4A_ROUTINE, M4A_TABLES, m4aTriggers } from './m4a-catalog.js';
 import {
   applyRuntimeAcl,
@@ -104,6 +108,10 @@ function fixture() {
     enrollment_tables: ENROLLMENT_TABLES.length as number,
     enrollment_shape: true,
     enrollment_names_taken: true,
+    // The records of the right to one send (ADR 0061) are the newest: all five tables, exact, under their names.
+    enrollment_stage_tables: ENROLLMENT_STAGE_TABLES.length as number,
+    enrollment_stage_shape: true,
+    enrollment_stage_names_taken: true,
     history_shape: true,
   };
   const drop = (list: readonly { kind: string; name: string }[]) => {
@@ -112,8 +120,19 @@ function fixture() {
       if (index >= 0) objects.splice(index, 1);
     }
   };
-  /** The catalog before the newest migration: the enrollment tables are not there yet. */
+  /** The catalog before the newest migration: the five tables of the right to one send are not there yet. */
+  const withoutStage = () => {
+    drop(ENROLLMENT_STAGE_TABLES.map((name) => ({ kind: 'table', name })));
+    coordinator = {
+      ...coordinator,
+      enrollment_stage_tables: 0,
+      enrollment_stage_shape: false,
+      enrollment_stage_names_taken: false,
+    };
+  };
+  /** The catalog before that: the enrollment tables are not there yet either. */
   const withoutEnrollment = () => {
+    withoutStage();
     drop(ENROLLMENT_TABLES.map((name) => ({ kind: 'table', name })));
     coordinator = {
       ...coordinator,
@@ -184,7 +203,9 @@ function fixture() {
     refuseDefaults: () => {
       unsafeDefaults = true;
     },
-    /** The catalog before the newest migration: the current M4a catalog, without the enrollment tables. */
+    /** The catalog before the newest migration: the enrollment tables of ADR 0060, without the five of ADR 0061. */
+    withoutStage,
+    /** The catalog before that: the current M4a catalog, without the enrollment tables. */
     withoutEnrollment,
     /** The catalog before that: the send results as they were, without the indexes of the reads. */
     withoutReadIndexes,
@@ -217,6 +238,7 @@ it('accepts a genuinely empty scope only for preflight, and a complete owned cat
     launch_column: false,
     read_index_names_taken: false,
     enrollment_names_taken: false,
+    enrollment_stage_names_taken: false,
   });
   assert.equal(await assertRuntimeMigrationScope(empty.client, schema, role, 'preflight'), 'empty');
   await assert.rejects(assertRuntimeMigrationScope(empty.client, schema, role, 'reconcile'), {
@@ -231,8 +253,17 @@ it('accepts a genuinely empty scope only for preflight, and a complete owned cat
     await assertRuntimeMigrationScope(full.client, schema, role, 'reconcile'),
     'managed',
   );
-  // The newest migration adds the enrollment tables: without them the catalog is the layout before it, which
-  // reconcile does not accept.
+  // The newest migration adds the five tables of the right to one send: without them the catalog is the layout before
+  // it, which reconcile does not accept.
+  full.withoutStage();
+  assert.equal(
+    await assertRuntimeMigrationScope(full.client, schema, role, 'preflight'),
+    'pre_enrollment_stage_guard',
+  );
+  await assert.rejects(assertRuntimeMigrationScope(full.client, schema, role, 'reconcile'), {
+    reason: 'unexpected_catalog',
+  });
+  // The one before it adds the enrollment tables.
   full.withoutEnrollment();
   assert.equal(
     await assertRuntimeMigrationScope(full.client, schema, role, 'preflight'),
@@ -313,7 +344,14 @@ it('refuses, before the deploy, a name of an index of the reads that a relation 
           launch_column: false,
           read_index_names_taken: false,
           enrollment_names_taken: false,
+          enrollment_stage_names_taken: false,
         });
+      },
+    ],
+    [
+      'pre_enrollment_stage_guard',
+      (f) => {
+        f.withoutStage();
       },
     ],
     [
@@ -365,9 +403,20 @@ it('refuses, before the deploy, a name of an index of the reads that a relation 
     const free = fixture();
     to(free);
     assert.equal(await assertRuntimeMigrationScope(free.client, schema, role, 'preflight'), layout);
-    for (const name of ['read_index_names_taken', 'enrollment_names_taken'] as const) {
-      // The indexes of the reads are legitimately there in the layout right before the enrollment tables.
-      if (name === 'read_index_names_taken' && layout === 'pre_enrollment_preflight') continue;
+    for (const name of [
+      'read_index_names_taken',
+      'enrollment_names_taken',
+      'enrollment_stage_names_taken',
+    ] as const) {
+      // The indexes of the reads are legitimately there in the layouts right before the enrollment tables, and the
+      // tables of ADR 0060 in the layout right before the five of ADR 0061.
+      if (
+        name === 'read_index_names_taken' &&
+        (layout === 'pre_enrollment_preflight' || layout === 'pre_enrollment_stage_guard')
+      ) {
+        continue;
+      }
+      if (name === 'enrollment_names_taken' && layout === 'pre_enrollment_stage_guard') continue;
       const taken = fixture();
       to(taken);
       taken.coordinator({ [name]: true });
@@ -394,7 +443,65 @@ it('refuses, before the deploy, a name of an index of the reads that a relation 
       "WHERE c.relname IN ('enrollment_confirmations', 'enrollment_preflight_attempts', 'enrollment_preflight_results', 'enrollment_confirmations_pkey', 'enrollment_confirmations_key', 'enrollment_preflight_attempts_pkey', 'enrollment_preflight_attempts_request_key', 'enrollment_preflight_attempts_server_idx', 'enrollment_preflight_results_pkey')) AS enrollment_names_taken",
     ),
   );
+  assert.ok(
+    coordinator?.text.includes(
+      `WHERE c.relname IN (${ENROLLMENT_STAGE_RELATION_NAMES.map((name) => `'${name}'`).join(', ')})) AS enrollment_stage_names_taken`,
+    ),
+  );
+  assert.equal(ENROLLMENT_STAGE_RELATION_NAMES.length, 5 + 5 + 10);
   assert.equal(await assertRuntimeMigrationScope(f.client, schema, role, 'reconcile'), 'managed');
+});
+
+it('refuses half-present, drifted or misplaced records of the right to one send before Prisma', async () => {
+  for (const change of [
+    // One table of the five is missing.
+    (f: ReturnType<typeof fixture>) => {
+      f.objects.splice(
+        f.objects.findIndex(({ name }) => name === 'enrollment_stage_releases'),
+        1,
+      );
+      f.coordinator({ enrollment_stage_tables: ENROLLMENT_STAGE_TABLES.length - 1 });
+    },
+    // Present and complete in the inventory, but not the exact shape (a column, a CHECK, the guard's key, a trigger).
+    (f: ReturnType<typeof fixture>) => {
+      f.coordinator({ enrollment_stage_shape: false });
+    },
+    // The inventory says present, the catalog count says absent.
+    (f: ReturnType<typeof fixture>) => {
+      f.coordinator({ enrollment_stage_tables: 0 });
+    },
+    // A table of the five that is not owner-managed.
+    (f: ReturnType<typeof fixture>) => {
+      const index = f.objects.findIndex(({ name }) => name === 'enrollment_stage_attempts');
+      f.objects[index] = { kind: 'table', name: 'enrollment_stage_attempts', valid: false };
+    },
+    // The five tables without the exact enrollment records of ADR 0060 under them (a foreign key leads to them).
+    (f: ReturnType<typeof fixture>) => {
+      f.coordinator({ enrollment_shape: false });
+    },
+    // A table that is not one of the five, with a name of that family.
+    (f: ReturnType<typeof fixture>) => {
+      f.objects.push({ kind: 'table', name: 'enrollment_stage_extra', valid: true });
+    },
+  ]) {
+    const f = fixture();
+    change(f);
+    for (const phase of ['preflight', 'reconcile'] as const) {
+      await assert.rejects(assertRuntimeMigrationScope(f.client, schema, role, phase), {
+        reason: 'unexpected_catalog',
+      });
+    }
+    assert.equal(f.mutation(), undefined);
+  }
+  // A layout before them tolerates none of the tables, even one on its own.
+  for (const name of ENROLLMENT_STAGE_TABLES) {
+    const f = fixture();
+    f.withoutStage();
+    f.objects.push({ kind: 'table', name, valid: true });
+    await assert.rejects(assertRuntimeMigrationScope(f.client, schema, role, 'preflight'), {
+      reason: 'unexpected_catalog',
+    });
+  }
 });
 
 it('refuses half-present, drifted or misplaced enrollment records before Prisma', async () => {
@@ -666,6 +773,7 @@ it('allows a missing bundled runtime only for the read-only catalog check', asyn
     launch_column: false,
     read_index_names_taken: false,
     enrollment_names_taken: false,
+    enrollment_stage_names_taken: false,
   });
   assert.equal(
     await assertRuntimeMigrationScope(f.client, schema, role, 'bundled_preflight'),
@@ -717,12 +825,12 @@ it('refuses foreign, partial, incompatible history and unexpected catalog rows b
 it('explicitly covers exactly the Prisma models and keeps audit append-only', async () => {
   const prisma = await readFile(new URL('../prisma/schema.prisma', import.meta.url), 'utf8');
   const models = [...prisma.matchAll(/^model \w+ \{([\s\S]*?)^\}/gmu)];
-  assert.equal(models.length, 58);
+  assert.equal(models.length, 63);
   const tables = models.map((model) => /@@map\("([^"]+)"\)/u.exec(model[1] ?? '')?.[1]);
   assert.deepEqual(Object.keys(RUNTIME_TABLE_PRIVILEGES).sort(), tables.sort());
   assert.deepEqual(RUNTIME_TABLE_PRIVILEGES['audit_events'], ['SELECT', 'INSERT']);
   // The immutable copy-intent records and the M4a records are append-only for the runtime: no UPDATE, no DELETE.
-  for (const table of [...COPY_TABLES, ...M4A_TABLES]) {
+  for (const table of [...COPY_TABLES, ...M4A_TABLES, ...ENROLLMENT_STAGE_TABLES]) {
     assert.deepEqual(RUNTIME_TABLE_PRIVILEGES[table], ['SELECT', 'INSERT']);
   }
   assert.deepEqual(RUNTIME_MIGRATION_COLUMNS, ['migration_name', 'finished_at', 'rolled_back_at']);

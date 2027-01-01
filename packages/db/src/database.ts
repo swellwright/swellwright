@@ -10,6 +10,7 @@ import {
   shippedMigrations,
 } from './migrations.js';
 import { aclIdentifier, assertRuntimeAcl, RuntimeAclError } from './runtime-acl.js';
+import { type DatabaseSession, openDatabaseSession } from './session.js';
 
 const RUNTIME_PROBE_MS = 1500;
 const STATEMENT_TIMEOUT_MS = 1000;
@@ -56,12 +57,14 @@ export class Database {
   readonly client: PrismaClient;
   private readonly pool: pg.Pool;
   private readonly schema: string;
+  private readonly url: string;
   private closing: Promise<void> | undefined;
   private readonly connected = new Set<pg.PoolClient>();
   private readonly socketGraceMs: number;
 
   constructor(options: DatabaseOptions) {
     this.socketGraceMs = options.socketGraceMs ?? SOCKET_GRACE_MS;
+    this.url = options.url;
     const parsed = URL.parse(options.url);
     this.schema = options.schema ?? parsed?.searchParams.get('schema') ?? 'public';
     this.pool = new pg.Pool({
@@ -86,6 +89,14 @@ export class Database {
   /** The same schema Prisma uses, quoted for schema-qualified raw SQL. */
   get schemaIdentifier(): Prisma.Sql {
     return Prisma.raw(aclIdentifier(this.schema));
+  }
+
+  /**
+   * A connection of its own, outside the pool, that a permission to send can live and die with (ADR 0061). It refuses a
+   * cluster that cannot be identified or does not keep its commits durable.
+   */
+  openSession(): Promise<DatabaseSession> {
+    return openDatabaseSession(this.url, this.schema);
   }
 
   /** Resolves when the server answers a trivial query. */
