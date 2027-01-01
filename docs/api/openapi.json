@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Swellwright API",
-    "version": "0.37.0",
+    "version": "0.38.0",
     "description": "Deploy and operate Remnawave fleets. Unofficial community project.",
     "license": {
       "name": "AGPL-3.0-only",
@@ -9974,6 +9974,12 @@
           "enrollment.host_key.confirmed",
           "enrollment.preflight.intended",
           "enrollment.preflight.finished",
+          "enrollment.stage.planned",
+          "enrollment.stage.reserved",
+          "enrollment.stage.ready",
+          "enrollment.stage.dispatch_committed",
+          "enrollment.stage.abandoned",
+          "enrollment.stage.lost",
           "script.created",
           "script.updated",
           "script.deleted",

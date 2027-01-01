@@ -122,15 +122,17 @@ it('admits only the history matching the known structural layout', async () => {
   // Newest first: each predecessor layout is the shipped history without its newest migrations.
   const layouts = [
     ['managed', current],
-    ['pre_enrollment_preflight', current.slice(0, -1)],
-    ['pre_m4a_read_indexes', current.slice(0, -2)],
-    ['pre_m4a_send_results', current.slice(0, -3)],
-    ['pre_m4a_records', current.slice(0, -4)],
-    ['pre_artifact_copy_attempts', current.slice(0, -5)],
-    ['pre_snapshot_equality', current.slice(0, -6)],
-    ['pre_launch_attempts', current.slice(0, -7)],
+    ['pre_enrollment_stage_guard', current.slice(0, -1)],
+    ['pre_enrollment_preflight', current.slice(0, -2)],
+    ['pre_m4a_read_indexes', current.slice(0, -3)],
+    ['pre_m4a_send_results', current.slice(0, -4)],
+    ['pre_m4a_records', current.slice(0, -5)],
+    ['pre_artifact_copy_attempts', current.slice(0, -6)],
+    ['pre_snapshot_equality', current.slice(0, -7)],
+    ['pre_launch_attempts', current.slice(0, -8)],
   ] as const;
-  assert.equal(current.at(-1)?.name, '20261231000000_enrollment_preflight');
+  assert.equal(current.at(-1)?.name, '20261231120000_enrollment_stage_guard');
+  assert.equal(current.at(-2)?.name, '20261231000000_enrollment_preflight');
   const fake = (rows: readonly (typeof current)[number][]): RuntimeAclClient =>
     ({
       query(text: string) {

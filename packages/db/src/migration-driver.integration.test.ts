@@ -113,20 +113,30 @@ it(
 /** Build the old catalog and checksum history with pinned Prisma and the unedited SQL prefix. */
 async function deployPredecessor(
   owner: URL,
-  through: 'reads' | 'send' | 'records' | 'copy' | 'snapshot' | 'launch' | 'secrets',
+  through: 'preflight' | 'reads' | 'send' | 'records' | 'copy' | 'snapshot' | 'launch' | 'secrets',
 ): Promise<string[]> {
   const names = await shippedMigrations();
-  assert.equal(names.at(-1), '20261231000000_enrollment_preflight');
-  assert.equal(names.at(-2), '20261228120000_m4a_read_indexes');
-  assert.equal(names.at(-3), '20261228000000_m4a_send_results');
-  assert.equal(names.at(-4), '20261227000000_m4a_records');
-  assert.equal(names.at(-5), '20261201000000_artifact_copy_attempts');
-  assert.equal(names.at(-6), '20261129160000_panel_snapshot_equality');
-  assert.equal(names.at(-7), '20261128140000_command_launch_attempts');
-  assert.equal(names.at(-8), '20261126140000_secret_destinations');
+  assert.equal(names.at(-1), '20261231120000_enrollment_stage_guard');
+  assert.equal(names.at(-2), '20261231000000_enrollment_preflight');
+  assert.equal(names.at(-3), '20261228120000_m4a_read_indexes');
+  assert.equal(names.at(-4), '20261228000000_m4a_send_results');
+  assert.equal(names.at(-5), '20261227000000_m4a_records');
+  assert.equal(names.at(-6), '20261201000000_artifact_copy_attempts');
+  assert.equal(names.at(-7), '20261129160000_panel_snapshot_equality');
+  assert.equal(names.at(-8), '20261128140000_command_launch_attempts');
+  assert.equal(names.at(-9), '20261126140000_secret_destinations');
   const prefix = names.slice(
     0,
-    { reads: -1, send: -2, records: -3, copy: -4, snapshot: -5, launch: -6, secrets: -7 }[through],
+    {
+      preflight: -1,
+      reads: -2,
+      send: -3,
+      records: -4,
+      copy: -5,
+      snapshot: -6,
+      launch: -7,
+      secrets: -8,
+    }[through],
   );
   const root = await mkdtemp(join(tmpdir(), 'sw-coordinator-predecessor-'));
   const prisma = new URL('../prisma/', import.meta.url);
@@ -1133,7 +1143,8 @@ it(
       (
         await client.query<{ name: string }>(
           `SELECT c.relname::text AS name FROM pg_catalog.pg_class c
-            WHERE c.relnamespace = $1::regnamespace AND c.relname LIKE 'enrollment%' ORDER BY 1`,
+            WHERE c.relnamespace = $1::regnamespace AND c.relname LIKE 'enrollment%'
+              AND c.relname NOT LIKE 'enrollment\\_stage%' ORDER BY 1`,
           [schema],
         )
       ).rows.map(({ name }) => name);
@@ -1209,7 +1220,7 @@ it(
       const runtimeRole = aclIdentifier(decodeURIComponent(runtime.username));
       const grants = [`GRANT USAGE ON SCHEMA ${quoted} TO ${runtimeRole}`];
       for (const [table, rights] of Object.entries(RUNTIME_TABLE_PRIVILEGES)) {
-        if (TABLES.includes(table)) continue;
+        if (TABLES.includes(table) || table.startsWith('enrollment_stage_')) continue;
         grants.push(
           `GRANT ${rights.join(', ')} ON TABLE ${quoted}.${aclIdentifier(table)} TO ${runtimeRole}`,
         );
@@ -1363,6 +1374,234 @@ it(
       // A second run finds the managed layout and changes nothing.
       await runCoordinator(owner, runtime);
       assert.equal((await held()).length, 9);
+    } finally {
+      try {
+        if (created) await client.query(`DROP SCHEMA ${quoted} CASCADE`);
+      } finally {
+        await client.end();
+      }
+    }
+  },
+);
+
+it(
+  'upgrades the enrollment-preflight predecessor with the five tables of the right to one send, and nothing else',
+  { skip: requiresPostgres },
+  async () => {
+    assert.ok(ownerUrl && runtimeUrl);
+    const owner = new URL(ownerUrl);
+    const runtime = new URL(runtimeUrl);
+    const schema = `sw_test_stage_${randomBytes(6).toString('hex')}`;
+    owner.searchParams.set('schema', schema);
+    runtime.searchParams.set('schema', schema);
+    const client = new pg.Client({ connectionString: owner.href, connectionTimeoutMillis: 3_000 });
+    const quoted = aclIdentifier(schema);
+    const history = `${quoted}."_prisma_migrations"`;
+    const STAGE = [
+      'enrollment_stage_attempts',
+      'enrollment_stage_events',
+      'enrollment_stage_plans',
+      'enrollment_stage_releases',
+      'enrollment_stage_targets',
+    ];
+    const held = async (): Promise<string[]> =>
+      (
+        await client.query<{ name: string }>(
+          `SELECT c.relname::text AS name FROM pg_catalog.pg_class c
+            WHERE c.relnamespace = $1::regnamespace AND c.relname LIKE 'enrollment\\_stage%'
+              AND c.relkind = 'r' ORDER BY 1`,
+          [schema],
+        )
+      ).rows.map(({ name }) => name);
+    await client.connect();
+    let created = false;
+    try {
+      await client.query(`CREATE SCHEMA ${quoted}`);
+      created = true;
+      const prefix = await deployPredecessor(owner, 'preflight');
+      assert.equal(prefix.at(-1), '20261231000000_enrollment_preflight');
+      assert.deepEqual(await held(), []);
+      // A relation of the name of one of the new tables or their indexes, of any kind, would fail the migration inside the
+      // deploy and leave a failed row that blocks every retry: refused in preflight, with the history untouched.
+      const historyRows = async () =>
+        (
+          await client.query<Record<string, unknown>>(
+            `SELECT migration_name, checksum, finished_at, rolled_back_at, applied_steps_count
+               FROM ${history} ORDER BY migration_name`,
+          )
+        ).rows;
+      const kept = await historyRows();
+      for (const statement of [
+        [
+          'CREATE INDEX enrollment_stage_attempts_guard_key ON {S}.runs (id)',
+          'DROP INDEX {S}.enrollment_stage_attempts_guard_key',
+        ],
+        [
+          'CREATE SEQUENCE {S}.enrollment_stage_releases',
+          'DROP SEQUENCE {S}.enrollment_stage_releases',
+        ],
+        [
+          'CREATE TABLE {S}.enrollment_stage_plans_hash_key (a int)',
+          'DROP TABLE {S}.enrollment_stage_plans_hash_key',
+        ],
+      ] as const) {
+        await client.query(statement[0].replaceAll('{S}', quoted));
+        try {
+          let deployed = false;
+          await assert.rejects(
+            runCoordinator(owner, runtime, () => {
+              deployed = true;
+              assert.fail('Rejected preflight reached deploy.');
+            }),
+            { code: 'PREFLIGHT' },
+            statement[0],
+          );
+          assert.equal(deployed, false, statement[0]);
+          assert.deepEqual(await historyRows(), kept, statement[0]);
+        } finally {
+          await client.query(statement[1].replaceAll('{S}', quoted));
+        }
+      }
+      // The predecessor holds real rows (a server, a preflight intent); the upgrade touches neither, nor any right.
+      const populated = { server: randomUUID(), attempt: randomUUID() };
+      await client.query(
+        `INSERT INTO ${quoted}."servers" (id, name, address, updated_at)
+              VALUES ($1, 'stage-fixture', 'node.example.invalid', now())`,
+        [populated.server],
+      );
+      const fingerprint = `SHA256:${'A'.repeat(43)}`;
+      await client.query(
+        `INSERT INTO ${quoted}.enrollment_preflight_attempts
+           (id, request_id, server_id, access_id, destination_revision, fingerprint_sha256, script_sha256,
+            requested_by_id, audit_seq)
+         VALUES ($1, $2, $3, $4, 1, $5, $6, $7, 1)`,
+        [
+          populated.attempt,
+          randomUUID(),
+          populated.server,
+          randomUUID(),
+          fingerprint,
+          'a'.repeat(64),
+          randomUUID(),
+        ],
+      );
+      const runtimeRole = aclIdentifier(decodeURIComponent(runtime.username));
+      const grants = [`GRANT USAGE ON SCHEMA ${quoted} TO ${runtimeRole}`];
+      for (const [table, rights] of Object.entries(RUNTIME_TABLE_PRIVILEGES)) {
+        if (STAGE.includes(table)) continue;
+        grants.push(
+          `GRANT ${rights.join(', ')} ON TABLE ${quoted}.${aclIdentifier(table)} TO ${runtimeRole}`,
+        );
+      }
+      grants.push(
+        `REVOKE ALL PRIVILEGES ON TABLE ${history} FROM PUBLIC, ${runtimeRole}`,
+        `GRANT SELECT (${RUNTIME_MIGRATION_COLUMNS.map(aclIdentifier).join(', ')}) ON TABLE ${history} TO ${runtimeRole}`,
+      );
+      await client.query(grants.join(';\n'));
+      const survives = async () => ({
+        servers: (await client.query(`SELECT * FROM ${quoted}."servers" ORDER BY id`)).rows,
+        attempts: (
+          await client.query(`SELECT * FROM ${quoted}.enrollment_preflight_attempts ORDER BY id`)
+        ).rows,
+        rights: (
+          await client.query<{ name: string; acl: string | null }>(
+            `SELECT c.relname::text AS name, c.relacl::text AS acl FROM pg_catalog.pg_class c
+              WHERE c.relnamespace = $1::regnamespace AND c.relkind IN ('r', 'S', 'i')
+                AND c.relname NOT LIKE 'enrollment\\_stage%' ORDER BY 1`,
+            [schema],
+          )
+        ).rows,
+      });
+      const before = await survives();
+      assert.equal(before.attempts.length, 1);
+      assert.ok(before.rights.some(({ acl }) => acl !== null));
+      await runCoordinator(owner, runtime);
+      assert.deepEqual(
+        await survives(),
+        before,
+        'rows and rights of the predecessor are as they were',
+      );
+      assert.deepEqual(await held(), STAGE);
+      const applied = await client.query<{ migration_name: string }>(
+        `SELECT migration_name FROM ${history} ORDER BY migration_name`,
+      );
+      assert.deepEqual(
+        applied.rows.map(({ migration_name }) => migration_name),
+        await shippedMigrations(),
+      );
+      for (const name of STAGE) {
+        assert.deepEqual(
+          (await client.query(`SELECT count(*)::int AS n FROM ${quoted}.${aclIdentifier(name)}`))
+            .rows,
+          [{ n: 0 }],
+          name,
+        );
+      }
+      // The runtime login adds history and cannot change or remove it, whatever the table.
+      const login = new pg.Client({
+        connectionString: runtime.href,
+        connectionTimeoutMillis: 3_000,
+      });
+      await login.connect();
+      try {
+        const plan = randomUUID();
+        await login.query(
+          `INSERT INTO ${quoted}.enrollment_stage_plans
+             (id, plan_hash, server_id, access_id, destination_revision, fingerprint_sha256, secret_id,
+              secret_revision, preflight_attempt_id, artifact_version, artifact_sha256, window_not_before,
+              window_not_after, evidence, policy, host_facts, created_by_id, audit_seq)
+           VALUES ($1, $2, $3, $4, 1, $5, $6, 1, $7, '1.3.0', $8, now(), now() + interval '15 minutes', '[]', '{}',
+                   '{}', $9, 1)`,
+          [
+            plan,
+            'b'.repeat(64),
+            populated.server,
+            randomUUID(),
+            fingerprint,
+            randomUUID(),
+            populated.attempt,
+            'c'.repeat(64),
+            randomUUID(),
+          ],
+        );
+        for (const table of STAGE) {
+          for (const statement of [
+            `UPDATE ${quoted}.${table} SET audit_seq = 2`,
+            `DELETE FROM ${quoted}.${table}`,
+            `TRUNCATE ${quoted}.${table}`,
+          ]) {
+            await assert.rejects(login.query(statement), { code: '42501' }, statement);
+          }
+        }
+        // A plan names a preflight attempt that exists.
+        await assert.rejects(
+          login.query(
+            `INSERT INTO ${quoted}.enrollment_stage_plans
+               (id, plan_hash, server_id, access_id, destination_revision, fingerprint_sha256, secret_id,
+                secret_revision, preflight_attempt_id, artifact_version, artifact_sha256, window_not_before,
+                window_not_after, evidence, policy, host_facts, created_by_id, audit_seq)
+             VALUES ($1, $2, $3, $4, 1, $5, $6, 1, $7, '1.3.0', $8, now(), now() + interval '15 minutes', '[]', '{}',
+                     '{}', $9, 1)`,
+            [
+              randomUUID(),
+              'd'.repeat(64),
+              populated.server,
+              randomUUID(),
+              fingerprint,
+              randomUUID(),
+              randomUUID(),
+              'c'.repeat(64),
+              randomUUID(),
+            ],
+          ),
+          { code: '23503' },
+        );
+      } finally {
+        await login.end();
+      }
+      // A second run finds the managed layout and changes nothing.
+      await runCoordinator(owner, runtime);
+      assert.deepEqual(await held(), STAGE);
     } finally {
       try {
         if (created) await client.query(`DROP SCHEMA ${quoted} CASCADE`);

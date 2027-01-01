@@ -2,7 +2,7 @@
 
 Pre-alpha, not a production release. Phases 1–3 are largely built, phase 4 has its engine
 core and protective slices but no workflow a person can start, and phases 5–10 have not
-begun. Status as of 2026-12-26, `main` at `c3657fb`. API description version: 0.37.0.
+begun. Status as of 2026-12-26, `main` at `c3657fb`. API description version: 0.38.0.
 Current code, contracts and accepted ADRs establish what is implemented; the design
 documents describe the target.
 
@@ -134,7 +134,15 @@ restore.
    (the server drawer; three routes under `/servers/{id}/enrollment`; one migration). It changes nothing on a server. Proven
    against an in-process SSH server, and against a real `sshd` by key login as an unprivileged user (CI `sshd` job); not run on
    a real server, nor with the `root` password through PAM on Ubuntu 24.04.
-2. Place the inert helper. 3. Activate it. 4. Install the node through it. 5. Verify and Adopt. 6. Deploy and Rollback.
+2. Place the inert helper. **Foundation only (package 2A of block 2, [ADR 0061](../adr/0061-right-to-one-send.md), proposed):**
+   the records of the right to one send (plan, physical target and generation, attempt with its guard, events, release; one
+   additive migration), the deadline arithmetic, the strict-audit store and the restore interlock on the host (a ledger of
+   possible sends outside the database, a one-writer advisory lock of PostgreSQL held by the dedicated session, a ledger an operator initialises
+   explicitly, a permission given by a local command to one launch, generation, cluster and designation and lost with the dedicated PostgreSQL session; the runbook is [enrollment-restore.md](enrollment-restore.md)). **No
+   sender, no channel, no route and no screen exist**: nothing in this build can send a `GO` or place a file, and nothing calls
+   the store. Proven on PostgreSQL 17 with independent sessions and a real loss of the connection at `COMMIT`; a restore is
+   only simulated there, and the Compose restore acceptance is written and has **not** been run. ADR 0061 lists what must be
+   closed before a sender is connected. 3. Activate it. 4. Install the node through it. 5. Verify and Adopt. 6. Deploy and Rollback.
    7. Redeploy and the acceptance of M4. **Not built.**
 
 Owner decisions of 2026-12-31 that the later blocks rest on: new panel objects may be created by one POST that is never

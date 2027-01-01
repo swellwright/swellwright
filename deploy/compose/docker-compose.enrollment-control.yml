@@ -1,0 +1,71 @@
+# Optional: the host-side control of the right to one send of the first enrollment (ADR 0061).
+#
+# Not part of a normal installation or upgrade: `docker compose up` with docker-compose.yml alone changes nothing and needs
+# none of this. Add it only on the one installation that is allowed to write to a designated test server:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.enrollment-control.yml up -d
+#
+# What it adds, and nothing else:
+#  - two directories of the HOST, outside the volumes of PostgreSQL and Valkey, outside the dumps and outside this project
+#    (SW_ENROLLMENT_CONTROL_DIR/operator and /ledger). The application sees the operator's directory read-only and the
+#    ledger's read-write; whoever restores a database must keep, or deliberately replace, these two directories as well;
+#  - the two variables that tell the application to start the interlock: with them it starts disarmed, as a new launch, with
+#    its own session to PostgreSQL, and publishes what it is (armed or not, and why) for the operator's `status`. It has no
+#    sender: nothing in it can send anything or touch a server;
+#  - one one-off service, `enrollment-control` (the operator's local commands: init-ledger, designate, status, arm, disarm).
+#    `disarm` reaches PostgreSQL to wait for a transaction that issues the right; the other commands do not.
+# This build has no sender: the interlock is armed by hand, and nothing in it can send anything yet.
+# See docs/en/enrollment-restore.md. Create the directories first, owned by the user the image runs as (uid 1000):
+#
+#   install -d -m 0750 -o 1000 -g 1000 "$SW_ENROLLMENT_CONTROL_DIR" "$SW_ENROLLMENT_CONTROL_DIR/operator" "$SW_ENROLLMENT_CONTROL_DIR/ledger"
+name: swellwright
+
+x-control-image: &control-image
+  image: swellwright:${SW_IMAGE_TAG:-local}
+  restart: "no"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  read_only: true
+  init: false
+
+x-operator-mount: &operator-rw
+  type: bind
+  source: ${SW_ENROLLMENT_CONTROL_DIR:?Set SW_ENROLLMENT_CONTROL_DIR to the absolute path of the control directory on the host}/operator
+  target: /run/swellwright/enrollment/operator
+  bind: { create_host_path: false }
+
+x-ledger-mount: &ledger-rw
+  type: bind
+  source: ${SW_ENROLLMENT_CONTROL_DIR:?Set SW_ENROLLMENT_CONTROL_DIR to the absolute path of the control directory on the host}/ledger
+  target: /run/swellwright/enrollment/ledger
+  bind: { create_host_path: false }
+
+services:
+  # The application: the operator's directory is read-only for it, the ledger's is its own. A missing directory stops the start
+  # (create_host_path: false) instead of being made empty, because an empty ledger is not the ledger that was there. The two
+  # variables switch the interlock on; without this file the application does not know them.
+  swellwright:
+    environment:
+      SW_ENROLLMENT_OPERATOR_DIR: /run/swellwright/enrollment/operator
+      SW_ENROLLMENT_LEDGER_DIR: /run/swellwright/enrollment/ledger
+    volumes:
+      - <<: *operator-rw
+        read_only: true
+      - *ledger-rw
+
+  # The operator's commands: `docker compose ... run --rm enrollment-control status`. The operator's directory is written
+  # by `designate`/`arm`/`disarm`; the ledger's only by `init-ledger`, once. The database is reached only by `disarm`.
+  enrollment-control:
+    <<: *control-image
+    profiles: [enrollment-control]
+    entrypoint: ["node", "apps/api/dist/enrollment/stage/control-cli.js"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [backend]
+    volumes:
+      - *operator-rw
+      - *ledger-rw
+    environment:
+      SW_DATABASE_URL: postgresql://sw_app:${SW_DATABASE_RUNTIME_PASSWORD:?Set SW_DATABASE_RUNTIME_PASSWORD in .env}@postgres:5432/swellwright?sslmode=disable
+      SW_ENROLLMENT_OPERATOR_DIR: /run/swellwright/enrollment/operator
+      SW_ENROLLMENT_LEDGER_DIR: /run/swellwright/enrollment/ledger

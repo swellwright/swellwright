@@ -39,15 +39,17 @@ const M4A_RECORDS = '20261227000000_m4a_records';
 const M4A_SEND_RESULTS = '20261228000000_m4a_send_results';
 const M4A_READ_INDEXES = '20261228120000_m4a_read_indexes';
 const ENROLLMENT_PREFLIGHT = '20261231000000_enrollment_preflight';
+const ENROLLMENT_STAGE_GUARD = '20261231120000_enrollment_stage_guard';
 /** Migrations a predecessor layout lacks at the end of the shipped history, newest first. */
 const PREDECESSOR_TAIL: Readonly<Record<Exclude<ManagedMigrationLayout, 'managed'>, number>> = {
-  pre_enrollment_preflight: 1,
-  pre_m4a_read_indexes: 2,
-  pre_m4a_send_results: 3,
-  pre_m4a_records: 4,
-  pre_artifact_copy_attempts: 5,
-  pre_snapshot_equality: 6,
-  pre_launch_attempts: 7,
+  pre_enrollment_stage_guard: 1,
+  pre_enrollment_preflight: 2,
+  pre_m4a_read_indexes: 3,
+  pre_m4a_send_results: 4,
+  pre_m4a_records: 5,
+  pre_artifact_copy_attempts: 6,
+  pre_snapshot_equality: 7,
+  pre_launch_attempts: 8,
 };
 
 function connection(url: string): pg.Client {
@@ -213,14 +215,15 @@ export async function assertMigrationHistory(
   let expected = await shippedMigrations();
   if (layout !== 'managed') {
     if (
-      expected.at(-1) !== ENROLLMENT_PREFLIGHT ||
-      expected.at(-2) !== M4A_READ_INDEXES ||
-      expected.at(-3) !== M4A_SEND_RESULTS ||
-      expected.at(-4) !== M4A_RECORDS ||
-      expected.at(-5) !== COPY_ATTEMPTS ||
-      expected.at(-6) !== SNAPSHOT_EQUALITY ||
-      expected.at(-7) !== LAUNCH_ATTEMPTS ||
-      expected.at(-8) !== PRE_LAUNCH_ATTEMPTS
+      expected.at(-1) !== ENROLLMENT_STAGE_GUARD ||
+      expected.at(-2) !== ENROLLMENT_PREFLIGHT ||
+      expected.at(-3) !== M4A_READ_INDEXES ||
+      expected.at(-4) !== M4A_SEND_RESULTS ||
+      expected.at(-5) !== M4A_RECORDS ||
+      expected.at(-6) !== COPY_ATTEMPTS ||
+      expected.at(-7) !== SNAPSHOT_EQUALITY ||
+      expected.at(-8) !== LAUNCH_ATTEMPTS ||
+      expected.at(-9) !== PRE_LAUNCH_ATTEMPTS
     )
       throw new Error();
     expected = expected.slice(0, -PREDECESSOR_TAIL[layout]);

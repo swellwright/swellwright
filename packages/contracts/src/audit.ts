@@ -77,6 +77,13 @@ export const AUDIT_ACTIONS = [
   'enrollment.host_key.confirmed',
   'enrollment.preflight.intended',
   'enrollment.preflight.finished',
+  // The right to one send of the first enrollment (ADR 0061): each is written in the transaction of the change it records.
+  'enrollment.stage.planned',
+  'enrollment.stage.reserved',
+  'enrollment.stage.ready',
+  'enrollment.stage.dispatch_committed',
+  'enrollment.stage.abandoned',
+  'enrollment.stage.lost',
   'script.created',
   'script.updated',
   'script.deleted',

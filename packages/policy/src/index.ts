@@ -1,7 +1,27 @@
 // @swellwright/policy: the rules that decide whether an action may go on. Pure functions, no I/O.
 //
 // What is here: the admission policy of the one M4a action (ADR 0057; P-001, P-002 and P-016 of ADR 0054 as ADR 0057
-// maps them, and its window). The general policy model of the design is not built.
+// maps them, and its window), and the deadline arithmetic of the first enrollment's one send (ADR 0058, ADR 0061). The
+// general policy model of the design is not built.
+
+export {
+  ENROLLMENT_APPROVAL_MAX_AGE_MS,
+  checkEnrollmentDispatchTime,
+  checkEnrollmentHostWrite,
+  computeEnrollmentDeadline,
+  enrollmentDeadlineInputOf,
+  enrollmentUptimeMs,
+  toEnrollmentDeadline,
+  type EnrollmentClockReading,
+  type EnrollmentDeadlineFacts,
+  type EnrollmentDeadlineInput,
+  type EnrollmentDeadlineLimits,
+  type EnrollmentDeadlineResult,
+  type EnrollmentDispatchTimeInput,
+  type EnrollmentDispatchTimeResult,
+  type EnrollmentHostWriteInput,
+  type EnrollmentHostWriteResult,
+} from './enrollment-deadline.js';
 
 export {
   M4A_POLICY_CHECKS,
